@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-arkts",
+  "publisher": "leonyellow",
+  "name": "ArkTS Syntax",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "Syntax highlighting, comment toggling and bracket matching for ArkTS (.ets, .d.ets) files.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/arkts",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "syntaxes": [
+      {
+        "id": "arkts",
+        "title": "ArkTS",
+        "scopeName": "source.arkts",
+        "path": "syntaxes/arkts.tmLanguage.json",
+        "configuration": "syntaxes/language-configuration.json",
+        "extensions": [".ets", ".d.ets"]
+      }
+    ]
+  }
+}

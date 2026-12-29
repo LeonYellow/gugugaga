@@ -1,0 +1,192 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Document</title>
+    <link rel="stylesheet" href="katex.min.css" />
+    <style>
+      @page {
+        size: A4;
+        margin: 18mm 16mm;
+      }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', system-ui, sans-serif;
+        color: #1f2328;
+        background: #ffffff;
+        line-height: 1.65;
+        font-size: 13.5px;
+        margin: 0;
+      }
+      h1,
+      h2,
+      h3,
+      h4 {
+        margin-top: 1.4em;
+        margin-bottom: 0.5em;
+        line-height: 1.3;
+      }
+      h1 {
+        font-size: 1.8em;
+        border-bottom: 1px solid #d0d7de;
+        padding-bottom: 0.25em;
+      }
+      h2 {
+        font-size: 1.4em;
+        border-bottom: 1px solid #eaeef2;
+        padding-bottom: 0.2em;
+      }
+      p {
+        margin: 0.6em 0;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.92em;
+        background: #f3f4f6;
+        padding: 0.15em 0.35em;
+        border-radius: 4px;
+      }
+      pre {
+        background: #f6f8fa;
+        border: 1px solid #d0d7de;
+        border-radius: 6px;
+        padding: 12px 14px;
+        overflow-x: auto;
+      }
+      pre code {
+        background: transparent;
+        padding: 0;
+      }
+      blockquote {
+        margin: 0.8em 0;
+        padding: 0.2em 1em;
+        border-left: 3px solid #d0d7de;
+        color: #57606a;
+      }
+      table {
+        border-collapse: collapse;
+        margin: 0.9em 0;
+        width: 100%;
+      }
+      th,
+      td {
+        border: 1px solid #d0d7de;
+        padding: 6px 10px;
+        text-align: left;
+      }
+      th {
+        background: #f6f8fa;
+        font-weight: 600;
+      }
+      table.frontmatter {
+        margin-bottom: 1.2em;
+        font-size: 12px;
+      }
+      table.frontmatter th {
+        width: 140px;
+        color: #57606a;
+      }
+      .li {
+        display: flex;
+        gap: 8px;
+        margin: 0.25em 0;
+      }
+      .mk {
+        min-width: 16px;
+        color: #57606a;
+      }
+      .mermaid,
+      .math-display {
+        margin: 1em 0;
+        padding: 12px;
+        border: 1px solid #eaeef2;
+        border-radius: 6px;
+        text-align: center;
+        background: #fafbfc;
+      }
+      .mermaid svg {
+        max-width: 100%;
+        height: auto;
+      }
+      img {
+        max-width: 100%;
+        height: auto;
+      }
+      hr {
+        border: none;
+        border-top: 1px solid #d0d7de;
+        margin: 1.4em 0;
+      }
+    </style>
+    <script src="katex.min.js"></script>
+    <script src="pele.global.js"></script>
+  </head>
+  <body>
+    <main id="doc"></main>
+    <script>
+      window.__renderPdf = async function (payload) {
+        try {
+          var data = typeof payload === 'string' ? JSON.parse(payload) : payload
+          if (data.title) document.title = String(data.title)
+          var doc = document.getElementById('doc')
+          doc.innerHTML = data.bodyHtml || ''
+
+          var diagrams = doc.querySelectorAll('.mermaid')
+          diagrams.forEach(function (el, idx) {
+            try {
+              var res = window.pele.render(el.textContent || '', {
+                idPrefix: 'pdfm' + idx,
+                fontFamily: '-apple-system, BlinkMacSystemFont, system-ui, sans-serif',
+                fontFamilyMono: 'ui-monospace, Menlo, monospace',
+                maxEdges: 500,
+                limit: 100000,
+                images: false
+              })
+              el.innerHTML = res.svg
+            } catch (e) {
+              el.textContent = 'Mermaid error: ' + String(e)
+            }
+          })
+
+          var maths = doc.querySelectorAll('.math-display')
+          maths.forEach(function (el) {
+            try {
+              el.innerHTML = window.katex.renderToString(el.textContent || '', {
+                displayMode: true,
+                throwOnError: false,
+                strict: false,
+                trust: false
+              })
+            } catch (e) {
+              el.textContent = 'KaTeX error: ' + String(e)
+            }
+          })
+
+          if (document.fonts && document.fonts.ready) {
+            await document.fonts.ready
+          }
+          var imgs = Array.prototype.slice.call(doc.querySelectorAll('img'))
+          await Promise.all(
+            imgs.map(function (img) {
+              if (img.complete) return Promise.resolve()
+              if (typeof img.decode === 'function') {
+                return img.decode().catch(function () {})
+              }
+              return new Promise(function (resolve) {
+                img.addEventListener('load', resolve, { once: true })
+                img.addEventListener('error', resolve, { once: true })
+              })
+            })
+          )
+          await new Promise(function (resolve) {
+            requestAnimationFrame(function () {
+              requestAnimationFrame(resolve)
+            })
+          })
+          return JSON.stringify({ ok: true })
+        } catch (err) {
+          return JSON.stringify({ ok: false, error: String((err && err.message) || err) })
+        }
+      }
+    </script>
+  </body>
+</html>

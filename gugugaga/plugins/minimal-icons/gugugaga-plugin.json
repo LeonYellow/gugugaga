@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-minimal-icons",
+  "publisher": "leonyellow",
+  "name": "Minimal Icons",
+  "version": "2.1.0",
+  "execution": "data",
+  "description": "A compact, mostly monochrome icon theme for common source files, C++, assembly and compiled binaries.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/minimal-icons",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "iconThemes": [
+      {
+        "id": "minimal",
+        "title": "Minimal",
+        "path": "icons/theme.json"
+      }
+    ]
+  }
+}

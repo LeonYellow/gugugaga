@@ -1,0 +1,50 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-rose-pine-theme",
+  "publisher": "leonyellow",
+  "name": "Rosé Pine",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "All natural pine, faux fur and a bit of soho vibes: Rosé Pine and Moon for dark mode, Dawn for light mode.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/rose-pine-theme",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "themes": [
+      {
+        "id": "rose-pine",
+        "title": "Rosé Pine",
+        "path": "themes/rose-pine.json"
+      },
+      {
+        "id": "rose-pine-moon",
+        "title": "Rosé Pine Moon",
+        "path": "themes/rose-pine-moon.json"
+      },
+      {
+        "id": "rose-pine-dawn",
+        "title": "Rosé Pine Dawn",
+        "path": "themes/rose-pine-dawn.json"
+      }
+    ],
+    "terminalThemes": [
+      {
+        "id": "rose-pine",
+        "title": "Rosé Pine",
+        "path": "terminal/rose-pine.json"
+      },
+      {
+        "id": "rose-pine-moon",
+        "title": "Rosé Pine Moon",
+        "path": "terminal/rose-pine-moon.json"
+      },
+      {
+        "id": "rose-pine-dawn",
+        "title": "Rosé Pine Dawn",
+        "path": "terminal/rose-pine-dawn.json"
+      }
+    ]
+  }
+}

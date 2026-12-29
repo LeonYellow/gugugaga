@@ -1,0 +1,18 @@
+[package]
+name = "gugugaga-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"

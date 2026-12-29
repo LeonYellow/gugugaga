@@ -1,0 +1,25 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn"],
+  "categories": {
+    "correctness": "error"
+  },
+  "ignorePatterns": ["out/**", "dist/**", "native/**"],
+  "rules": {
+    "curly": "error",
+    "no-else-return": "error",
+    "no-unneeded-ternary": "error",
+    "no-useless-return": "error",
+    "prefer-template": "error",
+    "typescript/array-type": "error",
+    "typescript/consistent-type-definitions": ["error", "type"],
+    "typescript/consistent-type-imports": "error",
+    "typescript/no-explicit-any": ["error", { "ignoreRestArgs": true }],
+    "unicorn/error-message": "error",
+    "unicorn/prefer-array-find": "error",
+    "unicorn/prefer-at": "error",
+    "unicorn/prefer-includes": "error",
+    "unicorn/prefer-node-protocol": "error",
+    "unicorn/throw-new-error": "error"
+  }
+}

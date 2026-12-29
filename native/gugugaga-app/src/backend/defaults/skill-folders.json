@@ -1,0 +1,177 @@
+[
+  {
+    "id": "home-agents",
+    "label": "Agent skills home",
+    "folder": ".agents/skills",
+    "providers": ["agent-skills"],
+    "owner": null
+  },
+  {
+    "id": "home-antigravity-cli",
+    "label": "Antigravity CLI home",
+    "folder": ".gemini/antigravity-cli/skills",
+    "providers": ["agent-skills"],
+    "owner": "antigravity"
+  },
+  {
+    "id": "home-antigravity",
+    "label": "Antigravity home",
+    "folder": ".gemini/config/skills",
+    "providers": ["agent-skills"],
+    "owner": "antigravity"
+  },
+  {
+    "id": "home-aug",
+    "label": "Augment home",
+    "folder": ".augment/skills",
+    "providers": ["agent-skills"],
+    "owner": "aug"
+  },
+  {
+    "id": "home-claude",
+    "label": "Claude Code home",
+    "folder": ".claude/skills",
+    "providers": ["claude"],
+    "owner": "claude"
+  },
+  {
+    "id": "home-codebuddy",
+    "label": "CodeBuddy home",
+    "folder": ".codebuddy/skills",
+    "providers": ["agent-skills"],
+    "owner": "codebuddy"
+  },
+  {
+    "id": "home-codex",
+    "label": "Codex home",
+    "folder": ".codex/skills",
+    "providers": ["codex"],
+    "owner": "codex"
+  },
+  {
+    "id": "home-continue",
+    "label": "Continue home",
+    "folder": ".continue/skills",
+    "providers": ["agent-skills"],
+    "owner": "continue"
+  },
+  {
+    "id": "home-copilot",
+    "label": "Copilot home",
+    "folder": ".copilot/skills",
+    "providers": ["agent-skills"],
+    "owner": "copilot"
+  },
+  {
+    "id": "home-cursor",
+    "label": "Cursor home",
+    "folder": ".cursor/skills",
+    "providers": ["agent-skills"],
+    "owner": "cursor"
+  },
+  {
+    "id": "home-droid",
+    "label": "Droid home",
+    "folder": ".factory/skills",
+    "providers": ["agent-skills"],
+    "owner": "droid"
+  },
+  {
+    "id": "home-dsh",
+    "label": "DSH home",
+    "folder": ".dsh/skills",
+    "providers": ["agent-skills"],
+    "owner": "dsh"
+  },
+  {
+    "id": "home-grok",
+    "label": "Grok home",
+    "folder": ".grok/skills",
+    "providers": ["agent-skills"],
+    "owner": "grok"
+  },
+  {
+    "id": "home-hermes",
+    "label": "Hermes home",
+    "folder": ".hermes/skills",
+    "providers": ["agent-skills"],
+    "owner": "hermes"
+  },
+  {
+    "id": "home-kiro",
+    "label": "Kiro home",
+    "folder": ".kiro/skills",
+    "providers": ["agent-skills"],
+    "owner": "kiro"
+  },
+  {
+    "id": "home-muse",
+    "label": "Muse home",
+    "folder": ".config/muse/skills",
+    "providers": ["agent-skills"],
+    "owner": "muse"
+  },
+  {
+    "id": "home-omp",
+    "label": "OMP home",
+    "folder": ".omp/agent/skills",
+    "providers": ["agent-skills"],
+    "owner": "omp"
+  },
+  {
+    "id": "home-openclaude",
+    "label": "OpenClaude home",
+    "folder": ".openclaude/skills",
+    "providers": ["agent-skills"],
+    "owner": "openclaude"
+  },
+  {
+    "id": "home-opencode",
+    "label": "OpenCode home",
+    "folder": ".config/opencode/skills",
+    "providers": ["agent-skills"],
+    "owner": "opencode"
+  },
+  {
+    "id": "home-pi",
+    "label": "Pi home",
+    "folder": ".pi/agent/skills",
+    "providers": ["agent-skills"],
+    "owner": "pi"
+  },
+  {
+    "id": "home-prime-agent",
+    "label": "Prime Agent home",
+    "folder": ".prime/agent/skills",
+    "providers": ["agent-skills"],
+    "owner": "prime-agent"
+  },
+  {
+    "id": "home-qoder",
+    "label": "Qoder home",
+    "folder": ".qoder/skills",
+    "providers": ["agent-skills"],
+    "owner": "qoder"
+  },
+  {
+    "id": "home-qwen-code",
+    "label": "Qwen Code home",
+    "folder": ".qwen/skills",
+    "providers": ["agent-skills"],
+    "owner": "qwen-code"
+  },
+  {
+    "id": "home-trae",
+    "label": "Trae home",
+    "folder": ".trae-cn/skills",
+    "providers": ["agent-skills"],
+    "owner": "trae"
+  },
+  {
+    "id": "home-zcode",
+    "label": "ZCode home",
+    "folder": ".zcode/skills",
+    "providers": ["agent-skills"],
+    "owner": "zcode"
+  }
+]

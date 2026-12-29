@@ -1,0 +1,317 @@
+[
+  {
+    "id": "claude",
+    "name": "Claude",
+    "commands": ["claude"],
+    "requires": [],
+    "process": "claude"
+  },
+  {
+    "id": "codebuddy",
+    "name": "CodeBuddy",
+    "commands": ["codebuddy", "cbc"],
+    "requires": [],
+    "process": "codebuddy"
+  },
+  {
+    "id": "openclaude",
+    "name": "OpenClaude",
+    "commands": ["openclaude"],
+    "requires": [],
+    "process": "openclaude"
+  },
+  {
+    "id": "codex",
+    "name": "Codex",
+    "commands": ["codex"],
+    "requires": [],
+    "process": "codex"
+  },
+  {
+    "id": "autohand",
+    "name": "Autohand Code",
+    "commands": ["autohand"],
+    "requires": [],
+    "process": "autohand"
+  },
+  {
+    "id": "ante",
+    "name": "Ante",
+    "commands": ["ante"],
+    "requires": [],
+    "process": "ante"
+  },
+  {
+    "id": "trae",
+    "name": "Trae",
+    "commands": ["traecli"],
+    "requires": [],
+    "process": "traecli"
+  },
+  {
+    "id": "opencode",
+    "name": "OpenCode",
+    "commands": ["opencode"],
+    "requires": [],
+    "process": "opencode"
+  },
+  {
+    "id": "opencode2",
+    "name": "OpenCode 2",
+    "commands": ["opencode2"],
+    "requires": [],
+    "process": "opencode2"
+  },
+  {
+    "id": "mimo-code",
+    "name": "MiMo Code",
+    "commands": ["mimo"],
+    "requires": [],
+    "process": "mimo"
+  },
+  {
+    "id": "minimax-code",
+    "name": "MiniMax Code",
+    "commands": ["mcode"],
+    "requires": [],
+    "process": "minimax-code"
+  },
+  {
+    "id": "pi",
+    "name": "Pi",
+    "commands": ["pi"],
+    "requires": [],
+    "process": "pi"
+  },
+  {
+    "id": "omp",
+    "name": "OMP",
+    "commands": ["omp"],
+    "requires": [],
+    "process": "omp"
+  },
+  {
+    "id": "prime-agent",
+    "name": "Prime Agent",
+    "commands": ["prime-agent"],
+    "requires": [],
+    "process": "prime-agent"
+  },
+  {
+    "id": "qoder",
+    "name": "Qoder CLI",
+    "commands": ["qodercli", "qoder"],
+    "requires": [],
+    "process": "qodercli"
+  },
+  {
+    "id": "qoder-cn",
+    "name": "Qoder CLI China",
+    "commands": ["qoderclicn", "qodercn"],
+    "requires": [],
+    "process": "qoderclicn"
+  },
+  {
+    "id": "antigravity",
+    "name": "Antigravity",
+    "commands": ["agy"],
+    "requires": [],
+    "process": "agy"
+  },
+  {
+    "id": "aider",
+    "name": "Aider",
+    "commands": ["aider"],
+    "requires": [],
+    "process": "aider"
+  },
+  {
+    "id": "goose",
+    "name": "Goose",
+    "commands": ["goose"],
+    "requires": [],
+    "process": "goose"
+  },
+  {
+    "id": "amp",
+    "name": "Amp",
+    "commands": ["amp"],
+    "requires": [],
+    "process": "amp"
+  },
+  {
+    "id": "kilo",
+    "name": "Kilocode",
+    "commands": ["kilo"],
+    "requires": [],
+    "process": "kilo"
+  },
+  {
+    "id": "kiro",
+    "name": "Kiro",
+    "commands": ["kiro-cli"],
+    "requires": [],
+    "process": "kiro-cli"
+  },
+  {
+    "id": "crush",
+    "name": "Charm",
+    "commands": ["crush"],
+    "requires": [],
+    "process": "crush"
+  },
+  {
+    "id": "aug",
+    "name": "Auggie",
+    "commands": ["auggie"],
+    "requires": [],
+    "process": "auggie"
+  },
+  {
+    "id": "cline",
+    "name": "Cline",
+    "commands": ["cline"],
+    "requires": [],
+    "process": "cline"
+  },
+  {
+    "id": "freebuff",
+    "name": "Freebuff",
+    "commands": ["freebuff"],
+    "requires": [],
+    "process": "freebuff"
+  },
+  {
+    "id": "codebuff",
+    "name": "Codebuff",
+    "commands": ["codebuff"],
+    "requires": [],
+    "process": "codebuff"
+  },
+  {
+    "id": "command-code",
+    "name": "Command Code",
+    "commands": ["command-code"],
+    "requires": [],
+    "process": "command-code"
+  },
+  {
+    "id": "continue",
+    "name": "Continue",
+    "commands": ["cn"],
+    "requires": [],
+    "process": "cn"
+  },
+  {
+    "id": "cursor",
+    "name": "Cursor",
+    "commands": ["cursor-agent"],
+    "requires": [],
+    "process": "cursor-agent"
+  },
+  {
+    "id": "droid",
+    "name": "Droid",
+    "commands": ["droid"],
+    "requires": [],
+    "process": "droid"
+  },
+  {
+    "id": "kimi",
+    "name": "Kimi",
+    "commands": ["kimi", "kimi-code"],
+    "requires": [],
+    "process": "kimi"
+  },
+  {
+    "id": "mistral-vibe",
+    "name": "Mistral Vibe",
+    "commands": ["vibe", "mistral-vibe"],
+    "requires": [],
+    "process": "vibe"
+  },
+  {
+    "id": "qwen-code",
+    "name": "Qwen Code",
+    "commands": ["qwen"],
+    "requires": [],
+    "process": "qwen"
+  },
+  {
+    "id": "rovo",
+    "name": "Rovo Dev",
+    "commands": ["acli"],
+    "requires": [],
+    "process": "acli"
+  },
+  {
+    "id": "hermes",
+    "name": "Hermes",
+    "commands": ["hermes"],
+    "requires": [],
+    "process": "hermes"
+  },
+  {
+    "id": "openclaw",
+    "name": "OpenClaw",
+    "commands": ["openclaw"],
+    "requires": [],
+    "process": "openclaw"
+  },
+  {
+    "id": "copilot",
+    "name": "GitHub Copilot",
+    "commands": ["copilot"],
+    "requires": [],
+    "process": "copilot"
+  },
+  {
+    "id": "grok",
+    "name": "Grok",
+    "commands": ["grok"],
+    "requires": [],
+    "process": "grok"
+  },
+  {
+    "id": "muse",
+    "name": "Muse",
+    "commands": ["muse"],
+    "requires": [],
+    "process": "muse"
+  },
+  {
+    "id": "dsh",
+    "name": "DeepSeek Harness",
+    "commands": ["dsh-tui", "dst"],
+    "requires": ["dsh"],
+    "process": "dsh"
+  },
+  {
+    "id": "zcode",
+    "name": "ZCode",
+    "commands": ["zcode"],
+    "requires": [],
+    "process": "zcode-cli"
+  },
+  {
+    "id": "devin",
+    "name": "Devin",
+    "commands": ["devin"],
+    "requires": [],
+    "process": "devin"
+  },
+  {
+    "id": "jcode",
+    "name": "Jcode",
+    "commands": ["jcode"],
+    "requires": [],
+    "process": "jcode"
+  },
+  {
+    "id": "reasonix",
+    "name": "Reasonix",
+    "commands": ["reasonix"],
+    "requires": [],
+    "process": "reasonix"
+  }
+]

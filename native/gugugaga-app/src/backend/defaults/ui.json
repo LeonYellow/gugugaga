@@ -1,0 +1,433 @@
+{
+  "lastActiveRepoId": null,
+  "lastActiveWorktreeId": null,
+  "activeView": "terminal",
+  "sidebarWidth": 280,
+  "rightSidebarOpen": true,
+  "rightSidebarTab": "explorer",
+  "rightSidebarExplorerView": "files",
+  "rightSidebarWidth": 350,
+  "activityBarPosition": "top",
+  "markdownTocPanelWidth": 240,
+  "combinedDiffFileTreeWidth": 256,
+  "groupBy": "repo",
+  "sortBy": "recent",
+  "projectOrderBy": "manual",
+  "showActiveOnly": false,
+  "hideSleepingWorkspaces": false,
+  "workspaceHostScope": "all",
+  "visibleWorkspaceHostIds": null,
+  "workspaceHostOrder": [],
+  "automationHostFilter": {
+    "kind": "all"
+  },
+  "manualRepoOrder": [],
+  "showSleepingWorkspaces": true,
+  "hideDefaultBranchWorkspace": false,
+  "hideAutomationGeneratedWorkspaces": false,
+  "hideCliCreatedWorkspaces": false,
+  "hideDetachedHeadWorkspaces": false,
+  "hideWorkspacesFromOtherDevices": false,
+  "hidePoppedOutWorkspaces": false,
+  "alwaysShowDefaultBranchWorkspace": true,
+  "_explorerDisplayRootMigrated": true,
+  "explorerDisplayRootByWorktree": {},
+  "showDotfilesByWorktree": {},
+  "notificationsMutedByWorktree": {},
+  "filterRepoIds": [],
+  "agentsVisibleHostIds": null,
+  "agentsFilterRepoIds": [],
+  "agentsHideWorkspacesFromOtherDevices": false,
+  "agentsHideAutomationGeneratedWorkspaces": false,
+  "agentsHideCliCreatedWorkspaces": false,
+  "hideBotCreatedWorkspaces": true,
+  "botSidebarView": {
+    "sortBy": "manual",
+    "hidePausedBots": false,
+    "hideSleepingBots": false,
+    "hideSharedBots": false,
+    "hidePoppedOutBots": false,
+    "hideSleepingWorkers": false
+  },
+  "botsVisibleHostIds": null,
+  "agentsShowChildAgents": false,
+  "agentsCompactMode": true,
+  "agentsShowSearch": true,
+  "agentsReadFilter": "all",
+  "agentsGroupBy": "status",
+  "activityInboxStatusFilter": "all",
+  "collapsedGroups": [],
+  "uiZoomLevel": 0,
+  "editorFontZoomLevel": 0,
+  "worktreeCardProperties": [
+    "status",
+    "unread",
+    "issue",
+    "linear-issue",
+    "jira-issue",
+    "pr",
+    "automation",
+    "cli",
+    "comment",
+    "ports",
+    "inline-agents",
+    "host"
+  ],
+  "_worktreeCardModeDefaulted": true,
+  "showAgentModels": false,
+  "agentActivityDisplayMode": "compact",
+  "workspaceStatuses": [
+    {
+      "id": "todo",
+      "label": "Todo",
+      "color": "neutral",
+      "icon": "circle"
+    },
+    {
+      "id": "in-progress",
+      "label": "In progress",
+      "color": "conductor-progress",
+      "icon": "conductor-progress"
+    },
+    {
+      "id": "in-review",
+      "label": "In review",
+      "color": "conductor-review",
+      "icon": "conductor-review"
+    },
+    {
+      "id": "completed",
+      "label": "Done",
+      "color": "conductor-done",
+      "icon": "conductor-done"
+    }
+  ],
+  "workspaceBoardOpacity": 1,
+  "workspaceBoardColumnWidth": 308,
+  "syncTaskStatusFromWorkspaceBoard": false,
+  "_workspaceStatusesDefaultOrderMigrated": true,
+  "_workspaceStatusesReorderedDefaultRepaired": true,
+  "_workspaceStatusesDefaultWorkflowMigrated": true,
+  "_workspaceStatusesDefaultVisualsMigrated": true,
+  "statusBarItems": [
+    "claude",
+    "codex",
+    "antigravity",
+    "opencode-go",
+    "kimi",
+    "minimax",
+    "grok",
+    "cursor",
+    "copilot",
+    "zcode",
+    "muse",
+    "deepseek",
+    "mistral-vibe",
+    "ssh",
+    "resource-usage",
+    "ports",
+    "git-blame"
+  ],
+  "statusBarVisible": true,
+  "usagePercentageDisplay": "used",
+  "statusBarUsageMode": "compact",
+  "statusBarUsageFormat": {
+    "template": ""
+  },
+  "dismissedUpdateVersion": null,
+  "dismissedUnexpectedSignoutVersion": null,
+  "lastUpdateCheckAt": null,
+  "trustedGugugagaHooks": {},
+  "setupScriptPromptDismissedRepoIds": [],
+  "acknowledgedAgentsByPaneKey": {},
+  "activityClearedAtByPaneKey": {},
+  "manuallyUnreadTurnsByPaneKey": {},
+  "setupGuideSidebarDismissed": false,
+  "setupGuideBrowserMilestoneMigrated": true,
+  "setupGuideBrowserMilestoneLegacyComplete": false,
+  "browserImportHintHidden": false,
+  "trayMinimizeNoticeShown": false,
+  "osc52ClipboardDefaultOnNoticePending": false,
+  "mobileEmulatorTabIntroDismissed": false,
+  "mobileEmulatorAgentSetupDismissed": false,
+  "projectOrderManualDefaultNoticeDismissed": true,
+  "usagePercentageDisplayChangeNoticeDismissed": true,
+  "statusBarCompactChangeNoticeDismissed": true,
+  "workspaceCleanup": {
+    "dismissals": {}
+  },
+  "featureTipsSeenIds": [
+    "chat-ui-here",
+    "bots-teammate",
+    "agent-session-search",
+    "gugugaga-cli",
+    "cmd-j-palette",
+    "voice-dictation",
+    "chat-ui-here-rollout-v1",
+    "chat-ui-here-v2"
+  ],
+  "featureInteractions": {
+    "workspace-board": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "workspace-agent-sessions": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "workspace-board-actions": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "cmd-j": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "cmd-j-workspace-open": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "cmd-j-browser-page-open": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "cmd-j-settings-open": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "cmd-j-quick-action": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "cmd-j-create-workspace": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "browser": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "browser-extensions": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "client-hosted-browser": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "browser-tab-created": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "tasks": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "github-tasks": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "gitlab-tasks": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "linear-tasks": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "jira-tasks": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "automations": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "automation-created": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "automation-run": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "browser-annotations": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "browser-annotations-sent-to-agent": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "browser-grab": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "markdown-file-created": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "workspace-creation": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "projects-collapse-all": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "app-rail": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "agent-browser-setup": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "agent-browser-use": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "ephemeral-vm-setup": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "agent-orchestration-setup": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "agent-orchestration": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "mobile-emulator-agent-setup": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "ai-commit-generation": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "ai-pr-generation": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "claude-account-switching": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "computer-use-setup": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "computer-use": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "codex-account-switching": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "cookie-import": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "floating-workspace": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "floating-workspace-hidden": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "mobile-pairing": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "notifications": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "ports": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "quick-commands": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "resource-manager": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "review-notes": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "ssh": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "terminal-pane-split": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "terminal-panes": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "terminal-tabs": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "tab-splits": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "usage-tracking": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "voice-dictation": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    },
+    "workspace-cleanup": {
+      "firstInteractedAt": 1,
+      "interactionCount": 1
+    }
+  },
+  "contextualToursSeenIds": [
+    "workspace-board",
+    "workspace-agent-sessions",
+    "browser",
+    "browser-extensions",
+    "client-hosted-browser",
+    "tasks",
+    "automations",
+    "floating-workspace",
+    "projects-collapse-all",
+    "workspace-creation",
+    "app-rail"
+  ],
+  "browserDefaultZoomLevel": 0,
+  "_sortBySmartMigrated": true,
+  "_inlineAgentsDefaultedForAllUsers": true,
+  "_expandedWorktreeCardPropertiesDefaulted": true,
+  "_jiraIssueWorktreeCardPropertyDefaulted": true,
+  "_hostWorktreeCardPropertyDefaulted": true,
+  "worktreeCardsIntroNoticeSeen": true,
+  "worktreeCardsUpdateNoticeSeen": true,
+  "worktreeCardsV2IntroNoticeSeen": true,
+  "worktreeCardsMinimalDisplayIntroSeen": false,
+  "appRailIntroSeen": true,
+  "botFollowUpsChangeNoticeSeen": true,
+  "codexTerminalServerIsolationNoticeSeen": true,
+  "codexSharedSettingsNoticeSeen": true,
+  "localBaseRefSuggestionFirstSkipped": false,
+  "onboardingSettled": true,
+  "contextualToursAutoEligible": false,
+  "sidebarProjectsFirst": false,
+  "sidebarThreadsPosition": 2,
+  "usageMachine": null,
+  "gitGraphFiltersByWorktree": {}
+}

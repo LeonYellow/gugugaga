@@ -1,0 +1,315 @@
+//! What an agent has to do, step by step. It stays in sight above where one writes, as long as there
+//! is something left or the user has not gone on.
+
+use gugugaga_kit::element::*;
+use serde_json::Value;
+
+use super::journal::{Body, Item, Role, State, Tool};
+use super::Chat;
+use crate::desk::parts::*;
+use crate::desk::Desk;
+
+/// The most room the list takes; it scrolls when it is longer.
+const TALLEST: f64 = 168.0;
+const LINE: f64 = 24.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stand {
+    Waits,
+    Goes,
+    Done,
+    Skipped,
+    Failed,
+}
+
+impl Stand {
+    /// Each agent has its own words.
+    fn read(status: &Value) -> Self {
+        match status.as_str().unwrap_or_default() {
+            "in_progress" | "inProgress" => Self::Goes,
+            "completed" | "done" => Self::Done,
+            "skipped" => Self::Skipped,
+            "failed" => Self::Failed,
+            _ => Self::Waits,
+        }
+    }
+
+    pub fn is_over(self) -> bool {
+        !matches!(self, Self::Waits | Self::Goes)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    id: String,
+    title: String,
+    /// The same, told while it goes on.
+    doing: Option<String>,
+    pub stand: Stand,
+}
+
+impl Task {
+    pub fn text(&self) -> &str {
+        let doing = self.doing.as_ref().filter(|_| self.stand == Stand::Goes);
+        doing.unwrap_or(&self.title)
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Tasks {
+    pub all: Vec<Task>,
+    /// Why the plan is what it is, if the agent says.
+    pub about: String,
+}
+
+impl Tasks {
+    pub fn over(&self) -> usize {
+        self.all.iter().filter(|it| it.stand.is_over()).count()
+    }
+
+    /// The one that goes on, or else the next.
+    pub fn current(&self) -> Option<&Task> {
+        let goes = self.all.iter().find(|it| it.stand == Stand::Goes);
+        goes.or_else(|| self.all.iter().find(|it| it.stand == Stand::Waits))
+    }
+}
+
+fn text(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// A tool that tells the whole list each time.
+fn whole(tool: &Tool) -> Option<Tasks> {
+    let (entries, title) = match tool.name.as_str() {
+        "TodoWrite" => ("todos", "content"),
+        "update_plan" => ("plan", "step"),
+        "update_steps" => ("steps", "title"),
+        _ => return None,
+    };
+    // Some write their steps as a text.
+    let written = tool.input[entries].as_str();
+    let written = written.and_then(|it| serde_json::from_str::<Value>(it).ok());
+    let entries = written.as_ref().unwrap_or(&tool.input[entries]);
+    let all = entries.as_array()?.iter().filter_map(|it| {
+        Some(Task {
+            id: String::new(),
+            title: text(&it[title])?,
+            doing: text(&it["activeForm"]),
+            stand: Stand::read(&it["status"]),
+        })
+    });
+    Some(Tasks {
+        all: all.collect(),
+        about: text(&tool.input["explanation"]).unwrap_or_default(),
+    })
+}
+
+/// The number in `Task #3 created`.
+fn number(output: &str) -> Option<&str> {
+    let rest = output.split_once('#')?.1;
+    let end = rest.find(|it: char| !it.is_ascii_digit());
+    Some(&rest[..end.unwrap_or(rest.len())]).filter(|it| !it.is_empty())
+}
+
+/// The newest list, unless it is all done and the user has asked for something else since.
+pub fn tasks(items: &[Item]) -> Option<Tasks> {
+    let mut list = Tasks::default();
+    // Whether something was asked since the list changed last.
+    let mut is_past = false;
+    for item in items.iter().filter(|it| it.helper.is_none()) {
+        let tool = match &item.body {
+            Body::Said {
+                role: Role::User, ..
+            } => {
+                is_past = true;
+                continue;
+            }
+            Body::Tool(tool) if tool.state != State::Failed => tool,
+            _ => continue,
+        };
+        if let Some(new) = whole(tool) {
+            (list, is_past) = (new, false);
+            continue;
+        }
+        let input = &tool.input;
+        match tool.name.as_str() {
+            "TaskCreate" => {
+                let Some(title) = text(&input["subject"]) else {
+                    continue;
+                };
+                if list.over() == list.all.len() {
+                    list = Tasks::default();
+                }
+                let id = number(&tool.output).map(ToOwned::to_owned);
+                list.all.push(Task {
+                    id: id.unwrap_or_default(),
+                    title,
+                    doing: text(&input["activeForm"]),
+                    stand: Stand::Waits,
+                });
+            }
+            "TaskUpdate" => {
+                let id = input["taskId"].as_str().unwrap_or_default();
+                let Some(at) = list.all.iter().position(|it| !id.is_empty() && it.id == id) else {
+                    continue;
+                };
+                if input["status"] == "deleted" {
+                    list.all.remove(at);
+                } else {
+                    let task = &mut list.all[at];
+                    if input["status"].is_string() {
+                        task.stand = Stand::read(&input["status"]);
+                    }
+                    if let Some(title) = text(&input["subject"]) {
+                        task.title = title;
+                    }
+                    task.doing = text(&input["activeForm"]).or(task.doing.take());
+                }
+            }
+            _ => continue,
+        }
+        is_past = false;
+    }
+    let is_over = list.over() == list.all.len();
+    (!list.all.is_empty() && !(is_over && is_past)).then_some(list)
+}
+
+impl Desk {
+    fn fold_tasks(&mut self, chat: &str) {
+        if let Some(chat) = self.chats.get_mut(chat) {
+            chat.folds_tasks = !chat.folds_tasks;
+        }
+    }
+
+    pub(super) fn tasks_card(&self, chat: &Chat) -> Option<Element> {
+        let theme = &self.theme;
+        let tasks = tasks(&chat.book.borrow().journal.items)?;
+        let muted = theme.muted_foreground;
+        let open = !chat.folds_tasks;
+        let count = format!("{}/{}", tasks.over(), tasks.all.len());
+        let mut head = vec![
+            icon("checklist", 13.0, muted),
+            words(self.say("任务清单", "Tasks"), 12.5, theme.foreground).medium(),
+            words(count, 12.0, muted),
+        ];
+        let current = tasks.current().map(Task::text).unwrap_or_default();
+        head.push(if open {
+            words(&tasks.about, 12.0, muted).grow()
+        } else {
+            words(current, 12.5, muted).grow()
+        });
+        let sign = if open { "chevron.down" } else { "chevron.up" };
+        head.push(icon(sign, 10.0, muted));
+        let own = chat.id.clone();
+        let head = row(head)
+            .name("tasks")
+            .gap(8.0)
+            .height(32.0)
+            .pad_x(12.0)
+            .on_click(on(move |desk| desk.fold_tasks(&own)));
+        let mut parts = vec![head];
+        if open {
+            let lines = tasks.all.iter().map(|task| {
+                let (sign, color) = match task.stand {
+                    Stand::Waits => ("circle", muted),
+                    Stand::Goes => ("circle.inset.filled", theme.info),
+                    Stand::Done => ("checkmark.circle.fill", theme.success),
+                    Stand::Skipped => ("minus.circle", muted),
+                    Stand::Failed => ("xmark.circle", theme.destructive),
+                };
+                let mut told = span(task.text());
+                if matches!(task.stand, Stand::Done | Stand::Skipped) {
+                    told = told.strike();
+                }
+                let shown = match task.stand {
+                    Stand::Goes => spans(vec![told], 12.5, theme.foreground).medium(),
+                    Stand::Waits => spans(vec![told], 12.5, theme.foreground),
+                    _ => spans(vec![told], 12.5, muted),
+                };
+                let line = row([icon(sign, 12.0, color), shown.grow()]);
+                line.name("task").gap(8.0).height(LINE)
+            });
+            let lines = scroll([column(lines).pad(0.0, 12.0, 8.0, 12.0)]);
+            parts.push(lines.up_to(TALLEST));
+        }
+        let card = column(parts)
+            .key("tasks card")
+            .radius(14.0)
+            .clip()
+            .border(theme.border);
+        Some(card.background(theme.card))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool(name: &str, input: Value, output: &str) -> Item {
+        let output = json!({ "head": output });
+        let body = json!({ "kind": "tool-call", "name": name, "input": input, "state": "completed", "output": output });
+        Item::read(&json!({ "itemId": name, "body": body })).unwrap()
+    }
+
+    fn asks() -> Item {
+        let body = json!({ "kind": "message", "role": "user", "blocks": [] });
+        Item::read(&json!({ "itemId": "u", "body": body })).unwrap()
+    }
+
+    fn told(items: &[Item]) -> Vec<(String, Stand)> {
+        let all = tasks(items).map(|it| it.all).unwrap_or_default();
+        all.iter()
+            .map(|it| (it.text().to_owned(), it.stand))
+            .collect()
+    }
+
+    #[test]
+    fn reads_the_lists_of_each_agent() {
+        let goes = |title: &str| vec![(title.to_owned(), Stand::Goes)];
+        let todos =
+            json!({ "todos": [{ "content": "a", "activeForm": "A…", "status": "in_progress" }] });
+        assert_eq!(told(&[tool("TodoWrite", todos, "")]), goes("A…"));
+        let plan =
+            json!({ "plan": [{ "step": "b", "status": "inProgress" }], "explanation": "why" });
+        let plan = [tool("update_plan", plan, "")];
+        assert_eq!(told(&plan), goes("b"));
+        assert_eq!(tasks(&plan).unwrap().about, "why");
+        let steps = json!({ "steps": "[{\"title\":\"c\",\"status\":\"in_progress\"}]" });
+        assert_eq!(told(&[tool("update_steps", steps, "")]), goes("c"));
+        assert_eq!(told(&[tool("Bash", json!({ "steps": [] }), "")]), []);
+    }
+
+    #[test]
+    fn follows_single_changes() {
+        let make =
+            |title: &str, output: &str| tool("TaskCreate", json!({ "subject": title }), output);
+        let set = |id: &str, status: &str| {
+            tool("TaskUpdate", json!({ "taskId": id, "status": status }), "")
+        };
+        let mut items = vec![
+            asks(),
+            make("one", "Task #1 created successfully: one"),
+            make("two", "Task #2 created successfully: two"),
+            set("1", "completed"),
+            set("2", "in_progress"),
+            set("9", "completed"),
+        ];
+        let one = |stand| ("one".to_owned(), stand);
+        let two = |stand| ("two".to_owned(), stand);
+        assert_eq!(told(&items), [one(Stand::Done), two(Stand::Goes)]);
+        // Something is left, so it stays even when the user goes on.
+        items.push(asks());
+        assert_eq!(told(&items), [one(Stand::Done), two(Stand::Goes)]);
+        items.push(set("2", "completed"));
+        assert_eq!(told(&items), [one(Stand::Done), two(Stand::Done)]);
+        items.push(asks());
+        assert_eq!(told(&items), []);
+        // What comes next is a list of its own.
+        items.push(make("three", "Task #3 created"));
+        assert_eq!(told(&items), [("three".to_owned(), Stand::Waits)]);
+        items.push(set("3", "deleted"));
+        assert_eq!(told(&items), []);
+    }
+}

@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="katex.min.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: transparent;
+        font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      }
+      #stage {
+        display: inline-block;
+        box-sizing: border-box;
+        padding: 12px 16px;
+        line-height: 1.4;
+      }
+      #stage,
+      #stage .katex,
+      #stage .katex * {
+        color: inherit;
+      }
+      #stage svg {
+        display: block;
+        max-width: 100%;
+        height: auto;
+      }
+      .katex-display {
+        margin: 0 !important;
+      }
+    </style>
+    <script src="katex.min.js"></script>
+    <script src="pele.global.js"></script>
+  </head>
+  <body>
+    <div id="stage"></div>
+    <script>
+      window.__renderDiagram = async function (payload) {
+        var stage = document.getElementById('stage')
+        try {
+          var data = typeof payload === 'string' ? JSON.parse(payload) : payload
+          var maxW = Math.max(120, Math.min(2000, Math.round(data.maxWidth || 720)))
+          var bg = data.bg || (data.dark ? '#1e1e1e' : '#ffffff')
+          var fg = data.fg || (data.dark ? '#e6e6e6' : '#1f1f1f')
+          document.body.style.background = bg
+          document.body.style.color = fg
+          stage.style.color = fg
+          stage.style.maxWidth = maxW + 'px'
+          stage.style.setProperty('--pele-bg', bg)
+          stage.style.setProperty('--pele-fg', fg)
+          stage.style.setProperty('--pele-muted', data.muted || (data.dark ? '#999' : '#666'))
+          stage.style.setProperty('--pele-line', fg)
+          stage.style.setProperty(
+            '--pele-surface',
+            data.surface || (data.dark ? '#2a2a2a' : '#f3f4f6')
+          )
+          stage.style.setProperty(
+            '--pele-surface-alt',
+            data.surface || (data.dark ? '#333' : '#e5e7eb')
+          )
+          stage.style.setProperty('--pele-border', data.border || (data.dark ? '#444' : '#d1d5db'))
+          stage.style.setProperty('--pele-accent', data.accent || '#3b82f6')
+          stage.innerHTML = ''
+
+          if (data.kind === 'mermaid') {
+            var res = window.pele.render(data.source || '', {
+              idPrefix: 'm' + (Date.now() % 100000),
+              fontFamily: '-apple-system, BlinkMacSystemFont, system-ui, sans-serif',
+              fontFamilyMono: 'ui-monospace, Menlo, monospace',
+              maxEdges: 500,
+              limit: 100000,
+              images: false
+            })
+            stage.innerHTML = res.svg
+            var svg = stage.querySelector('svg')
+            if (svg) {
+              svg.style.maxWidth = maxW - 32 + 'px'
+              svg.style.height = 'auto'
+            }
+          } else if (data.kind === 'katex') {
+            var html = window.katex.renderToString(data.source || '', {
+              displayMode: true,
+              throwOnError: false,
+              strict: false,
+              trust: false
+            })
+            stage.style.fontSize = '17px'
+            stage.innerHTML = html
+          } else {
+            return JSON.stringify({ ok: false, error: 'Unknown diagram kind: ' + data.kind })
+          }
+
+          if (document.fonts && document.fonts.ready) {
+            await document.fonts.ready
+          }
+          await new Promise(function (resolve) {
+            requestAnimationFrame(function () {
+              requestAnimationFrame(resolve)
+            })
+          })
+
+          var rect = stage.getBoundingClientRect()
+          var w = Math.max(16, Math.min(maxW, Math.ceil(rect.width)))
+          var h = Math.max(16, Math.min(2400, Math.ceil(rect.height)))
+          return JSON.stringify({ ok: true, width: w, height: h })
+        } catch (err) {
+          return JSON.stringify({ ok: false, error: String((err && err.message) || err) })
+        }
+      }
+    </script>
+  </body>
+</html>

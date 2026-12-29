@@ -1,0 +1,50 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-catppuccin-theme",
+  "publisher": "leonyellow",
+  "name": "Catppuccin",
+  "version": "1.1.0",
+  "execution": "data",
+  "description": "Soothing pastel themes: Mocha, Macchiato and Frappé for dark mode and Latte for light mode.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/catppuccin-theme",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "themes": [
+      {
+        "id": "catppuccin-mocha",
+        "title": "Catppuccin Mocha",
+        "path": "themes/mocha.json"
+      },
+      {
+        "id": "catppuccin-macchiato",
+        "title": "Catppuccin Macchiato",
+        "path": "themes/macchiato.json"
+      },
+      {
+        "id": "catppuccin-frappe",
+        "title": "Catppuccin Frappé",
+        "path": "themes/frappe.json"
+      },
+      {
+        "id": "catppuccin-latte",
+        "title": "Catppuccin Latte",
+        "path": "themes/latte.json"
+      }
+    ],
+    "terminalThemes": [
+      {
+        "id": "catppuccin-macchiato",
+        "title": "Catppuccin Macchiato",
+        "path": "terminal/macchiato.json"
+      },
+      {
+        "id": "catppuccin-frappe",
+        "title": "Catppuccin Frappé",
+        "path": "terminal/frappe.json"
+      }
+    ]
+  }
+}

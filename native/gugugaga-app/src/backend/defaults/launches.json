@@ -1,0 +1,175 @@
+{
+  "claude": {
+    "start": "claude",
+    "resume": "--resume {}",
+    "fork": "--resume {} --fork-session",
+    "env": { "DISABLE_AUTOUPDATER": "1" },
+    "prompt": "--",
+    "model": "--model {}",
+    "options": { "effort": "--effort {}", "fastMode": "--settings '{\"fastMode\":true}'" },
+    "permissions": {
+      "ask": "--permission-mode default",
+      "accept-edits": "--permission-mode acceptEdits",
+      "auto": "--permission-mode auto",
+      "full-access": "--dangerously-skip-permissions"
+    }
+  },
+  "codebuddy": {
+    "start": "codebuddy",
+    "prompt": "--",
+    "model": "--model {}",
+    "options": { "effort": "--effort {}" },
+    "permissions": { "full-access": "--dangerously-skip-permissions" }
+  },
+  "openclaude": {
+    "start": "openclaude",
+    "prompt": "--",
+    "permissions": { "full-access": "--dangerously-skip-permissions" }
+  },
+  "codex": {
+    "start": "codex",
+    "resume": "resume {}",
+    "fork": "fork {}",
+    "args": "-c check_for_update_on_startup=false",
+    "prompt": "--",
+    "model": "-m {}",
+    "options": {
+      "effort": "-c 'model_reasoning_effort=\"{}\"'",
+      "serviceTier": "-c 'service_tier=\"{}\"'"
+    },
+    "permissions": {
+      "ask": "-a on-request -s read-only -c approvals_reviewer=user",
+      "auto": "--approve-for-me",
+      "full-access": "--dangerously-bypass-approvals-and-sandbox"
+    }
+  },
+  "autohand": { "start": "autohand", "permissions": { "full-access": "--unrestricted" } },
+  "ante": { "start": "ante", "permissions": { "full-access": "--yolo" } },
+  "trae": { "start": "traecli", "prompt": "--", "permissions": { "full-access": "--yolo" } },
+  "opencode": {
+    "start": "opencode",
+    "resume": "--session {}",
+    "env": { "OPENCODE_DISABLE_AUTOUPDATE": "true" },
+    "prompt": "--prompt",
+    "model": "--model {}"
+  },
+  "opencode2": {
+    "start": "opencode2 --standalone",
+    "resume": "--session {}",
+    "env": { "OPENCODE_DISABLE_AUTOUPDATE": "true" },
+    "prompt": "--prompt"
+  },
+  "mimo-code": { "start": "mimo", "prompt": "--prompt" },
+  "minimax-code": { "start": "mcode", "prompt": "--" },
+  "pi": {
+    "start": "pi",
+    "env": { "PI_SKIP_VERSION_CHECK": "1" },
+    "prompt": "",
+    "model": "--model {}",
+    "options": { "effort": "--thinking {}" }
+  },
+  "omp": {
+    "start": "omp",
+    "prompt": "--",
+    "model": "--model {}",
+    "options": { "effort": "--thinking {}" }
+  },
+  "prime-agent": { "start": "prime-agent", "prompt": "--" },
+  "qoder": {
+    "start": "qodercli",
+    "prompt": "--prompt-interactive",
+    "permissions": { "full-access": "--dangerously-skip-permissions" }
+  },
+  "qoder-cn": {
+    "start": "qoderclicn",
+    "prompt": "--prompt-interactive",
+    "permissions": { "full-access": "--dangerously-skip-permissions" }
+  },
+  "antigravity": {
+    "start": "agy",
+    "resume": "--conversation {}",
+    "env": { "AGY_CLI_DISABLE_AUTO_UPDATE": "true" },
+    "prompt": "--prompt-interactive",
+    "model": "--model {}",
+    "options": { "effort": "--effort {}" },
+    "permissions": { "auto": "--mode auto", "full-access": "--dangerously-skip-permissions" }
+  },
+  "aider": {
+    "start": "aider",
+    "args": "--no-check-update --no-show-release-notes",
+    "permissions": { "full-access": "--yes-always" }
+  },
+  "goose": { "start": "goose", "permissionEnv": { "full-access": { "GOOSE_MODE": "auto" } } },
+  "amp": { "start": "amp", "permissions": { "full-access": "--dangerously-allow-all" } },
+  "kilo": { "start": "kilo" },
+  "kiro": { "start": "kiro-cli chat --tui", "permissions": { "full-access": "--trust-all-tools" } },
+  "crush": { "start": "crush", "permissions": { "full-access": "--yolo" } },
+  "aug": { "start": "auggie" },
+  "cline": { "start": "cline", "permissions": { "full-access": "--auto-approve true" } },
+  "freebuff": { "start": "freebuff" },
+  "codebuff": { "start": "codebuff" },
+  "command-code": {
+    "start": "command-code --trust",
+    "prompt": "--",
+    "permissions": { "full-access": "--yolo" }
+  },
+  "continue": { "start": "cn", "permissions": { "full-access": "--allow \"*\"" } },
+  "cursor": {
+    "start": "cursor-agent",
+    "args": "--disable-auto-update",
+    "prompt": "--",
+    "model": "--model {}",
+    "permissions": { "auto": "--auto-review", "full-access": "--yolo" }
+  },
+  "droid": { "start": "droid", "prompt": "", "permissions": { "full-access": "--auto high" } },
+  "kimi": {
+    "start": "kimi",
+    "env": { "KIMI_CODE_NO_AUTO_UPDATE": "1", "KIMI_CLI_NO_AUTO_UPDATE": "1" },
+    "permissions": { "full-access": "--auto" }
+  },
+  "mistral-vibe": { "start": "vibe", "permissions": { "full-access": "--agent auto-approve" } },
+  "qwen-code": { "start": "qwen", "permissions": { "full-access": "--approval-mode yolo" } },
+  "rovo": { "start": "acli rovodev run", "permissions": { "full-access": "--yolo" } },
+  "hermes": {
+    "start": "hermes chat --tui",
+    "prompt": "--query",
+    "permissions": { "full-access": "--yolo" }
+  },
+  "openclaw": { "start": "openclaw" },
+  "copilot": {
+    "start": "copilot",
+    "prompt": "-i",
+    "model": "--model {}",
+    "options": { "effort": "--reasoning-effort {}" },
+    "permissions": { "full-access": "--yolo" }
+  },
+  "grok": {
+    "start": "grok",
+    "env": { "GROK_DISABLE_AUTOUPDATER": "1" },
+    "prompt": "--",
+    "model": "-m {}",
+    "options": { "effort": "--reasoning-effort {}" },
+    "permissions": {
+      "ask": "--permission-mode default",
+      "full-access": "--permission-mode bypassPermissions"
+    }
+  },
+  "muse": {
+    "start": "muse --trust-workspace",
+    "model": "--model {}",
+    "options": { "effort": "--reasoning-effort {}" },
+    "permissions": { "full-access": "--yolo" }
+  },
+  "dsh": {
+    "start": "dsh-tui .",
+    "permissionEnv": { "full-access": { "DSH_PERMISSION_MODE": "danger-full-access" } }
+  },
+  "zcode": { "start": "zcode", "permissions": { "full-access": "--mode yolo" } },
+  "devin": {
+    "start": "devin",
+    "prompt": "--",
+    "permissions": { "full-access": "--permission-mode bypass --respect-workspace-trust false" }
+  },
+  "jcode": { "start": "jcode" },
+  "reasonix": { "start": "reasonix" }
+}

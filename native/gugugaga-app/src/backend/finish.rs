@@ -1,0 +1,152 @@
+//! Waits for a program, not for what it left running. A server that a hook or a start-up file began
+//! keeps the program's output open for as long as it lives, so the end of the output says nothing.
+
+use std::fs::File;
+use std::io::{ErrorKind, Read, Result};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::process::{Child, ExitStatus};
+use std::time::{Duration, Instant};
+
+/// How long those it left running may still add to its output.
+const LATE: Duration = Duration::from_millis(150);
+/// How long a group that is told to end may tidy up, such as git removing its locks.
+const GRACE: Duration = Duration::from_secs(2);
+/// Milliseconds between two looks at a program that is silent.
+const LONGEST_PAUSE: i32 = 20;
+/// The most a pipe holds.
+const PIPE: usize = 1 << 16;
+
+#[derive(Default)]
+pub struct Ended {
+    /// `None` when it was stopped.
+    pub status: Option<ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Reads what a program prints until it ends, and keeps the first `most` bytes of each kind. While it
+/// runs, `watch` sees what there is so far, and stops the program by answering true.
+pub fn wait(mut child: Child, most: usize, mut watch: impl FnMut(&Ended) -> bool) -> Result<Ended> {
+    drop(child.stdin.take());
+    let mut pipes = [
+        child.stdout.take().map(|it| File::from(OwnedFd::from(it))),
+        child.stderr.take().map(|it| File::from(OwnedFd::from(it))),
+    ];
+    let mut ended = Ended::default();
+    let mut chunk = vec![0; PIPE];
+    let mut pause = 1;
+    // When it ended, and how much of its own output each pipe may still hold since then.
+    let mut gone = None;
+    let mut left = [0_usize; 2];
+    loop {
+        let mut polls = pipes.each_ref().map(|pipe| libc::pollfd {
+            fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: both entries outlive the call, which passes over negative descriptors.
+        pause = match unsafe { libc::poll(polls.as_mut_ptr(), 2, pause) } {
+            0 => LONGEST_PAUSE.min(pause * 2),
+            1.. => 1,
+            // Interrupted, so it says nothing about the pipes.
+            _ => continue,
+        };
+        for (at, kept) in [&mut ended.stdout, &mut ended.stderr]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(pipe) = pipes[at].as_mut().filter(|_| polls[at].revents != 0) else {
+                left[at] = 0;
+                continue;
+            };
+            match pipe.read(&mut chunk) {
+                Ok(count @ 1..) => {
+                    kept.extend_from_slice(&chunk[..count.min(most - kept.len())]);
+                    left[at] = left[at].saturating_sub(count);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                _ => pipes[at] = None,
+            }
+        }
+        if gone.is_none() {
+            ended.status = child.try_wait()?;
+            if ended.status.is_some() {
+                gone = Some(Instant::now());
+                left = [PIPE; 2];
+            } else if watch(&ended) {
+                stop(child);
+                return Ok(ended);
+            }
+        }
+        let closed = pipes.iter().all(Option::is_none);
+        if gone.is_some_and(|it| closed || left == [0; 2] && it.elapsed() > LATE) {
+            return Ok(ended);
+        }
+    }
+}
+
+/// Ends a program, and everything it started when it leads a group of its own.
+fn stop(mut child: Child) {
+    let id = child.id() as i32;
+    // SAFETY: the call takes a number.
+    if unsafe { libc::getpgid(id) } == id {
+        // SAFETY: the call takes two numbers. The group is this child's own.
+        let tell = |signal| unsafe { libc::kill(-id, signal) } == 0;
+        tell(libc::SIGTERM);
+        let told = Instant::now();
+        // Signal 0 only asks whether anyone is left.
+        while tell(0) && told.elapsed() < GRACE {
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = child.try_wait();
+        }
+        tell(libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let killed = Instant::now();
+    while matches!(child.try_wait(), Ok(None)) {
+        if killed.elapsed() > GRACE {
+            // It hangs on a disk that is gone, where nothing reaches it.
+            std::thread::spawn(move || child.wait());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    fn start(script: &str) -> Child {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", script]).process_group(0);
+        shell.stdout(Stdio::piped()).stderr(Stdio::piped());
+        shell.spawn().unwrap()
+    }
+
+    #[test]
+    fn waits_for_the_program_and_not_for_what_it_left_running() {
+        let began = Instant::now();
+        // What is left never falls silent, either.
+        let child = start(
+            "for i in $(seq 3000); do sleep 0.01; echo >&2; done &
+             head -c 300000 /dev/zero; exit 3",
+        );
+        let group = child.id() as i32;
+        let ended = wait(child, usize::MAX, |_| false).unwrap();
+        assert_eq!(ended.status.unwrap().code(), Some(3));
+        assert_eq!(ended.stdout.len(), 300_000);
+        // SAFETY: the call takes two numbers. It succeeds because what was left still runs.
+        assert_eq!(unsafe { libc::kill(-group, libc::SIGKILL) }, 0);
+
+        // Stopping it stops what it is busy with.
+        let child = start("sleep 30; echo late");
+        let group = child.id() as i32;
+        assert!(wait(child, 9, |_| true).unwrap().status.is_none());
+        // SAFETY: the call takes two numbers. Nobody is left to be asked.
+        assert_ne!(unsafe { libc::kill(-group, 0) }, 0);
+        assert!(began.elapsed() < Duration::from_secs(15));
+    }
+}

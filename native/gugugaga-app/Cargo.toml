@@ -1,0 +1,162 @@
+[package]
+name = "gugugaga-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "gugugaga-app"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+notify = "8"
+png = "0.18"
+muda = { version = "0.19", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
+tao = "0.35"
+similar = "3"
+gugugaga-core = { path = "../gugugaga-core" }
+gugugaga-kit = { path = "../gugugaga-kit" }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+vte = "0.15"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+  "objc2-quartz-core",
+  "NSAlert",
+  "NSAppearance",
+  "NSApplication",
+  "NSBitmapImageRep",
+  "NSButton",
+  "NSCell",
+  "NSColor",
+  "NSColorSpace",
+  "NSControl",
+  "NSDockTile",
+  "NSEvent",
+  "NSGraphics",
+  "NSImage",
+  "NSImageRep",
+  "NSOpenPanel",
+  "NSPanel",
+  "NSPasteboard",
+  "NSPasteboardItem",
+  "NSResponder",
+  "NSRunningApplication",
+  "NSSavePanel",
+  "NSScreen",
+  "NSPrintInfo",
+  "NSView",
+  "NSWindow",
+  "NSWorkspace"
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "NSArray",
+  "NSData",
+  "NSDate",
+  "NSDictionary",
+  "NSDistributedNotificationCenter",
+  "NSError",
+  "NSFileManager",
+  "NSHTTPCookie",
+  "NSKeyValueObserving",
+  "NSNotification",
+  "NSGeometry",
+  "NSObject",
+  "NSOperation",
+  "NSSet",
+  "NSString",
+  "NSURL",
+  "NSURLAuthenticationChallenge",
+  "NSURLCredential",
+  "NSURLProtectionSpace",
+  "NSURLRequest",
+  "NSURLResponse",
+  "NSURLSession",
+  "NSUUID",
+  "NSUserDefaults",
+  "NSValue"
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+  "std",
+  "CGColor",
+  "CGPath",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+  "std",
+  "CALayer",
+  "CAShapeLayer",
+  "objc2-core-foundation",
+  "objc2-core-graphics"
+] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "UNNotification",
+  "UNNotificationContent",
+  "UNNotificationRequest",
+  "UNNotificationResponse",
+  "UNNotificationSettings",
+  "UNNotificationSound",
+  "UNNotificationTrigger",
+  "UNUserNotificationCenter",
+] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "objc2-app-kit",
+  "objc2-core-foundation",
+  "WKBackForwardList",
+  "WKBackForwardListItem",
+  "WKContentWorld",
+  "WKDownload",
+  "WKDownloadDelegate",
+  "WKFindConfiguration",
+  "WKFindResult",
+  "WKFrameInfo",
+  "WKHTTPCookieStore",
+  "WKNavigation",
+  "WKNavigationAction",
+  "WKNavigationDelegate",
+  "WKNavigationResponse",
+  "WKOpenPanelParameters",
+  "WKPDFConfiguration",
+  "WKPreferences",
+  "WKScriptMessage",
+  "WKScriptMessageHandler",
+  "WKSecurityOrigin",
+  "WKSnapshotConfiguration",
+  "WKUIDelegate",
+  "WKURLSchemeHandler",
+  "WKURLSchemeTask",
+  "WKUserContentController",
+  "WKUserScript",
+  "WKWebView",
+  "WKWebViewConfiguration",
+  "WKWebsiteDataStore",
+  "WKWindowFeatures",
+] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"

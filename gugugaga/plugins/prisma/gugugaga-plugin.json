@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-prisma",
+  "publisher": "leonyellow",
+  "name": "Prisma Syntax",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "Highlighting for .prisma schema files: block keywords, model names, scalar types and attributes.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/prisma",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "syntaxes": [
+      {
+        "id": "prisma",
+        "title": "Prisma",
+        "scopeName": "source.prisma",
+        "path": "syntaxes/prisma.tmLanguage.json",
+        "configuration": "syntaxes/language-configuration.json",
+        "extensions": [".prisma"]
+      }
+    ]
+  }
+}

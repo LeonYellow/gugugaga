@@ -1,0 +1,184 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Media</title>
+    <style>
+      :root {
+        --bg: #1e1e1e;
+        --card: #27272a;
+        --border: #3f3f46;
+        --fg: #f4f4f5;
+        --muted: #a1a1aa;
+        --accent: #3b82f6;
+      }
+      body.light {
+        --bg: #fafafa;
+        --card: #ffffff;
+        --border: #e4e4e7;
+        --fg: #18181b;
+        --muted: #71717a;
+        --accent: #2563eb;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', system-ui, sans-serif;
+        overflow: hidden;
+      }
+      .wrap {
+        box-sizing: border-box;
+        width: 100%;
+        height: 100%;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+      }
+      .card {
+        box-sizing: border-box;
+        max-width: min(760px, 100%);
+        width: 100%;
+        padding: 18px 20px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--card);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+      }
+      .title {
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--fg);
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      audio {
+        width: 100%;
+        max-width: 640px;
+      }
+      video {
+        max-width: 100%;
+        max-height: calc(100vh - 150px);
+        border-radius: 8px;
+        background: #000;
+      }
+      .speeds {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .speeds button {
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--muted);
+        border-radius: 5px;
+        padding: 3px 8px;
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+      .speeds button.active {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      .error {
+        color: #f87171;
+        font-size: 13px;
+        text-align: center;
+        max-width: 480px;
+        line-height: 1.5;
+      }
+      .meta {
+        font-size: 11.5px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap" id="wrap"></div>
+    <script>
+      ;(function () {
+        var rawHash = (location.hash || '').replace(/^#/, '')
+        var params = new URLSearchParams(rawHash)
+        var src = params.get('src') || ''
+        var mime = params.get('mime') || ''
+        var name = params.get('name') || 'Media'
+        var dark = params.get('dark') !== '0'
+        if (!dark) document.body.classList.add('light')
+
+        var wrap = document.getElementById('wrap')
+        if (!src) {
+          wrap.innerHTML = '<div class="error">No media source available.</div>'
+          return
+        }
+        var isVideo = mime.indexOf('video/') === 0
+        var card = document.createElement('div')
+        card.className = 'card'
+
+        var title = document.createElement('div')
+        title.className = 'title'
+        title.textContent = name
+        card.appendChild(title)
+
+        var player = document.createElement(isVideo ? 'video' : 'audio')
+        player.controls = true
+        player.preload = 'metadata'
+        if (isVideo) player.setAttribute('playsinline', '')
+        player.src = src
+        var meta = document.createElement('div')
+        meta.className = 'meta'
+        meta.id = 'meta'
+        player.addEventListener('loadedmetadata', function () {
+          var dur = Number.isFinite(player.duration) ? player.duration.toFixed(1) + 's' : 'live'
+          meta.textContent = 'Duration: ' + dur
+        })
+        player.addEventListener('error', function () {
+          var msg = document.createElement('div')
+          msg.className = 'error'
+          msg.textContent =
+            'Unable to play this media file. The file may be unavailable or use an unsupported codec.'
+          card.appendChild(msg)
+        })
+        card.appendChild(player)
+        card.appendChild(meta)
+
+        var speeds = document.createElement('div')
+        speeds.className = 'speeds'
+        var label = document.createElement('span')
+        label.textContent = 'Speed'
+        speeds.appendChild(label)
+        var buttons = []
+        ;[0.75, 1, 1.25, 1.5, 2].forEach(function (rate) {
+          var btn = document.createElement('button')
+          btn.textContent = rate + 'x'
+          if (rate === 1) btn.classList.add('active')
+          btn.addEventListener('click', function () {
+            player.playbackRate = rate
+            buttons.forEach(function (b) {
+              b.classList.toggle('active', b === btn)
+            })
+          })
+          buttons.push(btn)
+          speeds.appendChild(btn)
+        })
+        card.appendChild(speeds)
+        wrap.appendChild(card)
+      })()
+    </script>
+  </body>
+</html>

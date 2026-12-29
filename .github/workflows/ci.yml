@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native -> target
+
+      - name: Setup local Node/pnpm tooling and viewer assets
+        run: node gugugaga/gugugaga.mjs setup
+
+      - name: Harness, formatting, and lint checks
+        run: node gugugaga/gugugaga.mjs check
+
+      - name: Clippy (workspace)
+        run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Unit tests (workspace)
+        run: cargo test --manifest-path native/Cargo.toml --workspace
+
+      - name: Build GuguGaga
+        run: node gugugaga/gugugaga.mjs build

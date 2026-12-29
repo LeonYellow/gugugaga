@@ -1,0 +1,558 @@
+//! Chats: conversations with an agent that the interface draws itself instead of a terminal.
+//!
+//! A chat is its journal and, while it is used, the agent's program behind a [`driver::Driver`]. The
+//! program is started by the first message and may end at any time; the conversation goes on with the
+//! next one. The names and shapes the interface expects are in `src/shared/agent-session`.
+
+mod acp;
+pub mod activity;
+pub mod checkpoints;
+mod claude;
+mod codex;
+pub mod driver;
+pub mod goal;
+mod helpers;
+mod journal;
+pub mod models;
+pub mod overflow;
+mod process;
+pub mod rest;
+mod rpc;
+mod served;
+mod servers;
+mod session;
+mod steer;
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use super::{programs, runtime::Stream, wire, Answer, Backend, Document};
+use crate::host::lock;
+use session::Chat;
+
+/// Synthetic workspace id for standalone ChatGPT/Claude-style global chats.
+pub const GLOBAL_WORKSPACE: &str = "__global__";
+
+pub struct Chats {
+    /// What is known of each chat without opening its journal.
+    about: Document,
+    /// Live and cached model lists per agent.
+    pub models: models::Catalog,
+    folder: PathBuf,
+    open: Mutex<HashMap<String, Arc<Chat>>>,
+}
+
+impl Chats {
+    pub fn open(state: &Path) -> Self {
+        served::settle(state);
+        Self {
+            about: Document::open(state, "chats", || json!({})),
+            models: models::Catalog::open(state),
+            folder: state.join("chats"),
+            open: Mutex::default(),
+        }
+    }
+
+    pub fn flush(&self) {
+        self.about.flush();
+        self.models.flush();
+    }
+
+    pub fn publish_availability(&self, backend: &Backend) {
+        let piece = availability();
+        backend
+            .runtime
+            .publish(backend, "agentSession.subscribeAvailability", &piece);
+    }
+
+    /// What to start Codex with outside of a chat, so that it knows the same models as in one.
+    pub fn codex_arguments(folder: &str) -> Vec<String> {
+        served::codex_arguments(Some(folder))
+    }
+
+    /// Ends every agent, as the app itself ends.
+    pub fn stop(&self) {
+        for chat in lock(&self.open).values() {
+            chat.stop();
+        }
+    }
+
+    /// Ends the agents of a workspace that goes to sleep, and names their chats.
+    pub fn sleep(&self, workspace: &str) -> Vec<String> {
+        let all: Vec<_> = lock(&self.open)
+            .iter()
+            .map(|(id, chat)| (id.clone(), Arc::clone(chat)))
+            .collect();
+        all.into_iter()
+            .filter(|(_, chat)| chat.workspace() == workspace && chat.halt())
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn find(&self, backend: &Backend, id: &str) -> Result<Arc<Chat>, String> {
+        let mut open = lock(&self.open);
+        if let Some(chat) = open.get(id) {
+            return Ok(Arc::clone(chat));
+        }
+        let about = self.about.read()[id].clone();
+        if about.is_null() {
+            return Err("structured_agent_session_not_found".into());
+        }
+        let chat = Chat::open(backend, id, about, &self.folder);
+        open.insert(id.to_owned(), Arc::clone(&chat));
+        Ok(chat)
+    }
+
+    fn save(&self, id: &str, about: Value) {
+        self.about.change(|all| all[id] = about);
+    }
+
+    /// The agent, the name and the workspace of a chat.
+    pub fn about(&self, id: &str) -> Value {
+        self.about.read()[id].clone()
+    }
+
+    /// Creates a new chat tab right beside `previous_id` and dispatches a continued message into it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_continuation(
+        &self,
+        backend: &Backend,
+        previous_id: &str,
+        workspace: &str,
+        agent: &str,
+        options: Value,
+        new_title: &str,
+        old_title: &str,
+        pct: u64,
+        message_id: &str,
+        params: &Value,
+        handoff_prompt: String,
+    ) -> Result<String, String> {
+        let id = super::new_id();
+        let about = json!({
+            "workspace": workspace,
+            "agent": agent,
+            "created": super::now(),
+            "name": new_title,
+            "named": false,
+            "options": options,
+        });
+        self.save(&id, about);
+        let chat = self.find(backend, &id)?;
+        let previous_tab = format!("structured-agent-session-{previous_id}");
+        let new_tab = format!("structured-agent-session-{id}");
+        if backend.layout.tab(workspace, &previous_tab).is_some() {
+            let command = json!({
+                "type": "openAgentSessionTab",
+                "workspace": workspace,
+                "tabId": new_tab,
+                "sessionId": id,
+                "agent": agent,
+                "afterTabId": previous_tab,
+            });
+            backend.layout.apply(backend, &command);
+            super::tabs::focus_chat_tab(backend, workspace, &new_tab);
+        }
+        chat.publish_status();
+        chat.accept_handoff(message_id, params, handoff_prompt, old_title, pct);
+        Ok(id)
+    }
+
+    /// The state of a chat that is open.
+    pub fn summary(&self, id: &str) -> Option<Value> {
+        let chat = lock(&self.open).get(id).cloned()?;
+        Some(chat.summary())
+    }
+
+    pub fn summaries(&self, backend: &Backend) -> Vec<Value> {
+        let ids: Vec<String> = match self.about.read().as_object() {
+            Some(all) => all.keys().cloned().collect(),
+            None => Vec::new(),
+        };
+        let chats = ids.iter().filter_map(|id| self.find(backend, id).ok());
+        chats.map(|chat| chat.summary()).collect()
+    }
+}
+
+/// What the interface calls the place where a chat is shown, whichever tab that is.
+pub fn pane_key(id: &str) -> String {
+    let hash = session::digest(id);
+    let leaf = [
+        &hash[..8],
+        &hash[8..12],
+        &format!("4{}", &hash[13..16]),
+        &format!("a{}", &hash[17..20]),
+        &hash[20..32],
+    ];
+    format!("structured-agent-session-{id}:{}", leaf.join("-"))
+}
+
+fn catalogue() -> Vec<Value> {
+    let mut all = vec![
+        json!({ "agent": "claude", "capabilities": {
+            "rewind": true, "compact": true, "compactInstructions": true, "mcpServers": false,
+            "threadGoal": false, "contextUsage": true, "imagePrompts": true, "steering": "inject",
+            "approvalEnforcement": "provider",
+        } }),
+        json!({ "agent": "codex", "capabilities": {
+            "rewind": true, "compact": true, "mcpServers": false, "threadGoal": false,
+            "contextUsage": true, "imagePrompts": true, "steering": "inject",
+            "approvalEnforcement": "provider",
+        } }),
+    ];
+    all.extend(acp::agents().map(|agent| {
+        json!({ "agent": agent, "capabilities": {
+            "rewind": true, "compact": false, "mcpServers": false, "threadGoal": false,
+            "contextUsage": true, "imagePrompts": true, "steering": "queue",
+            "approvalEnforcement": "gugugaga",
+        } })
+    }));
+    all
+}
+
+fn is_installed(agent: &str) -> bool {
+    let command = match agent {
+        "claude" | "codex" => agent,
+        other => match acp::command_of(other) {
+            Some(command) => command,
+            None => return false,
+        },
+    };
+    programs::find(command).is_some()
+}
+
+fn availability() -> Value {
+    let agents = catalogue().into_iter().map(|it| {
+        let there = is_installed(it["agent"].as_str().unwrap_or_default());
+        json!({
+            "agent": it["agent"],
+            "state": if there { "available" } else { "unknown" },
+            "chatProgram": if there { "available" } else { "missing" },
+        })
+    });
+    json!({ "type": "availability", "agents": agents.collect::<Value>() })
+}
+
+/// What an agent in a chat can be told it may do by itself.
+pub fn permissions(agent: &str) -> Vec<&'static str> {
+    let decides = match agent {
+        "claude" | "codex" => true,
+        other => acp::decides(other),
+    };
+    let mut ways = vec!["ask", "accept-edits", "auto", "full-access"];
+    ways.retain(|it| match *it {
+        "accept-edits" => agent != "codex",
+        "auto" => decides,
+        _ => true,
+    });
+    ways
+}
+
+/// What an agent may do without asking in a new chat.
+pub fn permission(backend: &Backend, agent: &str) -> String {
+    let own = backend.preferences.setting("agentPermissionOverrides");
+    let general = backend.preferences.setting("agentPermissionDefault");
+    let chosen = own[agent].as_str().or_else(|| general.as_str());
+    chosen.unwrap_or("full-access").to_owned()
+}
+
+fn create(backend: &Backend, params: &Value) -> Answer {
+    let chats = &backend.chats;
+    let id = params["envelope"]["sessionId"].as_str().unwrap_or_default();
+    let agent = params["agent"].as_str().unwrap_or_default();
+    if id.is_empty() || agent.is_empty() {
+        return Err("invalid_params".into());
+    }
+    if chats.about.read()[id].is_null() {
+        let workspace = params["worktree"]
+            .as_str()
+            .or_else(|| params["location"]["workspaceId"].as_str());
+        let workspace = workspace.unwrap_or_default().trim_start_matches("id:");
+        let mut options = params["options"].as_object().cloned().unwrap_or_default();
+        options
+            .entry("permissionMode")
+            .or_insert_with(|| json!(permission(backend, agent)));
+        // What the user chose for all of its kind, unless this one is to be otherwise.
+        let settings = backend.preferences.settings();
+        let usual = super::launches::chat_options(&settings, agent, &Value::Null);
+        for (name, value) in usual.as_object().into_iter().flatten() {
+            options.entry(name).or_insert_with(|| value.clone());
+        }
+        // Null stands for a choice that is left to the agent.
+        options.retain(|_, value| !value.is_null());
+        let mut about = json!({
+            "workspace": workspace, "agent": agent, "created": super::now(), "options": options,
+        });
+        if let Some(cw) = params["contextWorkspace"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            about["contextWorkspace"] = json!(cw);
+        }
+        if let Some(cf) = params["contextFolder"].as_str().filter(|s| !s.is_empty()) {
+            about["contextFolder"] = json!(cf);
+        }
+        if let Some(forked) = params["forkedFrom"].as_str().filter(|s| !s.is_empty()) {
+            about["forkedFrom"] = json!(forked);
+        }
+        if let Some(name) = params["name"]
+            .as_str()
+            .or_else(|| params["title"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            about["name"] = json!(name);
+            about["named"] = json!(params["named"] != false);
+        }
+        if params["resumeFrom"].is_object() {
+            super::history::seed_resumed_chat(
+                backend,
+                &chats.folder,
+                id,
+                agent,
+                &mut about,
+                &params["resumeFrom"],
+            );
+        }
+        chats.save(id, about);
+    }
+    let chat = chats.find(backend, id)?;
+    // The interface opens the tab itself; other callers leave that to us.
+    let tab = format!("structured-agent-session-{id}");
+    if chat.workspace() != GLOBAL_WORKSPACE
+        && backend.layout.tab(&chat.workspace(), &tab).is_none()
+        && params["surfaceTab"] != false
+    {
+        let command = json!({
+            "type": "openAgentSessionTab", "workspace": chat.workspace(), "tabId": tab,
+            "sessionId": id, "agent": agent,
+        });
+        backend.layout.apply(backend, &command);
+    }
+    let mut value = json!({
+        "sessionId": id,
+        "fence": chat.fence(),
+        "page": chat.page("tail", &Value::Null, None),
+        "unconfirmedClientMessageIds": [],
+        "tabId": tab,
+    });
+    chat.publish_status();
+    let first = &params["firstMessage"];
+    if first.is_object() {
+        let mut message = first.clone();
+        message["envelope"] = json!({ "clientOperationId": first["clientMessageId"] });
+        value["firstMessage"] = chat.send(&message)?["submission"].clone();
+    } else {
+        chat.warm();
+    }
+    Ok(chat.did(value))
+}
+
+/// Starts to follow a chat, or the list of them.
+pub fn subscribe(backend: &Backend, stream: &Stream) -> Option<Result<(), String>> {
+    stream
+        .method
+        .starts_with("agentSession.")
+        .then(|| begin(backend, stream))
+}
+
+fn begin(backend: &Backend, stream: &Stream) -> Result<(), String> {
+    match stream.method.as_str() {
+        "agentSession.subscribe" => {
+            let id = stream.params["sessionId"].as_str().unwrap_or_default();
+            backend.chats.find(backend, id)?.follow(stream);
+        }
+        "agentSession.subscribeStatus" => {
+            let sessions = backend.chats.summaries(backend);
+            let names = sessions.iter().map(|it| {
+                json!({
+                    "sessionId": it["sessionId"], "conversationName": it["conversationName"],
+                    "agent": it["agent"], "forkedFrom": it["forkedFrom"],
+                })
+            });
+            let piece = json!({
+                "type": "snapshot", "namingActiveSessionIds": [],
+                "conversationNames": names.collect::<Value>(), "sessions": sessions,
+            });
+            backend.runtime.begin(backend, stream, &piece);
+        }
+        "agentSession.subscribeAvailability" => {
+            let own = backend.clone();
+            let stream = stream.clone();
+            backend.runtime.follow(&stream);
+            std::thread::spawn(move || own.runtime.send(&own, &stream, &availability()));
+        }
+        "agentSession.subscribeTurnCompletions" => backend.runtime.follow(stream),
+        _ => return Err("structured_agent_session_unsupported".into()),
+    }
+    Ok(())
+}
+
+pub fn answer(backend: &Backend, method: &str, params: &Value) -> Option<Answer> {
+    let method = method.strip_prefix("agentSession.")?;
+    Some(call(backend, method, params))
+}
+
+fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
+    let chats = &backend.chats;
+    match method {
+        "agents" => return Ok(json!({ "agents": catalogue() })),
+        "createSupport" => {
+            let agent = params["agent"].as_str().unwrap_or_default();
+            return Ok(if is_installed(agent) {
+                json!({ "supported": true, "seedOptions": { "permissionMode": permission(backend, agent) } })
+            } else {
+                json!({ "supported": false, "reason": "programMissing" })
+            });
+        }
+        "modelCatalog" => {
+            return Ok(chats.models.read(backend, params));
+        }
+        "allModels" => {
+            let relist = params["relist"] == true || params["forceRefresh"] == true;
+            let mut entries = Vec::new();
+            for item in catalogue() {
+                let agent = item["agent"].as_str().unwrap_or_default();
+                if agent.is_empty() || !is_installed(agent) {
+                    continue;
+                }
+                let catalog = chats.models.read(
+                    backend,
+                    &json!({
+                        "agent": agent,
+                        "waitForListing": false,
+                        "relist": relist,
+                    }),
+                );
+                entries.push(json!({
+                    "agent": agent,
+                    "models": catalog["models"].as_array().cloned().unwrap_or_default(),
+                    "listingInProgress": catalog["listingInProgress"] == true,
+                }));
+            }
+            return Ok(json!({ "agents": entries }));
+        }
+        "create" | "ensure" => return create(backend, params),
+        "fork" => return chats.fork_chat(backend, params),
+        "restartLaunchSettled" => return Ok(json!({ "sessions": [] })),
+        "restartResumable" | "restartResumableDismiss" => {
+            return Ok(json!({ "sessions": [], "failed": [] }));
+        }
+        "hold" => {
+            // Somebody looks at it, and will likely write.
+            let id = params["sessionId"].as_str().unwrap_or_default();
+            if let Ok(chat) = chats.find(backend, id) {
+                chat.warm();
+            }
+            return Ok(json!({ "held": true }));
+        }
+        "release" => return Ok(json!({ "released": true })),
+        "acknowledgeAttention" => return Ok(json!({ "acknowledged": true })),
+        "liveTextShown" | "unsubscribe" | "reveal" => return Ok(wire::undefined()),
+        "sleepWorkspace" => {
+            let workspace = params["workspaceId"].as_str().unwrap_or_default();
+            return Ok(json!({ "stoppedSessionIds": chats.sleep(workspace) }));
+        }
+        _ => {}
+    }
+    let id = params["sessionId"]
+        .as_str()
+        .or_else(|| params["envelope"]["sessionId"].as_str());
+    let id = id.unwrap_or_default();
+    let chat = chats.find(backend, id)?;
+    match method {
+        "send" => chat.send(params).map(|value| chat.did(value)),
+        "cancel" => {
+            let value = chat.cancel(params);
+            Ok(chat.did(value))
+        }
+        "respondToApproval" => {
+            let option = params["optionId"].as_str().unwrap_or_default();
+            let words = params["feedback"].as_str();
+            chat.decide(params["itemId"].as_str().unwrap_or_default(), option, words)
+                .map(|value| chat.did(value))
+        }
+        "respondToQuestion" => {
+            let answers = params["answers"].as_array().cloned().unwrap_or_default();
+            chat.reply(params["itemId"].as_str().unwrap_or_default(), &answers)
+                .map(|value| chat.did(value))
+        }
+        "setOption" => {
+            let (key, value) = (params["key"].as_str(), params["value"].as_str());
+            let changed = chat.set_option(key.unwrap_or_default(), value.unwrap_or_default());
+            Ok(chat.did(changed))
+        }
+        "switchModel" => {
+            let agent = params["agent"].as_str().unwrap_or_default();
+            let model = params["model"].as_str();
+            let effort = params["effort"].as_str();
+            chat.switch_model(agent, model, effort)
+                .map(|value| chat.did(value))
+        }
+        "setContext" => {
+            let ws = params["workspaceId"].as_str();
+            let folder = params["folderPath"].as_str();
+            chat.set_context(ws, folder).map(|value| chat.did(value))
+        }
+        "setGoal" => chat.set_goal(params).map(|value| chat.did(value)),
+        "stopGoal" => chat.stop_goal().map(|value| chat.did(value)),
+        "previewRewind" => chat.preview_rewind(params),
+        "rewind" => chat.rewind(params).map(|value| chat.did(value)),
+        "setTargetSelection" => Ok(chat.did(json!({ "stagedTargetSelection": null }))),
+        "options" => Ok(chat.options(&chats.models.peek(&chat.agent()))),
+        "commands" => Ok(chat.commands()),
+        "history" => Ok(json!({ "ok": true, "page": chat.page(
+            params["direction"].as_str().unwrap_or("tail"),
+            &params["cursor"],
+            params["limit"].as_u64(),
+        ) })),
+        "currentRequests" => Ok(chat.current_requests()),
+        "item" => chat.item(params["itemId"].as_str().unwrap_or_default()),
+        "conversationOutline" => Ok(chat.outline()),
+        "find" => Ok(chat.find(params)),
+        "rename" => {
+            chat.rename(params["name"].as_str().or_else(|| params["title"].as_str()));
+            Ok(json!({ "renamed": true }))
+        }
+        "conversationCommand" => {
+            let instructions = params["instructions"].as_str().unwrap_or_default();
+            chat.command(params["command"].as_str().unwrap_or_default(), instructions)
+                .map(|value| chat.did(value))
+        }
+        "queuedMessageDelete"
+        | "queuedMessageSend"
+        | "queuedMessageUpdate"
+        | "queuedMessageMove"
+        | "queuedMessagesResume"
+        | "queuedMessagesSendAll"
+        | "queuedMessageEditHold" => chat.queue(method, params).map(|value| chat.did(value)),
+        "close" => {
+            chat.stop();
+            lock(&chats.open).remove(id);
+            Ok(json!({ "closed": true }))
+        }
+        "delete" => {
+            chat.stop();
+            chat.remove_files();
+            lock(&chats.open).remove(id);
+            chats.about.change(|all| {
+                if let Some(all) = all.as_object_mut() {
+                    all.remove(id);
+                }
+            });
+            let removed = json!({ "type": "removed", "sessionIds": [id] });
+            backend
+                .runtime
+                .publish(backend, "agentSession.subscribeStatus", &removed);
+            Ok(json!({ "deleted": true }))
+        }
+        "handoffStatus" => Ok(json!({ "status": "none" })),
+        "accountUsage" => Ok(Value::Null),
+        "signInEnv" => Ok(json!({ "env": {} })),
+        "mcp" => Ok(json!({ "servers": [] })),
+        "continuationContext" => Ok(chat.continuation_context()),
+        _ => Err(format!("agentSession.{method} is not available yet")),
+    }
+}

@@ -1,0 +1,50 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-jinja",
+  "publisher": "leonyellow",
+  "name": "Jinja Syntax",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "Syntax highlighting for Jinja templates, on their own and inside HTML.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/jinja",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "syntaxes": [
+      {
+        "id": "jinja",
+        "title": "Jinja",
+        "scopeName": "source.jinja",
+        "path": "syntaxes/jinja.tmLanguage.json",
+        "configuration": "syntaxes/language-configuration.json",
+        "extensions": [".j2", ".jinja", ".jinja2"]
+      },
+      {
+        "id": "jinja-html",
+        "title": "Jinja HTML",
+        "scopeName": "text.html.jinja",
+        "path": "syntaxes/jinja-html.tmLanguage.json",
+        "configuration": "syntaxes/jinja-html-configuration.json",
+        "extensions": [
+          ".html.j2",
+          ".htm.j2",
+          ".xhtml.j2",
+          ".html.jinja",
+          ".htm.jinja",
+          ".xhtml.jinja",
+          ".html.jinja2",
+          ".htm.jinja2",
+          ".xhtml.jinja2"
+        ]
+      },
+      {
+        "id": "html",
+        "title": "HTML grammar dependency",
+        "scopeName": "text.html.basic",
+        "path": "syntaxes/html.tmLanguage.json"
+      }
+    ]
+  }
+}

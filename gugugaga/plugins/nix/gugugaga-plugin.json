@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-nix",
+  "publisher": "leonyellow",
+  "name": "Nix Syntax",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "Syntax highlighting and editor configuration for Nix files.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/nix",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "syntaxes": [
+      {
+        "id": "nix",
+        "title": "Nix",
+        "scopeName": "source.nix",
+        "path": "syntaxes/nix.tmLanguage.json",
+        "configuration": "syntaxes/language-configuration.json",
+        "extensions": [".nix"]
+      }
+    ]
+  }
+}

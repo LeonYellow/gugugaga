@@ -1,0 +1,199 @@
+//! A sheet over the conversation in which one can watch what a helper does.
+
+use gugugaga_kit::element::*;
+use gugugaga_kit::list::{List, Place, RowHeight, END};
+use gugugaga_kit::menu::Item;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::helpers::{helpers, Helper, Way};
+use super::page::{duration, way_sign, TEXT};
+use super::{rows, Chat, WIDEST};
+use crate::backend::now;
+use crate::desk::parts::*;
+use crate::desk::Desk;
+
+/// How much of the page it takes, and what is left around it.
+const SHARE: f64 = 0.82;
+const EDGE: f64 = 12.0;
+
+/// The helper that is watched.
+pub struct Watched {
+    id: String,
+    place: Rc<RefCell<Option<Place>>>,
+}
+
+impl Desk {
+    pub(super) fn helpers_of(&self, chat: &Chat) -> Rc<Vec<Helper>> {
+        let book = chat.book.borrow();
+        let root = self.chat_folder(&chat.id);
+        Rc::new(helpers(&book.journal.items, &root, self.chinese))
+    }
+
+    pub(super) fn look_at_helper(&mut self, chat: &str, id: &str) {
+        if let Some(chat) = self.chats.get_mut(chat) {
+            chat.writing.focused = false;
+            chat.watched = Some(Watched {
+                id: id.to_owned(),
+                place: Rc::default(),
+            });
+            // Nothing typed now is meant for the agent.
+            self.window.makeFirstResponder(None);
+        }
+    }
+
+    /// Whether a helper of the current chat is watched.
+    pub(in crate::desk) fn watches_helper(&self) -> bool {
+        let chat = self.current_chat();
+        let chat = chat.and_then(|it| self.chats.get(&it));
+        chat.is_some_and(|chat| {
+            let watched = chat.watched.as_ref();
+            watched.is_some_and(|own| self.helpers_of(chat).iter().any(|it| it.is(&own.id)))
+        })
+    }
+
+    pub(in crate::desk) fn leave_helper(&mut self) {
+        let chat = self.current_chat();
+        if let Some(chat) = chat.and_then(|it| self.chats.get_mut(&it)) {
+            chat.watched = None;
+            chat.writing.focused = true;
+        }
+    }
+
+    /// Tells that helpers are at work, which they can be while the agent itself is not.
+    pub(super) fn helpers_line(&self, chat: &Chat, all: &[Helper]) -> Option<Element> {
+        let theme = &self.theme;
+        let works = |it: &&Helper| it.way == Way::Works;
+        let first = all.iter().find(works)?;
+        let count = all.iter().filter(works).count();
+        let told = match (count, self.chinese) {
+            (1, true) => "1 个助手在工作".to_owned(),
+            (1, false) => "1 helper is at work".to_owned(),
+            (_, true) => format!("{count} 个助手在工作"),
+            (_, false) => format!("{count} helpers are at work"),
+        };
+        let (own, id) = (chat.id.clone(), first.id.clone());
+        let line = row([
+            spinner(12.0),
+            words(told, 12.5, theme.foreground).medium(),
+            words(&first.title, 12.5, theme.muted_foreground).grow(),
+            icon("chevron.up", 10.0, theme.muted_foreground),
+        ]);
+        let look = on(move |desk: &mut Self| desk.look_at_helper(&own, &id));
+        Some(
+            line.key("helpers at work")
+                .name("helpers at work")
+                .gap(8.0)
+                .height(32.0)
+                .pad_x(12.0)
+                .radius(14.0)
+                .border(theme.border)
+                .background(theme.card)
+                .hover(theme.accent.alpha(0.5))
+                .on_click(look),
+        )
+    }
+
+    /// Lists all helpers, so that one can go from one to the next.
+    fn helper_choices(chat: String, all: Rc<Vec<Helper>>, now: &str) -> Rc<dyn Fn() -> Vec<Item>> {
+        let now = now.to_owned();
+        Rc::new(move || {
+            let one = |helper: &Helper| -> Item {
+                let (chat, id) = (chat.clone(), helper.id.clone());
+                let title = format!("{}{}", "    ".repeat(helper.depth), helper.title);
+                let choose = item(title, move |desk| desk.look_at_helper(&chat, &id));
+                let sign = match helper.way {
+                    Way::Works => "circle.dotted",
+                    Way::Done => "checkmark.circle",
+                    Way::Failed => "xmark.circle",
+                    Way::Stopped => "minus.circle",
+                };
+                choose.symbol(sign).checked(helper.id == now).into()
+            };
+            all.iter().map(one).collect()
+        })
+    }
+
+    pub(super) fn helper_sheet(
+        &self,
+        chat: &Chat,
+        all: &Rc<Vec<Helper>>,
+        (across, high): (f64, f64),
+    ) -> Option<Element> {
+        let theme = &self.theme;
+        let watched = chat.watched.as_ref()?;
+        let helper = all.iter().find(|it| it.is(&watched.id))?;
+        let muted = theme.muted_foreground;
+        let items = Self::helper_choices(chat.id.clone(), Rc::clone(all), &helper.id);
+        let title = vec![words(&helper.title, TEXT, theme.foreground)
+            .semibold()
+            .shrink()];
+        let took = match helper.way {
+            Way::Works => now().saturating_sub(helper.started),
+            _ => helper.ended.saturating_sub(helper.started),
+        };
+        let mut head = vec![
+            row([way_sign(theme, helper.way, 14.0)]).width(18.0),
+            if all.len() > 1 {
+                chooser(theme, "watched helper", title, items)
+            } else {
+                row(title).name("watched helper").height(28.0).shrink()
+            },
+            words(helper.about.join(" · "), 12.0, muted).shrink(),
+            space(),
+        ];
+        if took >= 1000 {
+            head.push(words(duration(self.chinese, took), 12.0, muted));
+        }
+        let close = self.say("关闭", "Close");
+        head.push(symbol(theme, "xmark", close, on(Self::leave_helper)));
+        let head = row(head).gap(8.0).height(44.0).pad(0.0, 10.0, 0.0, 14.0);
+
+        let wide = across - 2.0 * EDGE;
+        let width = (wide - 40.0).clamp(180.0, WIDEST);
+        let shown = {
+            let mut book = chat.book.borrow_mut();
+            let counts = book.parts();
+            let about = (helper.id.as_str(), helper.call, helper.way == Way::Works);
+            rows::of_helper(&book.journal.items, about, &book.open, |at| counts[at])
+        };
+        let body = if shown.is_empty() {
+            let said = self.say("它还没有动静", "It has not done anything yet");
+            row([words(said, 13.0, muted)]).justify(Align::Center)
+        } else {
+            let (keys, page) = self.page_of(chat, all, shown, width);
+            list(List {
+                margin: 16.0,
+                place: Some(Rc::clone(&watched.place)),
+                reveal: Some((0, END)),
+                ..List::new(
+                    keys.len(),
+                    RowHeight::About(46.0),
+                    move |at| keys[at].clone(),
+                    move |at| page.row(at),
+                )
+            })
+            .name("conversation of the helper")
+            .key(format!("helper {}", helper.id))
+        };
+        let tall = (high * SHARE).clamp(220.0, (high - 2.0 * EDGE).max(220.0));
+        let sheet = column([head, line(theme.border), body.grow()])
+            .key("helper sheet")
+            .name("helper sheet")
+            .height(tall)
+            .radius(14.0)
+            .clip()
+            .border(theme.border)
+            .background(theme.popover)
+            .shadow()
+            // A click in there does not mean what lies behind.
+            .on_click(on(|_| {}));
+        let layer = column([space(), sheet])
+            .key("helper layer")
+            .name("beside the helper sheet")
+            .pad(0.0, EDGE, EDGE, EDGE)
+            .background(theme.scrim)
+            .on_click(on(Self::leave_helper));
+        Some(layer.cover())
+    }
+}

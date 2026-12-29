@@ -1,0 +1,40 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-night-owl-theme",
+  "publisher": "leonyellow",
+  "name": "Night Owl",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "Sarah Drasner's Night Owl, tuned for late-night coding, and its Light Owl daytime companion.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/night-owl-theme",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "themes": [
+      {
+        "id": "night-owl",
+        "title": "Night Owl",
+        "path": "themes/night-owl.json"
+      },
+      {
+        "id": "night-owl-light",
+        "title": "Night Owl Light",
+        "path": "themes/night-owl-light.json"
+      }
+    ],
+    "terminalThemes": [
+      {
+        "id": "night-owl",
+        "title": "Night Owl",
+        "path": "terminal/night-owl.json"
+      },
+      {
+        "id": "night-owl-light",
+        "title": "Night Owl Light",
+        "path": "terminal/night-owl-light.json"
+      }
+    ]
+  }
+}

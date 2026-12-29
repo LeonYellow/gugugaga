@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-gleam",
+  "publisher": "leonyellow",
+  "name": "Gleam Syntax",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "Syntax highlighting, comment toggling and bracket matching for Gleam files.",
+  "license": "MIT AND Apache-2.0",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/gleam",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "syntaxes": [
+      {
+        "id": "gleam",
+        "title": "Gleam",
+        "scopeName": "source.gleam",
+        "path": "syntaxes/gleam.tmLanguage.json",
+        "configuration": "syntaxes/language-configuration.json",
+        "extensions": [".gleam"]
+      }
+    ]
+  }
+}

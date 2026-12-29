@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-julia",
+  "publisher": "leonyellow",
+  "name": "Julia Syntax",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "Full Julia highlighting for .jl files: macros, string interpolation, types and docstrings.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/julia",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "syntaxes": [
+      {
+        "id": "julia",
+        "title": "Julia",
+        "scopeName": "source.julia",
+        "path": "syntaxes/julia.tmLanguage.json",
+        "configuration": "syntaxes/language-configuration.json",
+        "extensions": [".jl"]
+      }
+    ]
+  }
+}

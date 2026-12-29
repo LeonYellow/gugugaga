@@ -1,0 +1,193 @@
+//! The menu bar and context menus, built from the backend's description.
+
+use muda::accelerator::Accelerator;
+use muda::{
+    AboutMetadata, CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuItem, PredefinedMenuItem,
+    Submenu,
+};
+use serde_json::Value;
+use tao::dpi::LogicalPosition;
+
+use crate::windows::Windows;
+
+#[derive(Default)]
+pub struct Menus {
+    // A native menu stops working once these are dropped.
+    bar: Option<Menu>,
+    popup: Option<Submenu>,
+}
+
+impl Menus {
+    pub fn handle(&mut self, op: &str, message: &Value, windows: &Windows) -> Option<Value> {
+        let items = message["items"].as_array()?;
+        match op {
+            "menu.set" => {
+                let bar = Menu::new();
+                for item in items {
+                    let submenu = submenu(item);
+                    let _ = bar.append(&submenu);
+                }
+                bar.init_for_nsapp();
+                for (item, kind) in items.iter().zip(bar.items()) {
+                    match (item["role"].as_str(), kind.as_submenu()) {
+                        (Some("window" | "windowMenu"), Some(menu)) => {
+                            menu.set_as_windows_menu_for_nsapp();
+                        }
+                        (Some("help"), Some(menu)) => menu.set_as_help_menu_for_nsapp(),
+                        _ => {}
+                    }
+                }
+                self.bar = Some(bar);
+            }
+            "menu.popup" => {
+                let menu = Submenu::new("", true);
+                fill(&menu, items);
+                let position = message["x"].is_number().then(|| {
+                    LogicalPosition::new(
+                        message["x"].as_f64().unwrap_or(0.0),
+                        message["y"].as_f64().unwrap_or(0.0),
+                    )
+                    .into()
+                });
+                let view = windows.page_view(&message["win"])?;
+                // SAFETY: the view belongs to an open window, which outlives this blocking call.
+                unsafe { menu.show_context_menu_for_nsview(view, position) };
+                self.popup = Some(menu);
+            }
+            _ => return None,
+        }
+        Some(Value::Null)
+    }
+}
+
+fn submenu(item: &Value) -> Submenu {
+    let menu = Submenu::new(
+        item["label"].as_str().unwrap_or_default(),
+        item["enabled"].as_bool().unwrap_or(true),
+    );
+    fill(
+        &menu,
+        item["submenu"].as_array().map_or(&[][..], |items| items),
+    );
+    menu
+}
+
+fn fill(menu: &Submenu, items: &[Value]) {
+    for item in items
+        .iter()
+        .filter(|item| item["visible"] != Value::Bool(false))
+    {
+        let _ = menu.append(entry(item).as_ref());
+    }
+}
+
+fn entry(item: &Value) -> Box<dyn IsMenuItem> {
+    let text = item["label"].as_str();
+    // The system runs these itself, on whatever has the keyboard.
+    let role: Option<PredefinedMenuItem> = match item["role"].as_str().unwrap_or_default() {
+        "undo" => Some(PredefinedMenuItem::undo(text)),
+        "redo" => Some(PredefinedMenuItem::redo(text)),
+        "cut" => Some(PredefinedMenuItem::cut(text)),
+        "copy" => Some(PredefinedMenuItem::copy(text)),
+        "paste" => Some(PredefinedMenuItem::paste(text)),
+        "selectAll" => Some(PredefinedMenuItem::select_all(text)),
+        "minimize" => Some(PredefinedMenuItem::minimize(text)),
+        "zoom" => Some(PredefinedMenuItem::maximize(text)),
+        "togglefullscreen" => Some(PredefinedMenuItem::fullscreen(text)),
+        "hide" => Some(PredefinedMenuItem::hide(text)),
+        "hideOthers" => Some(PredefinedMenuItem::hide_others(text)),
+        "unhide" => Some(PredefinedMenuItem::show_all(text)),
+        "front" => Some(PredefinedMenuItem::bring_all_to_front(text)),
+        "services" => Some(PredefinedMenuItem::services(text)),
+        "about" => Some(PredefinedMenuItem::about(
+            text,
+            Some(AboutMetadata {
+                name: Some("GuguGaga".into()),
+                version: item["version"].as_str().map(Into::into),
+                ..Default::default()
+            }),
+        )),
+        _ => None,
+    };
+    if let Some(role) = role {
+        return Box::new(role);
+    }
+    if item["type"] == "separator" {
+        return Box::new(PredefinedMenuItem::separator());
+    }
+    if item["submenu"].is_array() {
+        return Box::new(submenu(item));
+    }
+    let id = item["id"].as_str().unwrap_or_default();
+    let text = text.unwrap_or_default();
+    let enabled = item["enabled"].as_bool().unwrap_or(true);
+    let accelerator = item["accelerator"].as_str().and_then(accelerator);
+    if matches!(item["type"].as_str(), Some("checkbox" | "radio")) {
+        let checked = item["checked"].as_bool().unwrap_or(false);
+        Box::new(CheckMenuItem::with_id(
+            id,
+            text,
+            enabled,
+            checked,
+            accelerator,
+        ))
+    } else {
+        Box::new(MenuItem::with_id(id, text, enabled, accelerator))
+    }
+}
+
+/// The backend writes shortcuts as `CmdOrCtrl+Shift+P`; a few key names differ here.
+fn accelerator(text: &str) -> Option<Accelerator> {
+    let (modifiers, key) = match text.rsplit_once('+') {
+        // `CmdOrCtrl++` is the plus key itself.
+        Some((modifiers, "")) => (Some(modifiers.trim_end_matches('+')), "Plus"),
+        Some((modifiers, key)) => (Some(modifiers), key),
+        None => (None, text),
+    };
+    let key = match key {
+        "Plus" => "=",
+        "Return" => "Enter",
+        "Esc" => "Escape",
+        "Left" => "ArrowLeft",
+        "Right" => "ArrowRight",
+        "Up" => "ArrowUp",
+        "Down" => "ArrowDown",
+        key => key,
+    };
+    modifiers
+        .map_or_else(|| key.to_owned(), |modifiers| format!("{modifiers}+{key}"))
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_hosts_shortcuts() {
+        for text in [
+            "CmdOrCtrl+Shift+P",
+            "CmdOrCtrl+,",
+            "CmdOrCtrl+Plus",
+            "CmdOrCtrl++",
+            "CmdOrCtrl+-",
+            "CmdOrCtrl+0",
+            "Alt+Cmd+I",
+            "Ctrl+Cmd+F",
+            "Shift+CmdOrCtrl+Left",
+            "Cmd+Comma",
+            "Shift+Cmd+BracketRight",
+            "Alt+Cmd+ArrowLeft",
+            "Shift+Cmd+Backspace",
+            "Cmd+Minus",
+            "Shift+Cmd+Enter",
+            "Cmd+NumpadAdd",
+            "Ctrl+Tab",
+            "F11",
+        ] {
+            assert!(accelerator(text).is_some(), "{text}");
+        }
+        assert!(accelerator("Hyper+Q").is_none());
+    }
+}

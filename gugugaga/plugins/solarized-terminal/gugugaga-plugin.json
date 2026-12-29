@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-solarized-terminal",
+  "publisher": "leonyellow",
+  "name": "Solarized Terminal",
+  "version": "2.0.0",
+  "execution": "data",
+  "description": "Solarized Dark colors for the terminal.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/solarized-terminal",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "terminalThemes": [
+      {
+        "id": "solarized-dark",
+        "title": "Solarized Dark",
+        "path": "terminal/solarized-dark.json"
+      }
+    ]
+  }
+}

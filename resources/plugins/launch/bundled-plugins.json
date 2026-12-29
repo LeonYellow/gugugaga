@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "plugins": [
+    {
+      "pluginKey": "leonyellow.gugugaga-github-vscode-theme",
+      "path": "leonyellow.gugugaga-github-vscode-theme",
+      "contentHash": "d555c8af803047d36ff360073d1b7c8624d80d9c34cf21269f88d35baf7a3409"
+    },
+    {
+      "pluginKey": "leonyellow.gugugaga-vscode-default-themes",
+      "path": "leonyellow.gugugaga-vscode-default-themes",
+      "contentHash": "bfb46122a5f37f875f7361128718e4444fbc3dc17311ab943ca4e6173e77d352"
+    }
+  ]
+}

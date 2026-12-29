@@ -1,0 +1,31 @@
+[workspace]
+members = ["gugugaga-core", "gugugaga-kit", "gugugaga-app"]
+resolver = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+strip = true
+
+[profile.release.build-override]
+opt-level = 3
+
+# For fast local iteration and quick .app packing: near-release runtime speed with incremental builds.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = true

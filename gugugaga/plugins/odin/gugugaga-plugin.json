@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 2,
+  "id": "gugugaga-odin",
+  "publisher": "leonyellow",
+  "name": "Odin Syntax",
+  "version": "1.0.0",
+  "execution": "data",
+  "description": "Syntax highlighting, comment toggling and bracket matching for Odin (.odin) files.",
+  "license": "MIT",
+  "repository": "https://github.com/LeonYellow/gugugaga/tree/main/gugugaga/plugins/odin",
+  "engines": {
+    "gugugaga": ">=0.1.0"
+  },
+  "contributes": {
+    "syntaxes": [
+      {
+        "id": "odin",
+        "title": "Odin",
+        "scopeName": "source.odin",
+        "path": "syntaxes/odin.tmLanguage.json",
+        "configuration": "syntaxes/language-configuration.json",
+        "extensions": [".odin"]
+      }
+    ]
+  }
+}

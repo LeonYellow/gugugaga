@@ -1,0 +1,11 @@
+{
+  "extraKnownMarketplaces": {
+    "gugugaga-agent-plugins": {
+      "source": { "source": "directory", "path": "./config/agent-plugins" }
+    }
+  },
+  "enabledPlugins": {
+    "gugugaga-typescript@gugugaga-agent-plugins": true,
+    "typescript-lsp@claude-plugins-official": false
+  }
+}

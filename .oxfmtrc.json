@@ -1,0 +1,14 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "singleQuote": true,
+  "semi": false,
+  "printWidth": 100,
+  "trailingComma": "none",
+  "ignorePatterns": [
+    "resources/plugins/launch/**",
+    "out/**",
+    "dist/**",
+    "native/**",
+    "gugugaga/host/src/vendor-src/**"
+  ]
+}
