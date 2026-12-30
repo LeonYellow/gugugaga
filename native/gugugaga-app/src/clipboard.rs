@@ -331,7 +331,7 @@ mod imp {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().ok()?;
-        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let mut buf = vec![0u8; reader.output_buffer_size()?];
         let info = reader.next_frame(&mut buf).ok()?;
         let src = &buf[..info.buffer_size()];
         let w = info.width as usize;
@@ -353,17 +353,17 @@ mod imp {
         dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
         match info.color_type {
             png::ColorType::Rgba => {
-                for px in src.chunks_exact(4) {
+                for px in src.as_chunks::<4>().0 {
                     dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                 }
             }
             png::ColorType::Rgb => {
-                for px in src.chunks_exact(3) {
+                for px in src.as_chunks::<3>().0 {
                     dib.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
             }
             png::ColorType::GrayscaleAlpha => {
-                for px in src.chunks_exact(2) {
+                for px in src.as_chunks::<2>().0 {
                     dib.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
             }

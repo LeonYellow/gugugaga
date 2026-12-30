@@ -69,6 +69,7 @@ pub use files::signature;
 pub use formatter::USUAL as FORMATTED;
 pub use history::parse_iso_ms;
 pub use launches::{permissions as terminal_permissions, takes_model};
+#[cfg(target_os = "macos")]
 pub use projects::sha256_hex as sha256;
 pub use shell::VERSION;
 

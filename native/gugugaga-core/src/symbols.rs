@@ -788,14 +788,10 @@ pub fn is_definition_line(ext: &str, line: &str, ident: &str) -> bool {
         }
     }
     // Class/object method definition in TS/JS/etc.
-    if matches!(ext, "ts" | "tsx" | "js" | "jsx")
+    matches!(ext, "ts" | "tsx" | "js" | "jsx")
         && take_ident(s) == Some(ident)
         && s.contains('(')
         && (s.trim_end().ends_with('{') || s.contains("):"))
-    {
-        return true;
-    }
-    false
 }
 
 fn word_positions(line: &str, ident: &str) -> Vec<usize> {
