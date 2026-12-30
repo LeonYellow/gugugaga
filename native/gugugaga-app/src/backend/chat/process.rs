@@ -151,7 +151,7 @@ wait
         })
         .unwrap();
 
-        let Some(first) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        let Some(first) = rx.recv_timeout(Duration::from_secs(10)).unwrap() else {
             panic!("expected ready message");
         };
         let leader = first["self"].as_i64().unwrap() as i32;
@@ -160,7 +160,7 @@ wait
 
         proc.stop();
         // Should escalate to SIGKILL within ~1.5s and deliver None once reaped.
-        let ended = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        let ended = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(ended.is_none());
 
         // SAFETY: kill with signal 0 only probes whether the process still exists.

@@ -401,9 +401,11 @@ impl Guests {
                             &env_for_ctrl,
                             &ctrl,
                             &wv,
-                            &schemes_ctrl,
-                            &scripts_ctrl,
-                            ua_ctrl.as_deref(),
+                            GuestConfig {
+                                schemes: &schemes_ctrl,
+                                scripts: &scripts_ctrl,
+                                user_agent: ua_ctrl.as_deref(),
+                            },
                             rep_ctrl.clone(),
                         );
                         *guest_ctrl.controller.borrow_mut() = Some(ctrl);
@@ -746,16 +748,25 @@ fn apply_queued_op(
     }
 }
 
+struct GuestConfig<'a> {
+    schemes: &'a [String],
+    scripts: &'a [String],
+    user_agent: Option<&'a str>,
+}
+
 fn setup_guest_webview(
     guest: &Rc<Guest>,
     env: &ICoreWebView2Environment,
     ctrl: &ICoreWebView2Controller,
     wv: &ICoreWebView2,
-    schemes: &[String],
-    scripts: &[String],
-    user_agent: Option<&str>,
+    config: GuestConfig<'_>,
     reporter: Reporter,
 ) {
+    let GuestConfig {
+        schemes,
+        scripts,
+        user_agent,
+    } = config;
     // SAFETY: configuring guest WebView2 callbacks and settings on UI STA thread.
     unsafe {
         let _ = ctrl.SetZoomFactor(guest.zoom.get() * guest.scale.get());

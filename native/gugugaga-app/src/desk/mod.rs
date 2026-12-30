@@ -368,6 +368,7 @@ pub fn menu_edit(action: &str) -> bool {
 
 /// Sends an editing action directly to the desk window's first responder as a fallback when
 /// `NSApplication::sendAction` has no key window.
+#[cfg(target_os = "macos")]
 pub fn perform_edit_in_window(action: &str) -> bool {
     let window = look(|desk| desk.window.clone());
     window.is_some_and(|w| gugugaga_kit::views::perform_edit(&w, action))

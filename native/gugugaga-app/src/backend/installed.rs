@@ -380,7 +380,7 @@ fn read_user_path() -> String {
     };
     let mut result = String::new();
     if q == 0 && bytes > 0 {
-        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
         // SAFETY: `buf` has enough space for `bytes`.
         let r = unsafe {
             RegQueryValueExW(

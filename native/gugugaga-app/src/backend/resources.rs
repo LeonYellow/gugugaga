@@ -437,6 +437,7 @@ fn read_windows_rows(app_pid: u32) -> Result<Vec<ProcRow>, String> {
     }
 
     let mut raw: Vec<(u32, u32, String)> = Vec::new();
+    // SAFETY: `PROCESSENTRY32W` is a plain Win32 C struct zero-initialized before setting `dwSize`.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     // SAFETY: `entry.dwSize` is initialized and `snap` is valid.
@@ -498,6 +499,7 @@ fn read_windows_rows(app_pid: u32) -> Result<Vec<ProcRow>, String> {
         // SAFETY: opening process handle for limited read-only queries and closing it immediately.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if !handle.is_null() {
+            // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain Win32 C struct zero-initialized before setting `cb`.
             let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
             counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
             // SAFETY: `handle` is valid and `counters.cb` is set.

@@ -288,7 +288,7 @@ mod imp {
             0
         };
         let offset = header_size + mask_extra;
-        let stride = ((w * bpp as usize + 31) / 32) * 4;
+        let stride = (w * bpp as usize).div_ceil(32) * 4;
         if dib.len() < offset + stride * h {
             return None;
         }

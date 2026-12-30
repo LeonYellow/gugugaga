@@ -634,6 +634,7 @@ mod imp {
             return Err(err);
         }
 
+        // SAFETY: `STARTUPINFOEXW` is a plain Win32 C struct zero-initialized before setting `cb`.
         let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         // Setting STARTF_USESTDHANDLES with NULL handles prevents inheriting parent `Stdio::null()`
@@ -654,6 +655,7 @@ mod imp {
             });
         let cwd_ptr = cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr());
 
+        // SAFETY: `PROCESS_INFORMATION` is a plain Win32 C struct filled by `CreateProcessW`.
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: `cmdline`, `env_block`, `cwd_wide`, and `si` remain valid for the duration of `CreateProcessW`.
         let created = unsafe {

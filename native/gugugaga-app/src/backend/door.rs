@@ -34,12 +34,19 @@ impl Door {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::remove_file(&self.socket);
-        let listener = LocalListener::bind(&self.socket).and_then(|listener| {
-            // Only this user may knock, which is all the proof a caller needs.
-            #[cfg(unix)]
-            std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600))?;
-            Ok(listener)
-        });
+        let listener = match LocalListener::bind(&self.socket) {
+            Ok(listener) => {
+                // Only this user may knock, which is all the proof a caller needs.
+                #[cfg(unix)]
+                let res =
+                    std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600))
+                        .map(|()| listener);
+                #[cfg(not(unix))]
+                let res: std::io::Result<LocalListener> = Ok(listener);
+                res
+            }
+            Err(error) => Err(error),
+        };
         match listener {
             Ok(listener) => {
                 let backend = backend.clone();

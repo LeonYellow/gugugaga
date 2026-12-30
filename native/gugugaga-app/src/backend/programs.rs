@@ -59,7 +59,7 @@ fn read() -> (HashMap<String, String>, bool) {
             &all,
         );
         all.insert("PATH".into(), merged);
-        return (all, true);
+        (all, true)
     }
     #[cfg(not(windows))]
     {
@@ -318,7 +318,7 @@ fn read_registry_path(
     };
     let mut raw = None;
     if q == 0 && bytes > 0 {
-        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
         // SAFETY: `buf` has sufficient space for `bytes`.
         let r = unsafe {
             RegQueryValueExW(
