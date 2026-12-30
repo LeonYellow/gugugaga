@@ -670,6 +670,7 @@ impl Desk {
 
     /// Finds out which agents there are to start.
     pub(super) fn look_for_agents(&mut self) {
+        self.agents_looking = true;
         let request = json!({ "enabledOnly": true });
         self.client
             .ask("preflight:detectAgents", vec![request], |desk, found| {
@@ -679,6 +680,7 @@ impl Desk {
 
     /// The same after the user installed one, which can change where programs are looked for.
     pub(super) fn look_for_agents_again(&mut self) {
+        self.agents_looking = true;
         let request = json!({ "enabledOnly": true });
         self.client
             .ask("preflight:refreshAgents", vec![request], |desk, found| {
@@ -693,6 +695,8 @@ impl Desk {
     fn agents_found(&mut self, found: &Value) {
         let found = found.as_array().into_iter().flatten();
         self.installed = found.filter_map(|it| it.as_str().map(Into::into)).collect();
+        self.agents_known = true;
+        self.agents_looking = false;
         // The one to start without asking comes first.
         if let Some(first) = self.default_agent() {
             self.installed.sort_by_key(|it| *it != first);

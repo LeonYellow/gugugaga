@@ -346,13 +346,18 @@ pub fn run_agent_once(
         agent_label(&params.agent_id).to_owned()
     };
     let (bin, mut args, stdin_data) = build_agent_invocation(params, prompt)?;
-    if bin == "codex" {
+    if bin == "codex"
+        || Path::new(&bin)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("codex"))
+    {
         // A model its provider serves is only known to it when it is told so.
         let more = super::super::chat::Chats::codex_arguments(&cwd_str);
         args.splice(1..1, more);
     }
-    let bin_path = if bin.contains(['/', '\\']) {
-        PathBuf::from(&bin)
+    let bin_path = if bin.contains(['/', '\\']) || bin.starts_with('~') {
+        super::expand(&bin, &backend.home)
     } else {
         match find(&bin) {
             Some(found) => found,
@@ -747,7 +752,66 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
-pub fn split_shell_words(input: &str) -> Vec<String> {
+pub fn split_command_words(input: &str, windows: bool) -> Vec<String> {
+    if windows {
+        let mut rest = input.trim_start();
+        if let Some(after_amp) = rest.strip_prefix('&') {
+            let trimmed = after_amp.trim_start();
+            if trimmed.starts_with(['"', '\'', '~'])
+                || trimmed.contains(['\\', '/'])
+                || trimmed.as_bytes().get(1).is_some_and(|&b| b == b':')
+            {
+                rest = trimmed;
+            }
+        }
+        let mut words = Vec::new();
+        let mut current = String::new();
+        let (mut single, mut double) = (false, false);
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if single {
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        current.push(chars.next().unwrap_or('\''));
+                    } else {
+                        single = false;
+                    }
+                } else {
+                    current.push(ch);
+                }
+                continue;
+            }
+            if double {
+                if ch == '\\' && chars.peek() == Some(&'"') {
+                    current.push(chars.next().unwrap_or('"'));
+                } else if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        current.push(chars.next().unwrap_or('"'));
+                    } else {
+                        double = false;
+                    }
+                } else {
+                    current.push(ch);
+                }
+                continue;
+            }
+            match ch {
+                '\'' => single = true,
+                '"' => double = true,
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        words.push(std::mem::take(&mut current));
+                    }
+                }
+                c => current.push(c),
+            }
+        }
+        if !current.is_empty() {
+            words.push(current);
+        }
+        return words;
+    }
+
     let mut words = Vec::new();
     let mut current = String::new();
     let (mut single, mut double, mut escaped) = (false, false, false);
@@ -773,4 +837,68 @@ pub fn split_shell_words(input: &str) -> Vec<String> {
         words.push(current);
     }
     words
+}
+
+pub fn split_shell_words(input: &str) -> Vec<String> {
+    split_command_words(input, cfg!(windows))
+}
+
+pub fn split_posix_shell_words(input: &str) -> Vec<String> {
+    split_command_words(input, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command_words;
+
+    #[test]
+    fn splits_windows_command_words_preserving_backslashes_and_ps_call_operator() {
+        assert_eq!(
+            split_command_words(
+                r#""C:\Program Files\Antigravity\resources\app\bin\agy.exe" --acp"#,
+                true
+            ),
+            vec![
+                r"C:\Program Files\Antigravity\resources\app\bin\agy.exe",
+                "--acp"
+            ]
+        );
+        assert_eq!(
+            split_command_words(
+                r#"& "C:\Program Files\OpenAI\Codex\bin\codex.exe" --model o3"#,
+                true
+            ),
+            vec![
+                r"C:\Program Files\OpenAI\Codex\bin\codex.exe",
+                "--model",
+                "o3"
+            ]
+        );
+        assert_eq!(
+            split_command_words(
+                r"C:\Users\Demo\.local\bin\claude.cmd --dangerously-skip-permissions",
+                true
+            ),
+            vec![
+                r"C:\Users\Demo\.local\bin\claude.cmd",
+                "--dangerously-skip-permissions"
+            ]
+        );
+        assert_eq!(
+            split_command_words(r"'D:\nodejs\node_global\qwen.cmd' --help", true),
+            vec![r"D:\nodejs\node_global\qwen.cmd", "--help"]
+        );
+        assert_eq!(
+            split_command_words(r#"cmd /c "say \"hi\"""#, true),
+            vec!["cmd", "/c", r#"say "hi""#]
+        );
+    }
+
+    #[test]
+    fn splits_posix_shell_words_with_escapes() {
+        assert_eq!(
+            split_command_words(r#"/Applications/My\ Tools/agy --flag "a b""#, false),
+            vec!["/Applications/My Tools/agy", "--flag", "a b"]
+        );
+    }
 }

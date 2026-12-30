@@ -27,41 +27,92 @@ pub fn agent_of(program: &str) -> Option<String> {
     found["id"].as_str().map(Into::into)
 }
 
-/// Whether `path` is an existing executable file on this platform.
-fn is_executable_file(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(windows)]
-    {
-        path.is_file()
-            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                matches!(
-                    e.to_ascii_lowercase().as_str(),
-                    "exe" | "cmd" | "bat" | "com"
-                )
+fn expected_commands(agent: &str) -> Vec<String> {
+    catalogue()
+        .into_iter()
+        .find(|it| it["id"] == agent)
+        .and_then(|entry| {
+            entry["commands"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
             })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        path.is_file()
-    }
+        })
+        .unwrap_or_default()
 }
 
-/// Resolves an explicit file path (expanding `~` and Windows executable extensions).
-fn resolve_direct_path(raw: &str, home: &Path) -> Option<PathBuf> {
-    let whole = expand(raw, home);
-    if is_executable_file(&whole) {
+/// Resolves an embedded CLI inside a macOS `.app` bundle when the user selects `Foo.app` via the
+/// file picker (e.g. `/Applications/Antigravity.app` -> `.../Contents/Resources/app/bin/agy`).
+fn resolve_app_bundle_cli(bundle: &Path, expected_cmds: &[String]) -> Option<PathBuf> {
+    if !bundle
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        || !bundle.is_dir()
+    {
+        return None;
+    }
+    let subdirs = [
+        "Contents/Resources/app/bin",
+        "Contents/Resources/codex-cli/bin",
+        "Contents/Resources/bin",
+        "Contents/Resources",
+        "Contents/MacOS",
+    ];
+    for cmd in expected_cmds {
+        for sub in subdirs {
+            let cand = bundle.join(sub).join(cmd);
+            if programs::is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    // If no expected command list was available, check well-known embedded CLI subdirs (excluding
+    // `Contents/MacOS`, which holds the GUI app binary).
+    for sub in [
+        "Contents/Resources/app/bin",
+        "Contents/Resources/codex-cli/bin",
+        "Contents/Resources/bin",
+    ] {
+        if let Ok(entries) = std::fs::read_dir(bundle.join(sub)) {
+            let mut bins: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| programs::is_executable_file(p))
+                .collect();
+            bins.sort();
+            if let Some(first) = bins.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves an explicit file path (expanding `~`, macOS `.app` CLI bundles, and Windows executable extensions).
+fn resolve_direct_path(raw: &str, home: &Path, expected_cmds: &[String]) -> Option<PathBuf> {
+    let cleaned = raw
+        .trim()
+        .strip_prefix('&')
+        .map(str::trim_start)
+        .filter(|s| {
+            s.starts_with('~')
+                || s.contains(['/', '\\'])
+                || s.as_bytes().get(1).is_some_and(|&b| b == b':')
+        })
+        .unwrap_or_else(|| raw.trim());
+    let whole = expand(cleaned, home);
+    if programs::is_executable_file(&whole) {
         return Some(whole);
+    }
+    if let Some(in_bundle) = resolve_app_bundle_cli(&whole, expected_cmds) {
+        return Some(in_bundle);
     }
     #[cfg(windows)]
     if whole.extension().is_none() {
         for ext in ["exe", "cmd", "bat", "com"] {
             let cand = whole.with_extension(ext);
-            if cand.is_file() {
+            if programs::is_executable_file(&cand) {
                 return Some(cand);
             }
         }
@@ -76,13 +127,14 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
         .as_str()
         .unwrap_or_default()
         .trim();
+    let expected = expected_commands(agent);
     // Accept an unquoted file path that contains spaces (e.g. `C:\Program Files\...\agy.exe`)
     // before splitting shell words so pasted/browsed paths always work.
     let command = if !raw.is_empty()
         && (raw.contains(['/', '\\']) || raw.starts_with('~'))
         && !raw.starts_with(['"', '\''])
     {
-        if let Some(direct) = resolve_direct_path(raw, &backend.home) {
+        if let Some(direct) = resolve_direct_path(raw, &backend.home, &expected) {
             vec![direct.to_string_lossy().into_owned()]
         } else {
             let mut words = split_shell_words(raw);
@@ -90,9 +142,9 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
                 .first_mut()
                 .filter(|it| it.contains(['/', '\\']) || it.starts_with('~'))
             {
-                *program = expand(program, &backend.home)
-                    .to_string_lossy()
-                    .into_owned();
+                let resolved = resolve_direct_path(program, &backend.home, &expected)
+                    .unwrap_or_else(|| expand(program, &backend.home));
+                *program = resolved.to_string_lossy().into_owned();
             }
             words
         }
@@ -102,9 +154,9 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
             .first_mut()
             .filter(|it| it.contains(['/', '\\']) || it.starts_with('~'))
         {
-            *program = expand(program, &backend.home)
-                .to_string_lossy()
-                .into_owned();
+            let resolved = resolve_direct_path(program, &backend.home, &expected)
+                .unwrap_or_else(|| expand(program, &backend.home));
+            *program = resolved.to_string_lossy().into_owned();
         }
         words
     };
@@ -115,9 +167,9 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
     }
 }
 
-/// Resolves whether a shell command string (unquoted path with spaces, quoted path, or bare program
-/// name) points to an existing runnable executable.
-fn resolve_command_token(command: &str, home: &Path) -> Option<PathBuf> {
+/// Resolves whether a shell command string (unquoted path with spaces, quoted path, `.app` bundle,
+/// or bare program name) points to an existing runnable executable.
+fn resolve_command_token(command: &str, home: &Path, expected_cmds: &[String]) -> Option<PathBuf> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return None;
@@ -125,14 +177,14 @@ fn resolve_command_token(command: &str, home: &Path) -> Option<PathBuf> {
     if (trimmed.contains(['/', '\\']) || trimmed.starts_with('~'))
         && !trimmed.starts_with(['"', '\''])
     {
-        if let Some(direct) = resolve_direct_path(trimmed, home) {
+        if let Some(direct) = resolve_direct_path(trimmed, home, expected_cmds) {
             return Some(direct);
         }
     }
     let words = split_shell_words(trimmed);
     let program = words.first()?.as_str();
     if program.contains(['/', '\\']) || program.starts_with('~') {
-        resolve_direct_path(program, home)
+        resolve_direct_path(program, home, expected_cmds)
     } else {
         programs::find(program)
     }
@@ -142,11 +194,12 @@ fn resolve_command_token(command: &str, home: &Path) -> Option<PathBuf> {
 /// falling back to the command aliases in `agents.json` (or `fallback_cmd` if given).
 pub fn program_path(backend: &Backend, agent: &str, fallback_cmd: Option<&str>) -> Option<PathBuf> {
     let settings = backend.preferences.settings();
+    let expected = expected_commands(agent);
     if let Some(custom) = settings["agentCmdOverrides"][agent]
         .as_str()
         .filter(|s| !s.trim().is_empty())
     {
-        return resolve_command_token(custom, &backend.home);
+        return resolve_command_token(custom, &backend.home, &expected);
     }
     if let Some(entry) = catalogue().into_iter().find(|it| it["id"] == agent) {
         let names = |list: &Value| -> Vec<String> {
@@ -158,18 +211,18 @@ pub fn program_path(backend: &Backend, agent: &str, fallback_cmd: Option<&str>) 
         };
         let reqs_ok = names(&entry["requires"])
             .iter()
-            .all(|it| resolve_command_token(it, &backend.home).is_some());
+            .all(|it| resolve_command_token(it, &backend.home, &[]).is_some());
         if !reqs_ok {
             return None;
         }
         if let Some(found) = names(&entry["commands"])
             .iter()
-            .find_map(|it| resolve_command_token(it, &backend.home))
+            .find_map(|it| resolve_command_token(it, &backend.home, &expected))
         {
             return Some(found);
         }
     }
-    fallback_cmd.and_then(|cmd| resolve_command_token(cmd, &backend.home))
+    fallback_cmd.and_then(|cmd| resolve_command_token(cmd, &backend.home, &expected))
 }
 
 /// Whether `agent` is installed on this computer (respecting `agentCmdOverrides` and `agents.json`).
@@ -583,37 +636,65 @@ mod tests {
         ));
         let spaced = root.join("my tools");
         std::fs::create_dir_all(&spaced).unwrap();
-        let bin = spaced.join("custom-agent");
+        let ext = if cfg!(windows) { ".cmd" } else { "" };
+        let bin = spaced.join(format!("custom-agent{ext}"));
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             // Non-executable file must be rejected on Unix.
             assert_eq!(
-                super::resolve_command_token(&bin.to_string_lossy(), &root),
+                super::resolve_command_token(&bin.to_string_lossy(), &root, &[]),
                 None
             );
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         // Unquoted path containing spaces works directly (e.g. pasted or picked from dialog).
         assert_eq!(
-            super::resolve_command_token(&bin.to_string_lossy(), &root),
+            super::resolve_command_token(&bin.to_string_lossy(), &root, &[]),
             Some(bin.clone())
         );
         // Quoted path with extra args works.
         let quoted = format!("\"{}\" --flag", bin.display());
         assert_eq!(
-            super::resolve_command_token(&quoted, &root),
+            super::resolve_command_token(&quoted, &root, &[]),
             Some(bin.clone())
         );
-        // Unquoted tilde path with spaces also resolves as a direct file path.
+        // Unquoted and quoted tilde paths (both `~/` and `~\`) resolve as direct file paths.
         assert_eq!(
-            super::resolve_command_token("~/my tools/custom-agent", &root),
+            super::resolve_command_token(&format!("~/my tools/custom-agent{ext}"), &root, &[]),
             Some(bin.clone())
         );
         assert_eq!(
-            super::resolve_command_token("\"~/my tools/custom-agent\" --x", &root),
+            super::resolve_command_token(&format!(r"~\my tools\custom-agent{ext}"), &root, &[]),
+            Some(bin.clone())
+        );
+        assert_eq!(
+            super::resolve_command_token(
+                &format!("\"~/my tools/custom-agent{ext}\" --x"),
+                &root,
+                &[]
+            ),
             Some(bin)
+        );
+
+        // Selecting a `.app` bundle on macOS resolves its embedded CLI binary automatically.
+        let app_bundle = root.join("Antigravity.app");
+        let app_cli = app_bundle.join(format!("Contents/Resources/app/bin/agy{ext}"));
+        std::fs::create_dir_all(app_cli.parent().unwrap()).unwrap();
+        std::fs::write(&app_cli, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&app_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            super::resolve_command_token(
+                &format!("\"{}\"", app_bundle.display()),
+                &root,
+                &["agy".into()]
+            ),
+            Some(app_cli)
         );
         let _ = std::fs::remove_dir_all(&root);
     }

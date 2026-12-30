@@ -30,7 +30,7 @@ pub use hooks_yaml::sha256_hex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-pub use textgen::split_shell_words;
+pub use textgen::{split_posix_shell_words, split_shell_words};
 
 use super::programs::{git, git_command};
 use super::{finish, new_id, now, Answer, Backend, Call, Document, Reply};
@@ -534,10 +534,24 @@ fn first_project(home: &Path) -> Value {
 }
 
 pub fn expand(path: &str, home: &Path) -> PathBuf {
-    match path.strip_prefix("~") {
-        Some(rest) => home.join(rest.trim_start_matches('/')),
-        None => path.into(),
+    if path == "~" {
+        return home.to_path_buf();
     }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return home.join(rest.trim_start_matches(['/', '\\']));
+    }
+    if let Some(rest) = path.strip_prefix("~\\") {
+        let trimmed = rest.trim_start_matches(['/', '\\']);
+        #[cfg(not(windows))]
+        {
+            return home.join(trimmed.replace('\\', "/"));
+        }
+        #[cfg(windows)]
+        {
+            return home.join(trimmed);
+        }
+    }
+    path.into()
 }
 
 pub fn default_base(folder: &Path) -> Option<String> {
@@ -941,5 +955,25 @@ mod tests {
             Some(("Receiving objects", 42))
         );
         assert_eq!(progress("Cloning into 'x'..."), None);
+    }
+
+    #[test]
+    fn expands_tilde_with_forward_and_back_slashes() {
+        let home = Path::new("/Users/tester");
+        assert_eq!(expand("~", home), PathBuf::from("/Users/tester"));
+        assert_eq!(expand("~/", home), PathBuf::from("/Users/tester"));
+        assert_eq!(
+            expand("~/.local/bin/agy", home),
+            home.join(".local/bin/agy")
+        );
+        assert_eq!(
+            expand(r"~\AppData\Local\agy\bin\agy.exe", home),
+            home.join("AppData")
+                .join("Local")
+                .join("agy")
+                .join("bin")
+                .join("agy.exe")
+        );
+        assert_eq!(expand("~other/bin", home), PathBuf::from("~other/bin"));
     }
 }

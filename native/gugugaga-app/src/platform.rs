@@ -19,6 +19,66 @@ pub use std::os::unix::net::{UnixListener as LocalListener, UnixStream as LocalS
 #[cfg(windows)]
 pub use uds_windows::{UnixListener as LocalListener, UnixStream as LocalStream};
 
+#[cfg(unix)]
+fn unix_passwd_info() -> Option<(PathBuf, String)> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `getuid` has no preconditions and returns the real user ID of the calling process.
+    let uid = unsafe { libc::getuid() };
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `pwd`, `buf`, and `result` are valid writable allocations for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            // SAFETY: `getpwuid_r` succeeded and `result` is non-null, so `pwd` is initialized and
+            // its C-string pointers point into `buf`.
+            let pwd_ref = unsafe { pwd.assume_init_ref() };
+            let dir = if pwd_ref.pw_dir.is_null() {
+                PathBuf::new()
+            } else {
+                // SAFETY: `pw_dir` is a NUL-terminated C string stored in `buf`.
+                let bytes = unsafe { CStr::from_ptr(pwd_ref.pw_dir) }.to_bytes();
+                PathBuf::from(OsStr::from_bytes(bytes))
+            };
+            let shell = if pwd_ref.pw_shell.is_null() {
+                String::new()
+            } else {
+                // SAFETY: `pw_shell` is a NUL-terminated C string stored in `buf`.
+                unsafe { CStr::from_ptr(pwd_ref.pw_shell) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Some((dir, shell));
+        }
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Returns the user's login shell from the OS account database on Unix.
+#[cfg(unix)]
+pub fn user_login_shell() -> Option<String> {
+    unix_passwd_info()
+        .map(|(_, shell)| shell)
+        .filter(|s| !s.trim().is_empty())
+}
+
 /// Returns the user's home directory across platforms.
 pub fn home_dir() -> PathBuf {
     #[cfg(windows)]
@@ -40,7 +100,16 @@ pub fn home_dir() -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(h);
+        }
+        #[cfg(unix)]
+        if let Some((dir, _)) = unix_passwd_info() {
+            if !dir.as_os_str().is_empty() {
+                return dir;
+            }
+        }
+        std::env::temp_dir()
     }
 }
 

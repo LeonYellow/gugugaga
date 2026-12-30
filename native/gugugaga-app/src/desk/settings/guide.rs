@@ -437,18 +437,36 @@ impl Desk {
         });
         let mut parts = vec![row(cards).wrap().gap(GAP)];
         if self.installed.is_empty() {
-            let said = self.say(
-                "这台电脑上还没有找到 Agent。装好 Claude Code、Codex 或别的之后，回来点“重新查找”；也可以先跳过。",
-                "No agent was found on this computer. Install Claude Code, Codex or another one, and then look again. You can also go on without.",
-            );
-            let again = on(Self::look_for_agents_again);
-            let again = button(
-                theme,
-                self.say("重新查找", "Look Again"),
-                Kind::Secondary,
-                again,
-            );
-            parts = vec![words(said, 13.0, theme.foreground).lines(3), row([again])];
+            if !self.agents_known || self.agents_looking {
+                let looking = self.say("正在检测已安装的 Agent…", "Detecting installed agents…");
+                parts = vec![
+                    row([spinner(14.0), words(looking, 13.0, theme.muted_foreground)]).gap(8.0),
+                ];
+            } else {
+                let said = self.say(
+                    "这台电脑上还没有找到 Agent。装好 Claude Code、Codex 或别的之后，回来点“重新查找”；如果装在自定义路径，也可以点“手动指定路径…”。",
+                    "No agent was found on this computer. Install Claude Code, Codex or another one and look again, or set a custom binary path manually.",
+                );
+                let again = button(
+                    theme,
+                    self.say("重新查找", "Look Again"),
+                    Kind::Secondary,
+                    on(Self::look_for_agents_again),
+                );
+                let manual = button(
+                    theme,
+                    self.say("手动指定路径…", "Set Path Manually…"),
+                    Kind::Quiet,
+                    on(|desk| {
+                        desk.end_guide();
+                        desk.open_settings(Page::Agents);
+                    }),
+                );
+                parts = vec![
+                    words(said, 13.0, theme.foreground).lines(3),
+                    row([again, manual]).gap(8.0),
+                ];
+            }
         }
         let ways = self.say("它们能自己做什么", "What They May Do by Themselves");
         let about = self.say(

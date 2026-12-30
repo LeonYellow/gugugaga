@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::super::{projects::split_shell_words, shell::VERSION};
+use super::super::{projects::split_posix_shell_words, shell::VERSION};
 use super::driver::{approval, Driver, Hear, Message, Options, Said, Start};
 use super::helpers;
 use super::rpc::{Call, Rpc};
@@ -813,7 +813,7 @@ impl Driver for Codex {
 /// The command itself, without the shell that Codex hands it to.
 fn unwrapped(command: &Value) -> String {
     let command = command.as_str().unwrap_or_default();
-    let words = split_shell_words(command);
+    let words = split_posix_shell_words(command);
     let is_shell = |it: &str| matches!(it.rsplit('/').next(), Some("zsh" | "bash" | "sh"));
     match words.as_slice() {
         [shell, how, inner] if is_shell(shell) && matches!(how.as_str(), "-lc" | "-c") => {

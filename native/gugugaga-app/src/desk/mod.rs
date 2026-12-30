@@ -178,6 +178,9 @@ pub struct Desk {
     rang: HashSet<String>,
     /// The agents there are to start, the user's own choice first.
     installed: Vec<String>,
+    /// Whether initial agent detection has finished at least once, and whether a probe is running.
+    agents_known: bool,
+    agents_looking: bool,
     streams: HashMap<String, Stream>,
     terminals: Terminals,
     titles: Titles,
@@ -450,6 +453,8 @@ pub fn open(
         over: HashSet::new(),
         rang: HashSet::new(),
         installed: Vec::new(),
+        agents_known: false,
+        agents_looking: true,
         streams: HashMap::new(),
         terminals: Terminals::new(main, feeds),
         titles,
@@ -889,6 +894,7 @@ impl Desk {
                 let all = all["agents"].as_array().into_iter().flatten();
                 let names = all.filter_map(|it| it["agent"].as_str());
                 desk.chatting = names.map(Into::into).collect();
+                desk.rebind_uninstalled_blank_chat();
             });
         self.client
             .ask("agentStatus:getSnapshot", vec![], |desk, all| {

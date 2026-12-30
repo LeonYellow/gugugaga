@@ -349,6 +349,23 @@ impl Terminals {
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let wrappers_dir = wrappers::folder(&backend.data);
+        // `zsh` and Unix `bash` prepend `$GUGUGAGA_BIN` after user profile scripts run; all other
+        // shells (`pwsh`, `powershell`, `cmd`, Windows `bash.exe`, `fish`, `nu`, `sh`) need our
+        // wrapper directory prepended to `PATH` directly so `gugugaga` and agent hooks work.
+        let shell_prepends_wrapper =
+            shell_name == "zsh" || (shell_name == "bash" && !cfg!(windows));
+        if !shell_prepends_wrapper {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let w_str = wrappers_dir.to_string_lossy();
+            let cur_path = env.get("PATH").and_then(Value::as_str).unwrap_or_default();
+            let next_path = if cur_path.is_empty() {
+                w_str.into_owned()
+            } else {
+                format!("{w_str}{sep}{cur_path}")
+            };
+            env.insert("PATH".into(), json!(next_path));
+        }
         match shell_name.as_str() {
             "zsh" | "zsh.exe" => {
                 if let Some(own) = env.remove("ZDOTDIR") {
@@ -387,11 +404,18 @@ impl Terminals {
             env.insert("GUGUGAGA_WORKSPACE_ID".into(), json!(place.workspace));
         }
         env.insert(report::SOCKET.into(), json!(backend.door.socket));
-        env.insert(
-            "GUGUGAGA_BIN".into(),
-            json!(wrappers::folder(&backend.data)),
-        );
-        env.extend(launch.env);
+        env.insert("GUGUGAGA_BIN".into(), json!(wrappers_dir));
+        for (k, v) in launch.env {
+            if k.eq_ignore_ascii_case("PATH") {
+                env.insert("PATH".into(), v);
+            } else {
+                env.insert(k, v);
+            }
+        }
+        let command = launch
+            .command
+            .as_deref()
+            .map(|cmd| adapt_terminal_command(cmd, &shell_name));
         let rows_kept = backend.preferences.setting("terminalScrollbackRows");
         let incarnation = new_id();
         let started = self.link(backend).ask(json!({
@@ -404,7 +428,7 @@ impl Terminals {
             "cols": columns,
             "rows": rows,
             "history": rows_kept,
-            "command": launch.command,
+            "command": command,
         }))?;
         let spawned = json!([{ "id": id, "incarnationId": incarnation, "hostId": "local" }]);
         backend.emit_all("pty:spawned", &spawned);
@@ -729,12 +753,47 @@ pub fn handle(place: &Place) -> String {
     format!("term_{}", place.leaf)
 }
 
+/// Adapts a canonical agent launch command line (`"..." ... "$GUGUGAGA_PROMPT"`) to the syntax of
+/// the local shell running in the terminal (`pwsh`/`powershell` vs `cmd.exe` vs POSIX shells).
+fn adapt_terminal_command(cmd: &str, shell_name: &str) -> String {
+    match shell_name {
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
+            let mut out = cmd.replace("\"$GUGUGAGA_PROMPT\"", "\"$env:GUGUGAGA_PROMPT\"");
+            let trimmed = out.trim_start();
+            if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+                out = format!("& {trimmed}");
+            }
+            out
+        }
+        "cmd" | "cmd.exe" => cmd.replace("\"$GUGUGAGA_PROMPT\"", "\"%GUGUGAGA_PROMPT%\""),
+        _ => cmd.to_owned(),
+    }
+}
+
 fn environment() -> Map<String, Value> {
-    // A login shell sets up the rest itself.
-    let mut env: Map<String, Value> = std::env::vars()
-        .filter(|(name, _)| !name.starts_with("GUGUGAGA_") && name != "SHLVL")
-        .map(|(name, value)| (name, value.into()))
+    // Seed with the hydrated login-shell / Registry environment (including discovered CLI PATH
+    // directories) so terminals launched from Finder/Dock/Explorer always find installed agents.
+    let hydrated = programs::environment();
+    let mut env: Map<String, Value> = hydrated
+        .iter()
+        .filter(|(name, _)| {
+            !name.starts_with("GUGUGAGA_") && *name != "SHLVL" && !name.eq_ignore_ascii_case("PATH")
+        })
+        .map(|(name, value)| (name.clone(), value.clone().into()))
         .collect();
+    for (name, value) in std::env::vars() {
+        if name.starts_with("GUGUGAGA_") || name == "SHLVL" || name.eq_ignore_ascii_case("PATH") {
+            continue;
+        }
+        env.entry(name).or_insert_with(|| value.into());
+    }
+    if let Some(hydrated_path) = hydrated.get("PATH") {
+        env.insert("PATH".into(), json!(hydrated_path));
+    } else if let Some((_, proc_path)) =
+        std::env::vars().find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+    {
+        env.insert("PATH".into(), json!(proc_path));
+    }
     if !env.contains_key("LANG") {
         env.insert("LANG".into(), json!("en_US.UTF-8"));
     }
@@ -1002,7 +1061,30 @@ mod tests {
         let env = environment();
         assert!(!env.contains_key("GUGUGAGA_TEST_ONLY"));
         assert_eq!(env["TERM_PROGRAM"], "GuguGaga");
+        assert!(env
+            .get("PATH")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty()));
         assert!(PathBuf::from(programs::shell()).is_absolute());
+    }
+
+    #[test]
+    fn adapts_agent_launch_commands_for_powershell_and_cmd() {
+        assert_eq!(
+            adapt_terminal_command(
+                r#""C:\Program Files\Antigravity\agy.exe" -- "$GUGUGAGA_PROMPT""#,
+                "pwsh.exe"
+            ),
+            r#"& "C:\Program Files\Antigravity\agy.exe" -- "$env:GUGUGAGA_PROMPT""#
+        );
+        assert_eq!(
+            adapt_terminal_command(r#"claude -- "$GUGUGAGA_PROMPT""#, "cmd.exe"),
+            r#"claude -- "%GUGUGAGA_PROMPT%""#
+        );
+        assert_eq!(
+            adapt_terminal_command(r#"claude -- "$GUGUGAGA_PROMPT""#, "zsh"),
+            r#"claude -- "$GUGUGAGA_PROMPT""#
+        );
     }
 
     #[test]

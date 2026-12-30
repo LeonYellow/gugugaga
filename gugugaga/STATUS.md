@@ -2,11 +2,11 @@
 
 Read this page before making changes. Keep it concise and under 80 lines.
 
-## Current State (`v0.1.2`)
+## Current State (`v0.1.3`)
 
 - **Standalone Open-Source Slim-Core Edition**: **咕咕嘎嘎 / GuguGaga** (pure Rust, macOS native AppKit + Windows x64 WebView2 surface & ConPTY, zero Electron, MIT License). Packed app bundles: `dist/咕咕嘎嘎.app` (macOS) and `dist/GuguGaga-win64.zip` (Windows portable).
 - Unified Cargo workspace (`native/Cargo.toml`) with shared `.git/gugugaga-target` cache, minimal `objc2-*` features, `--quick` dev profile, atomic `.app` staging, Windows `build.rs` icon/manifest embedding, and `.woff2`-only KaTeX fonts.
-- Unit tests & lint: `gugugaga-core` (15 passed), `gugugaga-kit` (85 passed), `gugugaga-app` (400 passed, 1 ignored); macOS passes `cargo clippy --workspace --all-targets -- -D warnings`, and `gugugaga-core`/`gugugaga-kit` pass `x86_64-pc-windows-gnu` cross-check.
+- Unit tests & lint: `gugugaga-core` (15 passed), `gugugaga-kit` (85 passed), `gugugaga-app` (406 passed, 1 ignored); macOS passes `cargo clippy --workspace --all-targets -- -D warnings`, and `gugugaga-core`/`gugugaga-kit` pass `x86_64-pc-windows-gnu` cross-check.
 - Removed non-core modules: Bots, Automations, Phone/LAN server, GitHub PR/Issue integration, Local Todos, SSH remote hosts, Built-in WebKit browser, and Ports panel.
 - Crates:
   - `native/gugugaga-core/`: Pure-Rust `#![forbid(unsafe_code)]` core (document buffer, LSP codec, symbol indexer, pricing, wire helpers).
@@ -18,7 +18,7 @@ Read this page before making changes. Keep it concise and under 80 lines.
 
 ## Core Features
 
-- Multi-vendor AI chat (`Mode::Chat`, `⌘N` global standalone chat with context bind/unbind, on-demand Git worktree isolation, all-workspace new session, hardened cross-platform CLI/model auto-discovery with manual agent path setup & dynamic probing with per-provider retry, cross-provider switching & fail-closed permission downgrade, shadow Git index turn checkpoints & rollback preflight, `/goal` auto-verification loop with stall circuit breaker, side-by-side Queue/Steer controls with one-step ACP interrupt-and-send, ACP clickable `ask_question` cards & image-reply path fallback, macOS/Windows text & image copy-paste, streaming batching, `gugugaga chat` CLI, terminal chat reader `⇧⌘J`, slash commands, skills, native CLI MCP configs).
+- Multi-vendor AI chat (`Mode::Chat`, `⌘N` global standalone chat with context bind/unbind, on-demand Git worktree isolation, all-workspace new session, hardened cross-platform CLI/environment hydration & terminal PATH inheritance with `.app` bundle/MSIX/Registry/PowerShell/npm-pnpm shim discovery and manual agent path setup, dynamic model probing with per-provider retry, cross-provider switching & fail-closed permission downgrade, shadow Git index turn checkpoints & rollback preflight, `/goal` auto-verification loop with stall circuit breaker, side-by-side Queue/Steer controls with one-step ACP interrupt-and-send, ACP clickable `ask_question` cards & image-reply path fallback, macOS/Windows text & image copy-paste, streaming batching, `gugugaga chat` CLI, terminal chat reader `⇧⌘J`, slash commands, skills, native CLI MCP configs).
 - Projects, Git worktree & folder workspaces, nested hierarchy, activity inbox, tabs/splits, standalone PTY host (DEC 2026 synchronized output), quick commands, command palette (`⌘K`), quick open (`⌘P`).
 - TextKit 1 code editor (TextMate grammars, pure-Rust multi-language LSP bridge for diagnostics/hover/definition/references/completion, Vim mode, minimap, sticky scroll, folding, multi-cursor, symbols, format-on-save) and offline viewers (Markdown/Mermaid/KaTeX, PDF, CSV/TSV, `.ipynb` + `kernel-bridge.py`, image/SVG lightbox + annotation, audio/video).
 - Local Git (Changes panel, editable inline & side-by-side diffs, review notes bar, Git graph, conflict resolver, branch picker, compare, rebase).
