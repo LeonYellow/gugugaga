@@ -105,6 +105,36 @@ impl Desk {
         ("codex".into(), None)
     }
 
+    /// Rebinds an untouched blank global chat if it was seeded with an uninstalled fallback
+    /// (e.g. `"codex"` before detection finished, or after disabling the current agent).
+    pub(in crate::desk) fn rebind_uninstalled_blank_chat(&mut self) {
+        let Some(chat_id) = self.active_chat.clone() else {
+            return;
+        };
+        let needs_rebind = self.chats.get(&chat_id).is_some_and(|c| {
+            !c.working
+                && c.is_empty()
+                && c.writing.is_blank()
+                && !self.installed.iter().any(|it| it == &c.agent)
+        }) && self
+            .installed
+            .iter()
+            .any(|a| self.chatting.contains(a.as_str()));
+        if !needs_rebind {
+            return;
+        }
+        let (agent, model) = self.preferred_global_model();
+        if self.installed.iter().any(|it| it == &agent) {
+            let mid = model.unwrap_or_default();
+            let label = if mid.is_empty() {
+                agents::name(&agent)
+            } else {
+                mid.clone()
+            };
+            self.switch_chat_model(&chat_id, &agent, &mid, &label);
+        }
+    }
+
     /// Global one-click New Chat (`⌘N`).
     pub(in crate::desk) fn new_global_chat(&mut self) {
         self.start_global_chat(None, None, None);

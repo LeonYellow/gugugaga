@@ -25,7 +25,7 @@ fn between(ranks: &[f64], at: usize) -> Option<f64> {
     let before = before.copied().unwrap_or(f64::NEG_INFINITY);
     let after = ranks.get(at).copied().unwrap_or(f64::INFINITY);
     match (before.is_finite(), after.is_finite()) {
-        (true, true) => (after - before > 0.01).then(|| (before + after) / 2.0),
+        (true, true) => (after - before > 0.01).then_some((before + after) / 2.0),
         (true, false) => Some(before + GAP),
         (false, true) => Some(after - GAP),
         // Groups that were never moved come first, and nothing fits among them.

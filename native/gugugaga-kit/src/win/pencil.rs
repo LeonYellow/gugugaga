@@ -32,7 +32,7 @@ pub fn onto(picture: &[u8], size: (f64, f64), strokes: &[Stroke]) -> Option<Vec<
     let mut pixmap = Pixmap::new(pw, ph)?;
     // Convert straight RGBA to premultiplied RGBA for tiny-skia.
     let dst = pixmap.data_mut();
-    for (src, chunk) in img.pixels().zip(dst.chunks_exact_mut(4)) {
+    for (src, chunk) in img.pixels().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
         let a = u16::from(src[3]);
         chunk[0] = ((u16::from(src[0]) * a + 127) / 255) as u8;
         chunk[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
@@ -92,10 +92,12 @@ fn draw_stroke(pixmap: &mut Pixmap, stroke: &Stroke, transform: Transform) {
                 pb.line_to(x as f32, y as f32);
             }
             if let Some(path) = pb.finish() {
-                let mut sk = SkStroke::default();
-                sk.width = (*width as f32).max(1.0);
-                sk.line_cap = LineCap::Round;
-                sk.line_join = LineJoin::Round;
+                let sk = SkStroke {
+                    width: (*width as f32).max(1.0),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                };
                 pixmap.stroke_path(&path, &paint_of(*color), &sk, transform, None);
             }
         }
@@ -124,9 +126,11 @@ fn draw_stroke(pixmap: &mut Pixmap, stroke: &Stroke, transform: Transform) {
                 Some(PathBuilder::from_rect(rect))
             };
             if let Some(path) = path {
-                let mut sk = SkStroke::default();
-                sk.width = (*width as f32).max(1.0);
-                sk.line_join = LineJoin::Round;
+                let sk = SkStroke {
+                    width: (*width as f32).max(1.0),
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                };
                 pixmap.stroke_path(&path, &paint_of(*color), &sk, transform, None);
             }
         }

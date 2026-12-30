@@ -1,6 +1,6 @@
 [package]
 name = "gugugaga-kit"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 publish = false
 description = "GuguGaga's native interface kit (macOS AppKit / Windows WebView2). Knows nothing of the backend."

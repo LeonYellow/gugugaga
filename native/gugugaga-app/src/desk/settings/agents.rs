@@ -32,10 +32,14 @@ pub enum Offer {
 pub struct AgentsState {
     /// Those on this computer, whether they are switched on or not.
     found: Vec<String>,
+    /// Resolved executable path per detected agent (`preflight:agentPaths`).
+    paths: HashMap<String, String>,
     known: bool,
     looking: bool,
     /// The one whose own settings are shown.
     open: Option<String>,
+    /// An undetected agent the user chose to manually configure/add.
+    manual_add: Option<String>,
     /// The models each one has, as far as it was asked, and when that was.
     models: HashMap<String, Vec<Value>>,
     /// Last model-discovery failure message per agent, cleared on success.
@@ -61,11 +65,46 @@ const WAYS: [(&str, Said); 4] = [
 /// Agents that can write a text without a terminal.
 const WRITERS: [&str; 6] = ["claude", "codex", "opencode", "antigravity", "pi", "omp"];
 
+/// Popular chat agents surfaced first in "Add Agent Manually…" and quick-add pills.
+const POPULAR_ADD: [&str; 8] = [
+    "antigravity",
+    "claude",
+    "codex",
+    "opencode",
+    "kimi",
+    "cursor",
+    "qwen-code",
+    "copilot",
+];
+
 /// All agents the app knows, in the order it lists them.
 fn everyone() -> Vec<String> {
     let all = include_str!("../../backend/defaults/agents.json");
     let all: Vec<Value> = serde_json::from_str(all).unwrap_or_default();
     all.iter().map(|it| written(&it["id"])).collect()
+}
+
+/// Primary CLI executable name expected for `kind` from `agents.json` (e.g. `agy` for `antigravity`).
+fn default_command(kind: &str) -> String {
+    let all = include_str!("../../backend/defaults/agents.json");
+    let all: Vec<Value> = serde_json::from_str(all).unwrap_or_default();
+    all.iter()
+        .find(|it| it["id"] == kind)
+        .and_then(|it| it["commands"][0].as_str())
+        .unwrap_or(kind)
+        .to_owned()
+}
+
+/// Replaces the user's home prefix with `~` for compact path display.
+fn shorten_path(raw: &str, home: &std::path::Path) -> String {
+    let home_s = home.to_string_lossy();
+    if !home_s.is_empty() && raw.starts_with(home_s.as_ref()) {
+        let rest = &raw[home_s.len()..];
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            return format!("~{rest}");
+        }
+    }
+    raw.to_owned()
 }
 
 /// Reads `A=1 B="two words"`.
@@ -130,7 +169,11 @@ impl Desk {
         let request = json!({ "enabledOnly": false });
         self.client
             .ask("preflight:detectAgents", vec![request], |desk, found| {
-                desk.all_agents_found(&found.unwrap_or_default());
+                desk.all_agents_found(&found.unwrap_or_default(), None);
+            });
+        self.client
+            .ask("preflight:agentPaths", vec![], |desk, paths| {
+                desk.agent_paths_found(&paths.unwrap_or_default());
             });
     }
 
@@ -142,20 +185,101 @@ impl Desk {
         let request = json!({ "enabledOnly": false });
         self.client
             .ask("preflight:refreshAgents", vec![request], |desk, found| {
-                desk.all_agents_found(&found.unwrap_or_default()["agents"]);
+                let found = found.unwrap_or_default();
+                desk.all_agents_found(&found["agents"], found.get("paths"));
                 desk.look_for_agents();
             });
     }
 
-    fn all_agents_found(&mut self, found: &Value) {
+    fn agent_paths_found(&mut self, paths: &Value) {
+        let Some(obj) = paths.as_object() else {
+            return;
+        };
+        let own = &mut self.settings_view.agents;
+        own.paths.clear();
+        for (k, v) in obj {
+            if let Some(p) = v.as_str().filter(|s| !s.is_empty()) {
+                own.paths.insert(k.clone(), p.to_owned());
+            }
+        }
+    }
+
+    fn all_agents_found(&mut self, found: &Value, paths: Option<&Value>) {
         let found = found.as_array().into_iter().flatten();
         let list: Vec<String> = found.map(written).collect();
         let own = &mut self.settings_view.agents;
         own.found.clone_from(&list);
+        if let Some(paths) = paths {
+            if let Some(obj) = paths.as_object() {
+                own.paths.clear();
+                for (k, v) in obj {
+                    if let Some(p) = v.as_str().filter(|s| !s.is_empty()) {
+                        own.paths.insert(k.clone(), p.to_owned());
+                    }
+                }
+            }
+        }
+        // Promote manually-configured agent into the Installed section once detected.
+        if let Some(added) = own.manual_add.clone() {
+            if own.found.contains(&added) {
+                own.manual_add = None;
+                own.open = Some(added);
+            }
+        }
         (own.known, own.looking) = (true, false);
         for agent in list {
             self.need_models(&agent);
         }
+    }
+
+    /// Opens a native file picker to select an executable binary for `agent`, saving it to
+    /// `agentCmdOverrides` and immediately re-detecting agents and probing its models.
+    fn pick_agent_program(&mut self, agent: &str) {
+        let own = agent.to_owned();
+        let start = self
+            .settings_view
+            .agents
+            .paths
+            .get(agent)
+            .cloned()
+            .or_else(|| {
+                self.settings["agentCmdOverrides"][agent]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim_matches('"').to_owned())
+            })
+            .unwrap_or_else(|| self.backend.home.to_string_lossy().into_owned());
+        self.client.ask(
+            "shell:pickProgram",
+            vec![json!({ "defaultPath": start })],
+            move |desk, chosen| {
+                let Some(path) = chosen.ok().and_then(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                }) else {
+                    return;
+                };
+                let formatted = if path.contains(char::is_whitespace) {
+                    format!("\"{path}\"")
+                } else {
+                    path
+                };
+                let key = format!("command:{own}");
+                desk.settings_view.typed.remove(&key);
+                if desk.settings_view.agents.manual_add.as_deref() == Some(own.as_str()) {
+                    desk.settings_view.agents.manual_add = None;
+                    desk.settings_view.agents.open = Some(own.clone());
+                }
+                desk.set_of_agent("agentCmdOverrides", &own, Some(json!(formatted)));
+                desk.load_all_agents();
+                if desk.has_models(&own) {
+                    desk.reload_models(&own);
+                }
+            },
+        );
     }
 
     /// Sets or takes away what one agent has of its own in a setting of all.
@@ -395,9 +519,13 @@ impl Desk {
         match key.split_once(':') {
             Some(("project", key)) => self.finish_project_text(key, &text),
             Some(("command", agent)) => {
+                if some.is_some() && self.settings_view.agents.manual_add.as_deref() == Some(agent)
+                {
+                    self.settings_view.agents.manual_add = None;
+                    self.settings_view.agents.open = Some(agent.to_owned());
+                }
                 self.set_of_agent("agentCmdOverrides", agent, some);
                 self.load_all_agents();
-                self.look_for_agents();
                 if self.has_models(agent) {
                     self.reload_models(agent);
                 }
@@ -501,8 +629,19 @@ impl Desk {
             self.settings_row(ways, ways_about, vec![self.permission_choice(ways, None)]),
         ];
         let mut parts = vec![self.settings_part("", general)];
+        // Show detected agents PLUS any agent with a custom command override (even if currently
+        // missing, so the user can see the warning and fix or clear the path).
+        let mut shown_agents: Vec<String> = own.found.clone();
+        if let Some(overrides) = self.settings["agentCmdOverrides"].as_object() {
+            for (id, val) in overrides {
+                if val.as_str().is_some_and(|s| !s.trim().is_empty()) && !shown_agents.contains(id)
+                {
+                    shown_agents.push(id.clone());
+                }
+            }
+        }
         let mut rows = Vec::new();
-        for kind in &own.found {
+        for kind in &shown_agents {
             rows.push(self.agent_row(kind));
             if own.open.as_ref() == Some(kind) {
                 rows.push(self.agent_details(kind));
@@ -511,8 +650,8 @@ impl Desk {
         if rows.is_empty() {
             let told = if own.known {
                 self.say(
-                    "还没有装任何 Agent，例如 Claude Code 或 Codex",
-                    "No agent is installed, such as Claude Code or Codex",
+                    "还没有检测到已安装的 Agent，可点下方「手动添加」指定程序路径，或安装后重新检测",
+                    "No agent detected yet. Use Add Manually below to point to a binary, or Look Again after installing",
                 )
             } else {
                 self.say("正在找…", "Looking…")
@@ -521,8 +660,11 @@ impl Desk {
         }
         let title = self.say("已安装", "Installed");
         parts.push(self.settings_part(&format!("{title}  {}", own.found.len()), rows));
-        let others = everyone().into_iter().filter(|it| !own.found.contains(it));
-        let others: Vec<String> = others.map(|it| name(&it)).collect();
+
+        let undetected: Vec<String> = everyone()
+            .into_iter()
+            .filter(|it| !shown_agents.contains(it))
+            .collect();
         let again = if own.looking {
             spinner(14.0)
         } else {
@@ -533,12 +675,142 @@ impl Desk {
                 on(Self::load_all_agents_again),
             )
         };
-        let about = others.join(self.say("、", ", "));
-        let title = self.say(
-            "也认得这些，装好后点重新检测",
-            "Known too. Look again once one is installed",
+        let add_list = undetected.clone();
+        let add_menu = menu(move |_desk| {
+            let mut items: Vec<Item> = Vec::new();
+            let popular: Vec<&String> = POPULAR_ADD
+                .iter()
+                .filter_map(|p| add_list.iter().find(|it| it.as_str() == *p))
+                .collect();
+            let rest: Vec<&String> = add_list
+                .iter()
+                .filter(|it| !POPULAR_ADD.contains(&it.as_str()))
+                .collect();
+            let make = |id: &String| -> Item {
+                let target = id.clone();
+                let cmd = default_command(id);
+                let title = format!("{}  ({cmd})", name(id));
+                let act = item(title, move |desk| {
+                    desk.finish_typing();
+                    desk.settings_view.agents.manual_add = Some(target.clone());
+                    desk.settings_view.agents.open = None;
+                });
+                act.art(art(id)).into()
+            };
+            items.extend(popular.into_iter().map(make));
+            if !items.is_empty() && !rest.is_empty() {
+                items.push(Item::Line);
+            }
+            items.extend(rest.into_iter().map(make));
+            items
+        });
+        let add_btn = chooser(
+            theme,
+            self.say("手动添加 Agent", "Add Agent Manually"),
+            vec![
+                icon("plus", 11.5, theme.foreground),
+                words(
+                    self.say("手动添加…", "Add Manually…"),
+                    12.5,
+                    theme.foreground,
+                ),
+            ],
+            add_menu,
         );
-        parts.push(self.settings_part("", vec![self.settings_row(title, &about, vec![again])]));
+        let title = self.say(
+            "未检测到或自定义路径？可手动添加或重新检测",
+            "Missing an agent or using a custom path? Add manually or look again",
+        );
+        let about = self.say(
+            "可手动选择任意 Agent 的可执行文件（如 agy、claude、codex、opencode）",
+            "Select any agent's executable path manually (e.g. agy, claude, codex, opencode)",
+        );
+        let mut add_rows = vec![self.settings_row(title, about, vec![add_btn, again])];
+
+        // Quick-add pills for popular undetected chat agents (1 click to configure path).
+        let quick_missing: Vec<&str> = POPULAR_ADD
+            .iter()
+            .copied()
+            .filter(|id| undetected.iter().any(|u| u == id))
+            .collect();
+        if !quick_missing.is_empty() {
+            let mut pills = Vec::new();
+            for id in quick_missing {
+                let target = id.to_owned();
+                let active = own.manual_add.as_deref() == Some(id);
+                pills.push(
+                    row([
+                        icon(
+                            "plus",
+                            10.0,
+                            if active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ),
+                        sign(theme, id, 13.0),
+                        words(name(id), 12.0, theme.foreground).medium(),
+                    ])
+                    .name(format!("quick add {}", name(id)))
+                    .gap(5.0)
+                    .height(28.0)
+                    .pad_x(9.0)
+                    .radius(7.0)
+                    .border(if active { theme.primary } else { theme.border })
+                    .background(if active {
+                        theme.accent
+                    } else {
+                        theme.muted.alpha(0.45)
+                    })
+                    .hover(theme.accent)
+                    .on_click(on(move |desk| {
+                        desk.finish_typing();
+                        let opening = desk.settings_view.agents.manual_add.as_deref()
+                            != Some(target.as_str());
+                        desk.settings_view.agents.manual_add = opening.then(|| target.clone());
+                        if opening {
+                            desk.settings_view.agents.open = None;
+                        }
+                    })),
+                );
+            }
+            add_rows.push(row(pills).gap(6.0).wrap().pad(8.0, 14.0, 10.0, 14.0));
+        }
+
+        if let Some(kind) = own.manual_add.clone().filter(|k| !shown_agents.contains(k)) {
+            let cmd = default_command(&kind);
+            let hdr_text = if self.chinese {
+                format!("手动配置 {}（默认命令：{cmd}）", name(&kind))
+            } else {
+                format!(
+                    "Configure {} manually (default command: {cmd})",
+                    name(&kind)
+                )
+            };
+            let close_btn = symbol(
+                theme,
+                "xmark",
+                self.say("关闭", "Close"),
+                on(|desk| {
+                    desk.finish_typing();
+                    desk.settings_view.agents.manual_add = None;
+                }),
+            )
+            .size(22.0, 22.0);
+            add_rows.push(
+                row([
+                    sign(theme, &kind, 16.0),
+                    words(hdr_text, 12.5, theme.foreground).medium().grow(),
+                    close_btn,
+                ])
+                .gap(8.0)
+                .pad(10.0, 14.0, 4.0, 14.0),
+            );
+            add_rows.push(self.agent_details(&kind));
+        }
+
+        parts.push(self.settings_part(self.say("更多 Agent", "More Agents"), add_rows));
         parts
     }
 
@@ -561,8 +833,34 @@ impl Desk {
                 desk.change_settings(json!({ "disabledTuiAgents": off }));
             })),
         };
-        let command = self.settings["agentCmdOverrides"][kind].as_str();
-        let command = command.unwrap_or_default().to_owned();
+        let detected = self.settings_view.agents.found.iter().any(|it| it == kind);
+        let detected_path = self
+            .settings_view
+            .agents
+            .paths
+            .get(kind)
+            .map(|p| shorten_path(p, &self.backend.home))
+            .unwrap_or_default();
+        let custom_cmd = self.settings["agentCmdOverrides"][kind]
+            .as_str()
+            .unwrap_or_default();
+        let (subtitle, subtitle_color) = if detected {
+            let shown = if !detected_path.is_empty() {
+                detected_path
+            } else {
+                custom_cmd.to_owned()
+            };
+            (shown, theme.muted_foreground)
+        } else {
+            (
+                self.say(
+                    "未找到程序（点此修改路径）",
+                    "Program not found (click to fix)",
+                )
+                .to_owned(),
+                theme.destructive,
+            )
+        };
         let is_open = self.settings_view.agents.open.as_deref() == Some(kind);
         let sign_of = if is_open {
             "chevron.down"
@@ -582,7 +880,7 @@ impl Desk {
                 icon(sign_of, 10.0, theme.muted_foreground),
                 sign(theme, kind, 17.0),
                 words(&title, 13.0, theme.foreground).medium(),
-                words(command, 12.0, theme.muted_foreground).mono().grow(),
+                words(subtitle, 11.5, subtitle_color).mono().lines(1).grow(),
             ])
             .name(format!("agent settings {title}"))
             .gap(9.0)
@@ -627,7 +925,47 @@ impl Desk {
         let command = written(&settings["agentCmdOverrides"][kind]);
         let arguments = written(&settings["agentDefaultArgs"][kind]);
         let variables = write_env(&settings["agentDefaultEnv"][kind]);
-        let model = self.has_models(kind).then(|| {
+        let default_cmd = default_command(kind);
+        let detected_path = self.settings_view.agents.paths.get(kind).cloned();
+        let browse_agent = kind.to_owned();
+        let browse_btn = button(
+            theme,
+            self.say("选择程序…", "Browse…"),
+            Kind::Secondary,
+            on(move |desk| desk.pick_agent_program(&browse_agent)),
+        );
+        let cmd_status = match detected_path {
+            Some(path) => {
+                let short = shorten_path(&path, &self.backend.home);
+                let msg = if self.chinese {
+                    format!("已识别：{short}")
+                } else {
+                    format!("Detected: {short}")
+                };
+                words(msg, 11.0, theme.muted_foreground).mono().lines(2)
+            }
+            None => {
+                let msg = if self.chinese {
+                    format!("未找到可执行程序（默认命令 {default_cmd}），请填写完整路径或点「选择程序…」")
+                } else {
+                    format!("Executable not found (default: {default_cmd}). Enter its full path or click Browse…")
+                };
+                words(msg, 11.0, theme.destructive).lines(2)
+            }
+        };
+        let cmd_control = column([
+            row([
+                text("command", title_of[0], command, &default_cmd),
+                browse_btn,
+            ])
+            .gap(8.0),
+            cmd_status,
+        ])
+        .gap(4.0)
+        .grow();
+
+        let is_detected = self.settings_view.agents.found.iter().any(|it| it == kind);
+        let model = (is_detected && self.has_models(kind)).then(|| {
             line_of(
                 self.say("模型", "Model"),
                 self.say("新开的聊天和终端都用它", "For new chats and terminals"),
@@ -639,10 +977,10 @@ impl Desk {
             line_of(
                 title_of[0],
                 self.say(
-                    "程序不在 PATH 里，或要包一层时",
-                    "When it is not in PATH, or needs a wrapper",
+                    "程序不在 PATH 里，或要指定路径时",
+                    "When it is not in PATH, or to pick a custom binary",
                 ),
-                text("command", title_of[0], command, kind),
+                cmd_control,
             ),
             line_of(
                 title_of[1],

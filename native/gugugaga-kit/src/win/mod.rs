@@ -126,10 +126,14 @@ pub(crate) trait NativeSurface {
     fn mounted_window(&self) -> Option<Rc<WinWindow>>;
 }
 
+type TreeDispatcher = Box<dyn Fn(&str, &Value)>;
+type ResizeHandler = Rc<dyn Fn(Size)>;
+type LayoutHandler = Rc<dyn Fn()>;
+
 thread_local! {
     static ACTIVE_WINDOW: RefCell<Option<Weak<WinWindow>>> = const { RefCell::new(None) };
     static NATIVES: RefCell<HashMap<u64, Weak<dyn NativeSurface>>> = RefCell::new(HashMap::new());
-    static TREE_DISPATCHERS: RefCell<HashMap<u64, Box<dyn Fn(&str, &Value)>>> =
+    static TREE_DISPATCHERS: RefCell<HashMap<u64, TreeDispatcher>> =
         RefCell::new(HashMap::new());
 }
 
@@ -158,7 +162,7 @@ pub(crate) fn native_is_mounted(id: u64) -> bool {
     get_native(id).is_some_and(|s| s.is_mounted())
 }
 
-pub(crate) fn register_tree_dispatcher(id: u64, handler: Box<dyn Fn(&str, &Value)>) {
+pub(crate) fn register_tree_dispatcher(id: u64, handler: TreeDispatcher) {
     TREE_DISPATCHERS.with_borrow_mut(|map| {
         map.insert(id, handler);
     });
@@ -215,8 +219,8 @@ pub struct WinWindow {
     focused_keys: RefCell<Vec<String>>,
     composing: Cell<bool>,
     reading: Cell<bool>,
-    on_resize: RefCell<Option<Rc<dyn Fn(Size)>>>,
-    on_layout: RefCell<Option<Rc<dyn Fn()>>>,
+    on_resize: RefCell<Option<ResizeHandler>>,
+    on_layout: RefCell<Option<LayoutHandler>>,
 }
 
 impl WinWindow {

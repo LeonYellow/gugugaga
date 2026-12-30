@@ -27,15 +27,87 @@ pub fn agent_of(program: &str) -> Option<String> {
     found["id"].as_str().map(Into::into)
 }
 
+/// Whether `path` is an existing executable file on this platform.
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(windows)]
+    {
+        path.is_file()
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "exe" | "cmd" | "bat" | "com"
+                )
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.is_file()
+    }
+}
+
+/// Resolves an explicit file path (expanding `~` and Windows executable extensions).
+fn resolve_direct_path(raw: &str, home: &Path) -> Option<PathBuf> {
+    let whole = expand(raw, home);
+    if is_executable_file(&whole) {
+        return Some(whole);
+    }
+    #[cfg(windows)]
+    if whole.extension().is_none() {
+        for ext in ["exe", "cmd", "bat", "com"] {
+            let cand = whole.with_extension(ext);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// How the user wants an agent's program to be run.
 pub fn own(backend: &Backend, agent: &str) -> Own {
     let settings = backend.preferences.settings();
-    let command = settings["agentCmdOverrides"][agent].as_str();
-    let mut command = split_shell_words(command.unwrap_or_default());
-    if let Some(program) = command.first_mut().filter(|it| it.contains(['/', '\\'])) {
-        let whole = expand(program, &backend.home);
-        *program = whole.to_string_lossy().into_owned();
-    }
+    let raw = settings["agentCmdOverrides"][agent]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    // Accept an unquoted file path that contains spaces (e.g. `C:\Program Files\...\agy.exe`)
+    // before splitting shell words so pasted/browsed paths always work.
+    let command = if !raw.is_empty()
+        && (raw.contains(['/', '\\']) || raw.starts_with('~'))
+        && !raw.starts_with(['"', '\''])
+    {
+        if let Some(direct) = resolve_direct_path(raw, &backend.home) {
+            vec![direct.to_string_lossy().into_owned()]
+        } else {
+            let mut words = split_shell_words(raw);
+            if let Some(program) = words
+                .first_mut()
+                .filter(|it| it.contains(['/', '\\']) || it.starts_with('~'))
+            {
+                *program = expand(program, &backend.home)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            words
+        }
+    } else {
+        let mut words = split_shell_words(raw);
+        if let Some(program) = words
+            .first_mut()
+            .filter(|it| it.contains(['/', '\\']) || it.starts_with('~'))
+        {
+            *program = expand(program, &backend.home)
+                .to_string_lossy()
+                .into_owned();
+        }
+        words
+    };
     let env = settings["agentDefaultEnv"][agent].as_object().cloned();
     Own {
         command,
@@ -43,26 +115,24 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
     }
 }
 
-/// Resolves whether a shell command string (possibly quoted with spaces, or a bare program name)
-/// points to an existing executable.
+/// Resolves whether a shell command string (unquoted path with spaces, quoted path, or bare program
+/// name) points to an existing runnable executable.
 fn resolve_command_token(command: &str, home: &Path) -> Option<PathBuf> {
-    let words = split_shell_words(command);
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (trimmed.contains(['/', '\\']) || trimmed.starts_with('~'))
+        && !trimmed.starts_with(['"', '\''])
+    {
+        if let Some(direct) = resolve_direct_path(trimmed, home) {
+            return Some(direct);
+        }
+    }
+    let words = split_shell_words(trimmed);
     let program = words.first()?.as_str();
     if program.contains(['/', '\\']) || program.starts_with('~') {
-        let whole = expand(program, home);
-        if whole.is_file() {
-            return Some(whole);
-        }
-        #[cfg(windows)]
-        {
-            for ext in ["exe", "cmd", "bat", "com"] {
-                let cand = whole.with_extension(ext);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-        None
+        resolve_direct_path(program, home)
     } else {
         programs::find(program)
     }
@@ -126,6 +196,21 @@ pub fn command_for(backend: &Backend, agent: &str, default_program: &str) -> Com
     cmd
 }
 
+/// Returns a map `{ "<agentId>": "<resolved executable path>" }` for all detected agents
+/// (honoring `agentCmdOverrides`), so Settings can display the exact path that matched.
+fn agent_paths(backend: &Backend) -> Value {
+    let mut map = serde_json::Map::new();
+    for entry in catalogue() {
+        let Some(id) = entry["id"].as_str() else {
+            continue;
+        };
+        if let Some(path) = program_path(backend, id, None) {
+            map.insert(id.to_owned(), json!(path.to_string_lossy()));
+        }
+    }
+    Value::Object(map)
+}
+
 /// The agents that can be started, but not those the user switched off.
 fn agents(backend: &Backend, enabled_only: bool) -> Vec<Value> {
     let settings = backend.preferences.settings();
@@ -133,22 +218,12 @@ fn agents(backend: &Backend, enabled_only: bool) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let own = &settings["agentCmdOverrides"];
-    let is_there = |command: &str| resolve_command_token(command, &backend.home).is_some();
-    let names = |list: &Value| -> Vec<String> {
-        let list = list.as_array().into_iter().flatten();
-        list.filter_map(|it| it.as_str().map(Into::into)).collect()
-    };
     catalogue()
         .iter()
         .filter(|agent| !(enabled_only && off.contains(&agent["id"])))
         .filter(|agent| {
             let id = agent["id"].as_str().unwrap_or_default();
-            if own[id].as_str().is_some_and(is_there) {
-                return true;
-            }
-            names(&agent["commands"]).iter().any(|it| is_there(it))
-                && names(&agent["requires"]).iter().all(|it| is_there(it))
+            program_path(backend, id, None).is_some()
         })
         .map(|agent| agent["id"].clone())
         .collect()
@@ -464,12 +539,14 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
     match call.channel.as_str() {
         "preflight:check" => Reply::later(|| Ok(check())),
         "preflight:detectAgents" => Reply::later(move || Ok(json!(agents(&own, enabled_only)))),
+        "preflight:agentPaths" => Reply::later(move || Ok(agent_paths(&own))),
         "preflight:refreshAgents" => Reply::later(move || {
             let read = programs::read_again();
             own.chats.models.clear_all();
             own.chats.publish_availability(&own);
             Ok(json!({
                 "agents": agents(&own, enabled_only),
+                "paths": agent_paths(&own),
                 "addedPathSegments": [],
                 "shellHydrationOk": read,
                 "pathSource": if read { "shell_hydrate" } else { "sync_seed_only" },
@@ -499,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_quoted_and_tilde_command_overrides() {
+    fn resolves_quoted_unquoted_and_tilde_command_overrides() {
         let root = std::env::temp_dir().join(format!(
             "gugugaga-installed-test-{}",
             super::super::new_id()
@@ -508,14 +585,31 @@ mod tests {
         std::fs::create_dir_all(&spaced).unwrap();
         let bin = spaced.join("custom-agent");
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Non-executable file must be rejected on Unix.
+            assert_eq!(
+                super::resolve_command_token(&bin.to_string_lossy(), &root),
+                None
+            );
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Unquoted path containing spaces works directly (e.g. pasted or picked from dialog).
+        assert_eq!(
+            super::resolve_command_token(&bin.to_string_lossy(), &root),
+            Some(bin.clone())
+        );
+        // Quoted path with extra args works.
         let quoted = format!("\"{}\" --flag", bin.display());
         assert_eq!(
             super::resolve_command_token(&quoted, &root),
             Some(bin.clone())
         );
+        // Unquoted tilde path with spaces also resolves as a direct file path.
         assert_eq!(
             super::resolve_command_token("~/my tools/custom-agent", &root),
-            None
+            Some(bin.clone())
         );
         assert_eq!(
             super::resolve_command_token("\"~/my tools/custom-agent\" --x", &root),

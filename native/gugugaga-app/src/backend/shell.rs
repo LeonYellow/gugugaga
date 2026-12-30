@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use super::{wire, Answer, Backend, Call, Reply, MAIN};
 use crate::host::lock;
 
-pub const VERSION: &str = "0.1.1";
+pub const VERSION: &str = "0.1.2";
 /// Where pasted pictures wait for the program they were pasted into, and where those are kept that a
 /// chat can name for as long as it lives.
 const PASTE_FOLDER: &str = "gugugaga-pastes";
@@ -680,12 +680,16 @@ fn pick(backend: &Backend, call: &Call) -> Option<Reply> {
     let folder = call.channel == "shell:pickDirectory";
     let many = call.channel == "shell:pickAttachments";
     let is_icon = call.channel == "shell:pickRepoIconImage";
+    let is_program = call.channel == "shell:pickProgram";
     let mut properties = vec![if folder { "openDirectory" } else { "openFile" }];
     if folder {
         properties.push("createDirectory");
     }
     if many {
         properties.push("multiSelections");
+    }
+    if is_program {
+        properties.push("showHiddenFiles");
     }
     let mut message = json!({
         "op": "dialog.open", "win": call.window, "properties": properties, "defaultPath": start,

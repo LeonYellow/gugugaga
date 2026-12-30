@@ -1300,8 +1300,10 @@ impl Desk {
 
     /// Changes settings here and for everyone else. The backend tells only the others.
     pub fn change_settings(&mut self, updates: Value) {
+        // Persist to backend first so any follow-up RPCs queued by `settings_changed`
+        // (such as `preflight:detectAgents`) observe the new settings immediately.
+        self.client.tell("settings:set", updates.clone());
         self.settings_changed(&updates);
-        self.client.tell("settings:set", updates);
     }
 
     fn settings_changed(&mut self, updates: &Value) {

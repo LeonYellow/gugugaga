@@ -697,6 +697,9 @@ impl Desk {
         if let Some(first) = self.default_agent() {
             self.installed.sort_by_key(|it| *it != first);
         }
+        // If a brand-new blank global chat was seeded before detection finished (falling back to
+        // an uninstalled default like `codex`), immediately rebind it to a real installed agent.
+        self.rebind_uninstalled_blank_chat();
     }
 
     /// The agent the user chose to start with, or else the first there is.

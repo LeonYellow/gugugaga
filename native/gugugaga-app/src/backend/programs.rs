@@ -30,9 +30,9 @@ pub fn environment() -> Environment {
 /// Asks the shell again, after the user installed something. False when it did not answer.
 pub fn read_again() -> bool {
     let (environment, answered) = read();
-    if answered {
-        *lock(&ENVIRONMENT) = Some(Arc::new(environment));
-    }
+    // Always store the freshly merged environment even if login shell timed out, so newly created
+    // directories (like `~/.local/bin` or `%LOCALAPPDATA%\agy\bin`) are discovered immediately.
+    *lock(&ENVIRONMENT) = Some(Arc::new(environment));
     answered
 }
 
@@ -186,12 +186,17 @@ fn unix_extra_bin_dirs(home: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let static_rel = [
         ".local/bin",
-        ".opencode/bin",
+        ".agy/bin",
+        ".antigravity/bin",
+        ".antigravity/antigravity/bin",
         ".gemini/antigravity-cli/bin",
+        "Library/Application Support/agy/bin",
+        ".opencode/bin",
         ".claude/local/bin",
         ".claude/bin",
         ".claude/local",
         ".cursor/bin",
+        ".local/share/uv/tools/bin",
         ".bun/bin",
         ".cargo/bin",
         ".volta/bin",
@@ -350,13 +355,29 @@ fn windows_extra_bin_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<Pat
     let prog_files = get("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
     let mut dirs = Vec::new();
     let candidates = [
+        // Official Antigravity CLI (`agy`) Windows installer defaults to `%LOCALAPPDATA%\agy\bin`.
+        local.join("agy").join("bin"),
+        local.join("agy"),
         home.join(".local").join("bin"),
-        home.join(".opencode").join("bin"),
+        home.join(".agy").join("bin"),
+        home.join(".antigravity").join("bin"),
+        home.join(".antigravity").join("antigravity").join("bin"),
         home.join(".gemini").join("antigravity-cli").join("bin"),
+        home.join(".opencode").join("bin"),
+        local.join("opencode").join("bin"),
         home.join(".claude").join("local").join("bin"),
         home.join(".claude").join("bin"),
         home.join(".claude").join("local"),
+        local.join("claude").join("bin"),
+        local.join("AnthropicClaude"),
+        local.join("codex").join("bin"),
         home.join(".cursor").join("bin"),
+        local
+            .join("Programs")
+            .join("cursor")
+            .join("resources")
+            .join("app")
+            .join("bin"),
         appdata.join("npm"),
         local.join("pnpm"),
         home.join(".yarn").join("bin"),
@@ -365,8 +386,10 @@ fn windows_extra_bin_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<Pat
         home.join(".cargo").join("bin"),
         home.join(".volta").join("bin"),
         local.join("mise").join("shims"),
+        home.join(".local").join("share").join("mise").join("shims"),
         home.join("scoop").join("shims"),
         local.join("Microsoft").join("WinGet").join("Links"),
+        local.join("Microsoft").join("WindowsApps"),
         get("ProgramData")
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
             .join("chocolatey")
@@ -381,6 +404,24 @@ fn windows_extra_bin_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<Pat
     for cand in candidates {
         if cand.is_dir() {
             dirs.push(cand);
+        }
+    }
+    // Python user Scripts folders (`kimi`, `aider`, `uv`, etc.).
+    for py_root in [
+        appdata.join("Python"),
+        local.join("Programs").join("Python"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&py_root) {
+            let mut scripts: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_owned();
+                    let s = e.path().join("Scripts");
+                    s.is_dir().then_some((name, s))
+                })
+                .collect();
+            scripts.sort_by(|a, b| b.0.cmp(&a.0));
+            dirs.extend(scripts.into_iter().map(|(_, p)| p));
         }
     }
     if let Some(sym) = get("NVM_SYMLINK").filter(|p| p.is_dir()) {
@@ -548,15 +589,30 @@ pub fn find(program: &str) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
+        // Only extensions that Windows `CreateProcess` / our `.cmd` launcher can actually execute.
+        // Never match `.ps1`/`.js`/`.vbs` or extensionless Unix bash shims (e.g. npm's `claude`
+        // file next to `claude.cmd`), which would cause false positives and OS error 193 on launch.
+        const WIN_EXEC_EXTS: [&str; 4] = [".exe", ".cmd", ".bat", ".com"];
+        let is_runnable = |file: &Path| {
+            file.is_file()
+                && file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "exe" | "cmd" | "bat" | "com"
+                    )
+                })
+        };
         let p = Path::new(program);
         if p.components().count() > 1 {
-            if p.is_file() {
+            if is_runnable(p) {
                 return Some(p.to_path_buf());
             }
-            for ext in ["exe", "cmd", "bat", "com"] {
-                let cand = p.with_extension(ext);
-                if cand.is_file() {
-                    return Some(cand);
+            if p.extension().is_none() {
+                for ext in ["exe", "cmd", "bat", "com"] {
+                    let cand = p.with_extension(ext);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
                 }
             }
             return None;
@@ -564,33 +620,19 @@ pub fn find(program: &str) -> Option<PathBuf> {
         let env = environment();
         let path_val = env.get("PATH")?;
         let has_ext = p.extension().is_some();
-        let exts: Vec<String> = env
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
-            .map(|(_, v)| {
-                v.split(';')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect()
-            })
-            .unwrap_or_else(|| vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into()]);
         for folder in std::env::split_paths(path_val) {
             if has_ext {
                 let cand = folder.join(program);
-                if cand.is_file() {
+                if is_runnable(&cand) {
                     return Some(cand);
                 }
             } else {
-                // Prefer native `.exe` before `.cmd`/`.bat` shims in each PATH folder.
-                for ext in &exts {
+                // Prefer native `.exe` before `.cmd`/`.bat`/`.com` shims in each PATH folder.
+                for ext in WIN_EXEC_EXTS {
                     let cand = folder.join(format!("{program}{ext}"));
                     if cand.is_file() {
                         return Some(cand);
                     }
-                }
-                let exact = folder.join(program);
-                if exact.is_file() {
-                    return Some(exact);
                 }
             }
         }

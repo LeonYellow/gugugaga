@@ -148,10 +148,7 @@ pub fn search_sessions(backend: &Backend, index: &Index, request: &Value) -> Val
                 return false;
             }
         }
-        if !matches_operators(s, &query) {
-            return false;
-        }
-        true
+        matches_operators(s, &query)
     });
     // Check newest sessions first so bounded scans always cover recent history.
     sessions.sort_by(|a, b| {

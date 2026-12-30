@@ -292,10 +292,14 @@ impl Desk {
         labels
     }
 
-    /// Installed chat-capable providers, putting `current` first for familiarity & test stability.
-    fn picker_providers(&self, current: &str) -> Vec<String> {
+    /// Installed chat-capable providers, putting `current` first when it is installed (or already
+    /// used in a non-empty chat, or when no other provider is detected yet).
+    fn picker_providers(&self, current: &str, keep_current: bool) -> Vec<String> {
         let mut out = Vec::new();
-        if !current.is_empty() {
+        let has_any_installed = self.installed.iter().any(|a| self.chatting.contains(a));
+        if !current.is_empty()
+            && (keep_current || !has_any_installed || self.installed.iter().any(|a| a == current))
+        {
             out.push(current.to_owned());
         }
         for agent in &self.installed {
@@ -351,10 +355,14 @@ impl Desk {
 
     /// Queries all installed chat providers for their available models (non-blocking).
     fn list_models(&mut self, chat_id: &str, anew: bool) {
-        let Some(cur_agent) = self.chats.get(chat_id).map(|c| c.agent.clone()) else {
+        let Some((cur_agent, has_messages)) = self
+            .chats
+            .get(chat_id)
+            .map(|c| (c.agent.clone(), !c.is_empty()))
+        else {
             return;
         };
-        let providers = self.picker_providers(&cur_agent);
+        let providers = self.picker_providers(&cur_agent, has_messages);
         let pending: HashSet<String> = providers
             .into_iter()
             .filter(|ag| {
@@ -492,6 +500,9 @@ impl Desk {
             if !next_models.is_empty() {
                 chat.options["models"] = json!(next_models);
                 chat.options["modelsKnown"] = json!(true);
+            } else {
+                chat.options["models"] = json!([]);
+                chat.options["modelsKnown"] = json!(false);
             }
             chat.options["current"]["model"] = json!(model_id);
             if let Some(obj) = chat.options["current"].as_object_mut() {
@@ -515,6 +526,10 @@ impl Desk {
             chat.commands.clear();
             chat.context = Value::Null;
         }
+        if let Some(g) = self.global_chats.get_mut(chat_id) {
+            g.agent = agent.to_owned();
+            g.model = (!model_id.is_empty()).then(|| model_id.to_owned());
+        }
         let own = chat_id.to_owned();
         let request = json!({
             "sessionId": chat_id,
@@ -535,7 +550,7 @@ impl Desk {
             let q = &chat.model_picker.query;
             let providers = match &chat.model_picker.filter_agent {
                 Some(only) => vec![only.clone()],
-                None => self.picker_providers(&chat.agent),
+                None => self.picker_providers(&chat.agent, !chat.is_empty()),
             };
             for agent in providers {
                 let models = self.models_for_picker(chat, &agent);
@@ -641,7 +656,7 @@ impl Desk {
         .radius(7.0)
         .background(theme.muted.alpha(0.55));
 
-        let providers = self.picker_providers(&chat.agent);
+        let providers = self.picker_providers(&chat.agent, !chat.is_empty());
         let multi_provider = providers.len() > 1;
         let searching = !picker.query.trim().is_empty();
         let visible_providers: Vec<String> = match &picker.filter_agent {

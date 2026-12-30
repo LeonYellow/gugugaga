@@ -2,7 +2,7 @@
 
 Read this page before making changes. Keep it concise and under 80 lines.
 
-## Current State (`v0.1.1`)
+## Current State (`v0.1.2`)
 
 - **Standalone Open-Source Slim-Core Edition**: **咕咕嘎嘎 / GuguGaga** (pure Rust, macOS native AppKit + Windows x64 WebView2 surface & ConPTY, zero Electron, MIT License). Packed app bundles: `dist/咕咕嘎嘎.app` (macOS) and `dist/GuguGaga-win64.zip` (Windows portable).
 - Unified Cargo workspace (`native/Cargo.toml`) with shared `.git/gugugaga-target` cache, minimal `objc2-*` features, `--quick` dev profile, atomic `.app` staging, Windows `build.rs` icon/manifest embedding, and `.woff2`-only KaTeX fonts.
@@ -18,7 +18,7 @@ Read this page before making changes. Keep it concise and under 80 lines.
 
 ## Core Features
 
-- Multi-vendor AI chat (`Mode::Chat`, `⌘N` global standalone chat with context bind/unbind, on-demand Git worktree isolation, all-workspace new session, cross-platform CLI/model auto-discovery & dynamic probing with per-provider retry, cross-provider switching & fail-closed permission downgrade, shadow Git index turn checkpoints & rollback preflight, `/goal` auto-verification loop with stall circuit breaker, side-by-side Queue/Steer controls with one-step ACP interrupt-and-send, ACP clickable `ask_question` cards & image-reply path fallback, macOS/Windows text & image copy-paste, streaming batching, `gugugaga chat` CLI, terminal chat reader `⇧⌘J`, slash commands, skills, native CLI MCP configs).
+- Multi-vendor AI chat (`Mode::Chat`, `⌘N` global standalone chat with context bind/unbind, on-demand Git worktree isolation, all-workspace new session, hardened cross-platform CLI/model auto-discovery with manual agent path setup & dynamic probing with per-provider retry, cross-provider switching & fail-closed permission downgrade, shadow Git index turn checkpoints & rollback preflight, `/goal` auto-verification loop with stall circuit breaker, side-by-side Queue/Steer controls with one-step ACP interrupt-and-send, ACP clickable `ask_question` cards & image-reply path fallback, macOS/Windows text & image copy-paste, streaming batching, `gugugaga chat` CLI, terminal chat reader `⇧⌘J`, slash commands, skills, native CLI MCP configs).
 - Projects, Git worktree & folder workspaces, nested hierarchy, activity inbox, tabs/splits, standalone PTY host (DEC 2026 synchronized output), quick commands, command palette (`⌘K`), quick open (`⌘P`).
 - TextKit 1 code editor (TextMate grammars, pure-Rust multi-language LSP bridge for diagnostics/hover/definition/references/completion, Vim mode, minimap, sticky scroll, folding, multi-cursor, symbols, format-on-save) and offline viewers (Markdown/Mermaid/KaTeX, PDF, CSV/TSV, `.ipynb` + `kernel-bridge.py`, image/SVG lightbox + annotation, audio/video).
 - Local Git (Changes panel, editable inline & side-by-side diffs, review notes bar, Git graph, conflict resolver, branch picker, compare, rebase).

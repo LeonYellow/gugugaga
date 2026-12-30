@@ -49,6 +49,8 @@ struct PairLink {
     blank: Rgba,
 }
 
+type LineToken = (usize, usize, Option<String>, u8);
+
 struct Inner {
     id: u64,
     text: RefCell<String>,
@@ -88,7 +90,7 @@ struct Inner {
     mounted: Cell<bool>,
     dirty_syntax: Cell<bool>,
     /// Cached tokenized lines: `line_idx -> Vec<(start_utf16, end_utf16, shade_index)>`.
-    tokens: RefCell<Vec<Vec<(usize, usize, Option<String>, u8)>>>,
+    tokens: RefCell<Vec<Vec<LineToken>>>,
 }
 
 pub struct Editor(Rc<Inner>);
@@ -435,7 +437,7 @@ impl Editor {
         }
         self.0.push_undo();
         let mut sorted: Vec<(Range<usize>, String)> = all.to_vec();
-        sorted.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+        sorted.sort_by_key(|item| std::cmp::Reverse(item.0.start));
         let mut text = self.0.text.borrow().clone();
         for (range, rep) in sorted {
             text = replace_utf16(&text, range.start, range.end, &rep);

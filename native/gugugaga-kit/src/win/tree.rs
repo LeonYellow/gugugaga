@@ -881,8 +881,8 @@ impl<'a> Builder<'a> {
             let last = slot.offsets.at(end_y).min(count - 1);
             // Cap visible rows to prevent accidental runaway on degenerate 1px heights.
             let last = last.min(first + 160);
-            for i in first..=last {
-                let row_key = keys[i].clone();
+            for (i, key) in keys.iter().enumerate().take(last + 1).skip(first) {
+                let row_key = key.clone();
                 let top = slot.offsets.tops[i];
                 let mut el = (slot.list.row)(i);
                 if el.key.is_none() {
@@ -925,8 +925,9 @@ fn update_list_place(slot: &mut ListSlot, keys: &[String]) {
             .offsets
             .at(slot.scroll_top + slot.viewport_h)
             .min(count - 1);
-        for i in first..=last.min(first + 120) {
-            marks.push((keys[i].clone(), i, slot.scroll_top - slot.offsets.tops[i]));
+        let end = last.min(first + 120);
+        for (i, key) in keys.iter().enumerate().take(end + 1).skip(first) {
+            marks.push((key.clone(), i, slot.scroll_top - slot.offsets.tops[i]));
         }
     }
     slot.marks = marks.clone();
