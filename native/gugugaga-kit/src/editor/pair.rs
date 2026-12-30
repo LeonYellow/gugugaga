@@ -1,13 +1,18 @@
 //! Two texts beside each other: lines that belong together stand at the same height, and both move as
 //! one.
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Weak;
+#[cfg(target_os = "macos")]
 use objc2::DefinedClass;
 use std::collections::BTreeMap;
 use std::ops::Range;
+#[cfg(target_os = "macos")]
 use std::rc::Rc;
 
+#[cfg(target_os = "macos")]
 use super::{Editor, EditorView};
+#[cfg(target_os = "macos")]
 use crate::theme::Rgba;
 
 /// Lines that stand beside each other. What one side has more of faces nothing.
@@ -17,6 +22,7 @@ pub struct Run {
     pub right: Range<usize>,
 }
 
+#[cfg(target_os = "macos")]
 pub struct Pair {
     other: Weak<EditorView>,
     is_left: bool,
@@ -24,17 +30,17 @@ pub struct Pair {
     blank: Rgba,
 }
 
-type Heights = BTreeMap<usize, f64>;
+pub(crate) type Heights = BTreeMap<usize, f64>;
 
 /// What has to be added on each side, above lines and below them.
 #[derive(Debug, Default, PartialEq)]
-struct Added {
-    above: (Heights, Heights),
-    below: (Heights, Heights),
+pub(crate) struct Added {
+    pub(crate) above: (Heights, Heights),
+    pub(crate) below: (Heights, Heights),
 }
 
 /// `high` says how high a line itself is and what stands above it, on the left when it is asked with true.
-fn added(runs: &[Run], high: impl Fn(bool, usize) -> (f64, f64)) -> Added {
+pub(crate) fn added(runs: &[Run], high: impl Fn(bool, usize) -> (f64, f64)) -> Added {
     let mut all = Added::default();
     let put = |side: &mut Heights, line: usize, height: f64| {
         if height > 0.01 {
@@ -62,6 +68,7 @@ fn added(runs: &[Run], high: impl Fn(bool, usize) -> (f64, f64)) -> Added {
     all
 }
 
+#[cfg(target_os = "macos")]
 impl EditorView {
     /// How high a line itself is.
     fn height_of(&self, line: usize) -> f64 {
@@ -146,6 +153,7 @@ impl EditorView {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Editor {
     /// Shows two texts beside each other. `blank` lies where one of them has nothing.
     pub fn pair(left: &Self, right: &Self, runs: Vec<Run>, blank: Rgba) {

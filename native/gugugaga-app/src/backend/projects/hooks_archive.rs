@@ -1,7 +1,6 @@
 //! Archive hook execution before workspace removal and `.gugugaga/issue-command` storage.
 
 use serde_json::{json, Value};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -157,22 +156,33 @@ fn exec_hook_script(
         display_name,
         is_folder,
     );
-    let bash = if Path::new("/bin/bash").exists() {
-        "/bin/bash"
-    } else {
-        "bash"
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = command("cmd.exe");
+        c.args(["/C", script]);
+        c
     };
-    let mut cmd = command(bash);
-    cmd.arg("-c")
-        .arg(&runner)
-        .current_dir(cwd)
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let bash = if Path::new("/bin/bash").exists() {
+            "/bin/bash"
+        } else {
+            "bash"
+        };
+        let mut c = command(bash);
+        c.arg("-c").arg(&runner);
+        c
+    };
+    #[cfg(windows)]
+    let _ = &runner;
+    cmd.current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Its own group, so that running too long ends all of it.
-        .process_group(0);
+        .stderr(Stdio::piped());
+    // Its own group, so that running too long ends all of it.
+    crate::platform::own_group(&mut cmd);
     for (k, v) in &env_vars {
         if let Some(s) = v.as_str() {
             cmd.env(k, s);
@@ -293,7 +303,7 @@ fn ensure_gugugaga_ignored(repo_path: &Path) {
     let _ = write_whole(&gi, format!("{current}{sep}.gugugaga\n").as_bytes());
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::super::new_id;
     use super::super::hooks::default_hook_settings;

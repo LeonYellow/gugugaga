@@ -344,24 +344,41 @@ impl Terminals {
             .map_or_else(programs::shell, Into::into);
         let mut env = environment();
         let mut program = vec![shell.clone()];
-        match shell.rsplit('/').next() {
-            Some("zsh") => {
+        let shell_name = shell
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match shell_name.as_str() {
+            "zsh" | "zsh.exe" => {
                 if let Some(own) = env.remove("ZDOTDIR") {
                     env.insert("GUGUGAGA_ZDOTDIR".into(), own);
                 }
                 env.insert("ZDOTDIR".into(), json!(shell_files(backend)?.join("zsh")));
                 program.push("-l".into());
             }
-            Some("bash") => {
-                program.push("--rcfile".into());
-                program.push(
-                    shell_files(backend)?
-                        .join("bash/rcfile")
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+            "bash" | "bash.exe" => {
+                if cfg!(windows) {
+                    program.push("--login".into());
+                } else {
+                    program.push("--rcfile".into());
+                    program.push(
+                        shell_files(backend)?
+                            .join("bash/rcfile")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
             }
-            _ => program.push("-l".into()),
+            "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
+                program.push("-NoLogo".into());
+            }
+            "cmd" | "cmd.exe" => {}
+            _ => {
+                if !cfg!(windows) {
+                    program.push("-l".into());
+                }
+            }
         }
         if let Some(place) = place {
             env.insert(report::PANE.into(), json!(place.key()));
@@ -436,7 +453,7 @@ impl Terminals {
         let (id, incarnation) = started(backend, &place)?;
         let mut terminal = json!({
             "executionHostId": "local",
-            "hostPlatform": "darwin",
+            "hostPlatform": crate::platform::PLATFORM,
             "incarnationId": incarnation,
             "handle": handle(&place),
             "tabId": place.tab,

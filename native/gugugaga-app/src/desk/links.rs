@@ -81,7 +81,7 @@ impl Desk {
         link: ResolvedLink,
         gesture: LinkGesture,
         source: LinkSource,
-        menu_anchor: Option<(objc2::rc::Retained<objc2_app_kit::NSView>, f64, f64)>,
+        menu_anchor: Option<(gugugaga_kit::platform::View, f64, f64)>,
     ) -> bool {
         self.close_link_peek();
         if let ResolvedLink::Terminal(handle) = link {
@@ -153,14 +153,11 @@ impl Desk {
     }
 
     fn open_link_menu_at_pointer(&mut self, items: Vec<Item>) {
-        let Some(content) = self.window.contentView() else {
+        let Some((content, x, y)) = self.window.pointer_in_content() else {
             return;
         };
-        let mouse = objc2_app_kit::NSEvent::mouseLocation();
-        let in_win = self.window.convertPointFromScreen(mouse);
-        let at = content.convertPoint_fromView(in_win, None);
         self.outside.push(Box::new(move || {
-            gugugaga_kit::menu::open(&items, &content, at.x, at.y);
+            gugugaga_kit::menu::open(&items, &content, x, y);
         }));
     }
 

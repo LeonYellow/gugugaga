@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
+export const IS_WIN = process.platform === 'win32'
 export const ROOT = path.resolve(import.meta.dirname, '../..')
 export const inRoot = (...parts) => path.join(ROOT, ...parts)
 export const read = (file) => readFileSync(inRoot(file), 'utf8')
@@ -28,13 +29,24 @@ export const TOOLS = path.join(GIT_COMMON_DIR, 'gugugaga-tools')
 export const CARGO_TARGET_DIR =
   process.env.CARGO_TARGET_DIR || path.join(GIT_COMMON_DIR, 'gugugaga-target')
 export const appBinary = (profile = 'release') =>
-  path.join(CARGO_TARGET_DIR, profile, 'gugugaga-app')
+  path.join(CARGO_TARGET_DIR, profile, IS_WIN ? 'gugugaga-app.exe' : 'gugugaga-app')
 export const NODE_DIR = path.join(TOOLS, `node-v${base.node}`)
-export const NODE = path.join(NODE_DIR, 'bin/node')
+export const NODE = path.join(NODE_DIR, IS_WIN ? 'node.exe' : 'bin/node')
+export const NPM_CLI = path.join(
+  NODE_DIR,
+  IS_WIN ? 'node_modules/npm/bin/npm-cli.js' : 'lib/node_modules/npm/bin/npm-cli.js'
+)
 export const PM_DIR = path.join(TOOLS, `pnpm-${pnpmVersion}`)
-export const PNPM = path.join(PM_DIR, 'node_modules/.bin/pnpm')
+export const PNPM = path.join(
+  PM_DIR,
+  IS_WIN ? 'node_modules/.bin/pnpm.cmd' : 'node_modules/.bin/pnpm'
+)
+const PNPM_ENTRY = () =>
+  ['node_modules/pnpm/bin/pnpm.mjs', 'node_modules/pnpm/bin/pnpm.cjs']
+    .map((rel) => path.join(PM_DIR, rel))
+    .find((file) => existsSync(file))
 
-export const toolsReady = () => [NODE, PNPM].every((file) => existsSync(file))
+export const toolsReady = () => existsSync(NODE) && (existsSync(PNPM) || Boolean(PNPM_ENTRY()))
 
 export function toolEnv(source = process.env) {
   const env = {
@@ -42,9 +54,14 @@ export function toolEnv(source = process.env) {
     GUGUGAGA_PNPM_GLOBAL_VIRTUAL_STORE: '0',
     CARGO_TARGET_DIR: source.CARGO_TARGET_DIR || CARGO_TARGET_DIR
   }
-  // 从 Mirasim、VS Code 这类宿主里启动时会继承到它，子进程会认错自己的身份。
+  // 从 VS Code 等宿主里启动时会继承到它，子进程会认错自己的身份。
   delete env.ELECTRON_RUN_AS_NODE
-  env.PATH = [path.dirname(NODE), path.join(PM_DIR, 'node_modules/.bin'), env.PATH].join(':')
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH'
+  const prepend = [path.dirname(NODE), path.join(PM_DIR, 'node_modules/.bin')]
+  if (env[pathKey]) {
+    prepend.push(env[pathKey])
+  }
+  env[pathKey] = prepend.join(path.delimiter)
   return env
 }
 
@@ -67,5 +84,10 @@ export function pnpm(...args) {
   if (!toolsReady()) {
     fail('工具链还没装，先运行：node gugugaga/gugugaga.mjs setup')
   }
-  run('pnpm', args)
+  const entry = PNPM_ENTRY()
+  if (entry) {
+    run(NODE, [entry, ...args])
+  } else {
+    run(PNPM, args, { shell: IS_WIN })
+  }
 }

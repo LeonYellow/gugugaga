@@ -3,8 +3,10 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufReader, Error, Write};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -15,6 +17,7 @@ use std::time::Duration;
 use super::frame::Frame;
 use super::{ARGUMENT, VERSION};
 use crate::host::lock;
+use crate::platform::LocalStream;
 
 /// macOS allows no longer socket path.
 const LONGEST_SOCKET: usize = 100;
@@ -72,7 +75,7 @@ pub struct Link {
 struct Connection {
     id: u64,
     state: Arc<AtomicU8>,
-    stream: Arc<Mutex<UnixStream>>,
+    stream: Arc<Mutex<LocalStream>>,
 }
 
 /// Socket path used by this data directory's independent terminal host process.
@@ -129,7 +132,7 @@ impl Link {
     /// Connects to an existing socket and verifies its binary stamp before publishing it.
     /// If the running host is from an older build and holds zero terminals, retires it cleanly.
     fn connect_existing(&self) -> Option<Connection> {
-        let stream = UnixStream::connect(&self.socket).ok()?;
+        let stream = LocalStream::connect(&self.socket).ok()?;
         let candidate = self.adopt(stream).ok()?;
         let ours = super::exe_stamp();
         if !ours.is_empty() {
@@ -171,7 +174,7 @@ impl Link {
     }
 
     /// Reads what arrives from now on.
-    fn adopt(&self, stream: UnixStream) -> Result<Connection, Error> {
+    fn adopt(&self, stream: LocalStream) -> Result<Connection, Error> {
         let id = self.next_connection.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(AtomicU8::new(PROBING));
         let connection = Connection {
@@ -246,22 +249,33 @@ impl Link {
         Ok(connection)
     }
 
-    fn launch(&self) -> Result<UnixStream, Error> {
+    fn launch(&self) -> Result<LocalStream, Error> {
         if let Some(folder) = self.socket.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        Command::new(std::env::current_exe()?)
-            .arg(ARGUMENT)
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(ARGUMENT)
             .arg(&self.socket)
-            .current_dir("/")
+            .current_dir(if cfg!(windows) {
+                std::env::temp_dir()
+            } else {
+                PathBuf::from("/")
+            })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // Its own group, so ending the app from a shell does not reach it.
-            .process_group(0)
-            .spawn()?;
+            .stderr(Stdio::null());
+        // Its own group, so ending the app from a shell does not reach it.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
+        cmd.spawn()?;
         for _ in 0..200 {
-            if let Ok(stream) = UnixStream::connect(&self.socket) {
+            if let Ok(stream) = LocalStream::connect(&self.socket) {
                 return Ok(stream);
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -321,18 +335,24 @@ impl Link {
     }
 }
 
-/// Where a socket belonging to the data folder goes. A path too long for macOS moves to `/tmp`.
+/// Where a socket belonging to the data folder goes. A path too long for AF_UNIX moves to temp.
 pub fn socket_in(data: &Path, name: &str) -> PathBuf {
     let socket = data.join(name);
     if socket.as_os_str().len() <= LONGEST_SOCKET {
         return socket;
     }
     // Any other folder must be just as private and as stable.
-    let folder = PathBuf::from("/tmp").join(format!("gugugaga-{:x}", hash(data)));
+    let base = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from("/tmp")
+    };
+    let folder = base.join(format!("gugugaga-{:x}", hash(data)));
     let _ = private_folder(&folder);
     folder.join(name)
 }
 
+#[cfg(unix)]
 fn private_folder(folder: &Path) -> Result<(), Error> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     match std::fs::DirBuilder::new().mode(0o700).create(folder) {
@@ -349,6 +369,11 @@ fn private_folder(folder: &Path) -> Result<(), Error> {
     }
 }
 
+#[cfg(not(unix))]
+fn private_folder(folder: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(folder)
+}
+
 fn hash(path: &Path) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
@@ -359,12 +384,17 @@ fn hash(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
+    use crate::platform::LocalListener;
     use std::sync::atomic::AtomicUsize;
 
     fn temp_data_dir(tag: &str) -> PathBuf {
-        let dir = PathBuf::from(format!(
-            "/tmp/ts-link-{tag}-{}-{}",
+        let base = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let dir = base.join(format!(
+            "ts-link-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -379,7 +409,7 @@ mod tests {
     fn retiring_empty_stale_host_never_emits_lost_or_breaks_new_host() {
         let data = temp_data_dir("retire");
         let sock = socket_in(&data, &format!("terminals-{VERSION}.sock"));
-        let stale = UnixListener::bind(&sock).expect("bind stale");
+        let stale = LocalListener::bind(&sock).expect("bind stale");
         let sock_for_stale = sock.clone();
         let stale_thread = std::thread::spawn(move || {
             let (mut stream, _) = stale.accept().expect("accept stale");
@@ -421,7 +451,7 @@ mod tests {
         assert!(!link.is_connected());
 
         // Immediately bind a fresh host on the same socket before the retired host's 35ms exit.
-        let fresh = UnixListener::bind(&sock).expect("bind fresh");
+        let fresh = LocalListener::bind(&sock).expect("bind fresh");
         let fresh_stamp = super::super::exe_stamp();
         let fresh_thread = std::thread::spawn(move || {
             let (mut stream, _) = fresh.accept().expect("accept fresh");
@@ -459,7 +489,7 @@ mod tests {
     fn unexpected_host_drop_emits_lost_once() {
         let data = temp_data_dir("drop");
         let sock = socket_in(&data, &format!("terminals-{VERSION}.sock"));
-        let listener = UnixListener::bind(&sock).expect("bind");
+        let listener = LocalListener::bind(&sock).expect("bind");
         let stamp = super::super::exe_stamp();
         let (drop_tx, drop_rx) = channel();
         let server = std::thread::spawn(move || {

@@ -626,7 +626,7 @@ impl Desk {
     pub(super) fn take_tree_keys(&mut self) {
         self.side.has_keys = true;
         self.focus_wanted = None;
-        self.window.makeFirstResponder(None);
+        self.window.clear_focus();
         if let Some(tree) = self.tree_mut() {
             if tree.chosen.is_empty() {
                 tree.step(1, false);

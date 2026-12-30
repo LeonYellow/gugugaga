@@ -1257,6 +1257,7 @@ mod tests {
             repo.git(&["init", "-q", "-b", "main"]);
             repo.git(&["config", "user.name", "t"]);
             repo.git(&["config", "user.email", "t@t"]);
+            repo.git(&["config", "core.autocrlf", "false"]);
             repo.write("src/a.txt", "one\ntwo\n");
             repo.write("keep.txt", "keep\n");
             repo.git(&["add", "."]);

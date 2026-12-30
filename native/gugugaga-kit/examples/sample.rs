@@ -285,8 +285,7 @@ fn build(main: MainThreadMarker) -> Sample {
         |_| {},
     );
     let terminal = TerminalView::new(
-        main,
-        rect(SIDEBAR, 0.0, half, HEIGHT - 40.0),
+        gugugaga_kit::platform::MainThread::from_marker(main),
         emulator.clone(),
         Palette::dark(),
         Glyphs::new("Menlo", 13.0, 1.0),
@@ -296,6 +295,7 @@ fn build(main: MainThreadMarker) -> Sample {
             }
         },
     );
+    terminal.setFrame(rect(SIDEBAR, 0.0, half, HEIGHT - 40.0));
     root.addSubview(&terminal);
     emulator.feed(output(2500).as_bytes());
     terminal.refresh();

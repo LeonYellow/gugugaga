@@ -1,6 +1,8 @@
 //! What belongs to the lines of a text without being in it: the colour behind them, the room above
 //! and below them, and which of them are left out. Lines count from zero.
 
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 

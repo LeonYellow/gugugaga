@@ -3,7 +3,6 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::channel;
@@ -49,11 +48,7 @@ impl KernelHandle {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if matches!(child.try_wait(), Ok(None)) {
-                let id = child.id() as i32;
-                // SAFETY: sending signals to the dedicated child process group.
-                unsafe {
-                    libc::kill(-id, libc::SIGTERM);
-                }
+                crate::platform::kill_tree(child.id(), false);
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -125,9 +120,9 @@ except Exception:
 print(json.dumps({"version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "hasIpykernel": has_ip, "externallyManaged": ext}))"#;
     let mut cmd = Command::new(path);
     cmd.args(["-c", script])
-        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::platform::own_group(&mut cmd);
     let child = cmd.spawn().ok()?;
     let started = Instant::now();
     let ended = finish::wait(child, 8192, |_| started.elapsed() > Duration::from_secs(4)).ok()?;
@@ -165,26 +160,57 @@ fn candidate_pythons(file_path: &str, root_path: Option<&str>) -> Vec<(PathBuf, 
     }
     for root in search_roots {
         for venv in [".venv", "venv"] {
-            add(root.join(venv).join("bin/python"), "venv");
-            add(root.join(venv).join("bin/python3"), "venv");
+            #[cfg(windows)]
+            {
+                add(root.join(venv).join("Scripts").join("python.exe"), "venv");
+            }
+            #[cfg(not(windows))]
+            {
+                add(root.join(venv).join("bin/python"), "venv");
+                add(root.join(venv).join("bin/python3"), "venv");
+            }
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            add(dir.join("python3"), "PATH");
-            add(dir.join("python"), "PATH");
+            #[cfg(windows)]
+            {
+                add(dir.join("python.exe"), "PATH");
+                add(dir.join("python3.exe"), "PATH");
+            }
+            #[cfg(not(windows))]
+            {
+                add(dir.join("python3"), "PATH");
+                add(dir.join("python"), "PATH");
+            }
         }
     }
-    add(PathBuf::from("/opt/homebrew/bin/python3"), "Homebrew");
-    add(PathBuf::from("/usr/local/bin/python3"), "local");
-    add(PathBuf::from("/usr/bin/python3"), "system");
-    if let Ok(entries) = std::fs::read_dir("/Library/Frameworks/Python.framework/Versions") {
-        for entry in entries.flatten() {
-            add(entry.path().join("bin/python3"), "framework");
+    #[cfg(not(windows))]
+    {
+        add(PathBuf::from("/opt/homebrew/bin/python3"), "Homebrew");
+        add(PathBuf::from("/usr/local/bin/python3"), "local");
+        add(PathBuf::from("/usr/bin/python3"), "system");
+        if let Ok(entries) = std::fs::read_dir("/Library/Frameworks/Python.framework/Versions") {
+            for entry in entries.flatten() {
+                add(entry.path().join("bin/python3"), "framework");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            add(PathBuf::from(home).join(".pyenv/shims/python3"), "pyenv");
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        add(PathBuf::from(home).join(".pyenv/shims/python3"), "pyenv");
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let py_root = PathBuf::from(local).join("Programs").join("Python");
+            if let Ok(entries) = std::fs::read_dir(py_root) {
+                for entry in entries.flatten() {
+                    add(entry.path().join("python.exe"), "system");
+                }
+            }
+        }
+        let home = crate::platform::home_dir();
+        add(home.join(".pyenv\\pyenv-win\\shims\\python.exe"), "pyenv");
     }
     out
 }
@@ -207,9 +233,9 @@ fn list_python_environments(file_path: &str, root_path: Option<&str>) -> Value {
 fn install_ipykernel(python: &str) -> Result<Value, String> {
     let mut cmd = Command::new(python);
     cmd.args(["-m", "pip", "install", "ipykernel"])
-        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::platform::own_group(&mut cmd);
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     let started = Instant::now();
     let ended = finish::wait(child, 64 << 10, |_| {
@@ -239,9 +265,9 @@ fn create_venv(file_path: &str, root_path: Option<&str>, python: &str) -> Result
     let venv_dir = parent.join(".venv");
     let mut cmd = Command::new(python);
     cmd.args(["-m", "venv", &venv_dir.to_string_lossy()])
-        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::platform::own_group(&mut cmd);
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     let started = Instant::now();
     let ended = finish::wait(child, 64 << 10, |_| {
@@ -252,7 +278,11 @@ fn create_venv(file_path: &str, root_path: Option<&str>, python: &str) -> Result
         let detail = String::from_utf8_lossy(&ended.stderr).trim().to_owned();
         return Ok(json!({ "ok": false, "detail": detail }));
     }
-    let venv_py = venv_dir.join("bin/python");
+    let venv_py = if cfg!(windows) {
+        venv_dir.join("Scripts").join("python.exe")
+    } else {
+        venv_dir.join("bin/python")
+    };
     let install = install_ipykernel(&venv_py.to_string_lossy())?;
     Ok(json!({
         "ok": install["ok"] == true,
@@ -278,10 +308,10 @@ fn start_kernel(
     let mut cmd = Command::new(python);
     cmd.arg(&bridge)
         .current_dir(cwd)
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::platform::own_group(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Ok(json!({ "status": "failed", "detail": e.to_string() })),
@@ -412,7 +442,8 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         }
         "notebook:startKernel" => {
             let file_path = args["filePath"].as_str().unwrap_or_default().to_owned();
-            let python = args["python"].as_str().unwrap_or("python3").to_owned();
+            let default_py = if cfg!(windows) { "python" } else { "python3" };
+            let python = args["python"].as_str().unwrap_or(default_py).to_owned();
             let backend = backend.clone();
             Reply::later(move || start_kernel(&backend, window, &file_path, &python))
         }
@@ -446,13 +477,15 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             Reply::done()
         }
         "notebook:installIpykernel" => {
-            let python = args["python"].as_str().unwrap_or("python3").to_owned();
+            let default_py = if cfg!(windows) { "python" } else { "python3" };
+            let python = args["python"].as_str().unwrap_or(default_py).to_owned();
             Reply::later(move || install_ipykernel(&python))
         }
         "notebook:createVenv" => {
             let file_path = args["filePath"].as_str().unwrap_or_default().to_owned();
             let root_path = args["rootPath"].as_str().map(str::to_owned);
-            let python = args["python"].as_str().unwrap_or("python3").to_owned();
+            let default_py = if cfg!(windows) { "python" } else { "python3" };
+            let python = args["python"].as_str().unwrap_or(default_py).to_owned();
             Reply::later(move || create_venv(&file_path, root_path.as_deref(), &python))
         }
         _ => None,

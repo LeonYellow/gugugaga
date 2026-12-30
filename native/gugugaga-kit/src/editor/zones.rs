@@ -1,23 +1,36 @@
 //! What stands between the lines of a text: lines that are gone, what somebody wrote about others, and
 //! what says that some are left out. Each of these is described like any other part of a page.
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::{DefinedClass, MainThreadOnly};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::*;
+#[cfg(target_os = "macos")]
 use objc2_foundation::*;
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+#[cfg(target_os = "macos")]
 use super::between::Room;
+#[cfg(target_os = "macos")]
 use super::{EditorView, ABOVE};
-use crate::element::{row, Element};
+#[cfg(target_os = "macos")]
+use crate::element::row;
+use crate::element::Element;
 use crate::theme::Rgba;
+#[cfg(target_os = "macos")]
 use crate::tree::Tree;
+#[cfg(target_os = "macos")]
 use crate::views::Pane;
 
 /// These are ready this far outside of what is in sight.
+#[cfg(target_os = "macos")]
 const READY: f64 = 200.0;
 /// The scroller stays free.
+#[cfg(target_os = "macos")]
 const SCROLLER: f64 = 12.0;
 
 /// How high something between the lines is.
@@ -55,6 +68,7 @@ pub fn shown(element: Element) -> Rc<dyn Fn() -> Element> {
 }
 
 /// One of them, and what there is of it.
+#[cfg(target_os = "macos")]
 pub struct Placed {
     zone: Zone,
     height: f64,
@@ -67,6 +81,7 @@ pub struct Placed {
     is_blank: bool,
 }
 
+#[cfg(target_os = "macos")]
 impl Placed {
     fn new(zone: Zone, is_blank: bool) -> Self {
         Self {
@@ -87,7 +102,13 @@ impl Placed {
             let holder = Pane::new(view.mtm());
             view.addSubview(&holder);
             let inner = Retained::into_super(holder.clone());
-            (Tree::new(view.mtm(), inner), holder)
+            (
+                Tree::new(
+                    crate::platform::MainThread::from_marker(view.mtm()),
+                    crate::platform::View::from_ns(inner),
+                ),
+                holder,
+            )
         });
         if std::mem::take(&mut self.stale) {
             tree.show((self.zone.element)());
@@ -114,6 +135,7 @@ impl Placed {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl EditorView {
     fn zone_width(&self) -> f64 {
         (self.bounds().size.width - SCROLLER).max(1.0)

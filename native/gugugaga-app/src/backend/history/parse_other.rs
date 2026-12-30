@@ -5,9 +5,12 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
+#[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
 use super::super::finish;
 use super::model::{
     contains_bytes, normalize_line, push_preview, session_id_from_path, update_bounds,
@@ -16,7 +19,9 @@ use super::model::{
 use super::parse_antigravity::cwd_from_agy_db;
 use super::time::{local_day_string, parse_timestamp_ms};
 
+#[cfg(not(windows))]
 const SQLITE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(windows))]
 const SQLITE_MAX_BYTES: usize = 32 << 20;
 
 pub fn antigravity_session_id(path: &Path) -> Option<String> {
@@ -221,22 +226,58 @@ pub fn parse_opencode_json(path: &Path, size: u64, mtime_ms: i64) -> Option<Cach
     })
 }
 
+#[cfg(windows)]
+fn sqlite_query_json(db_path: &Path, sql: &str) -> Option<Vec<Value>> {
+    use rusqlite::{types::ValueRef, Connection, OpenFlags};
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut stmt = conn.prepare(sql).ok()?;
+    let col_names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let rows = stmt
+        .query_map([], |row| {
+            let mut obj = serde_json::Map::with_capacity(col_names.len());
+            for (idx, name) in col_names.iter().enumerate() {
+                let val = match row.get_ref(idx)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(i) => serde_json::json!(i),
+                    ValueRef::Real(f) => serde_json::json!(f),
+                    ValueRef::Text(t) => serde_json::json!(String::from_utf8_lossy(t)),
+                    ValueRef::Blob(b) => serde_json::json!(b),
+                };
+                obj.insert(name.clone(), val);
+            }
+            Ok(Value::Object(obj))
+        })
+        .ok()?;
+    Some(rows.filter_map(Result::ok).collect())
+}
+
 pub fn query_opencode_sqlite(db_path: &Path, size: u64, mtime_ms: i64) -> Vec<CachedSession> {
     let db = db_path.to_string_lossy();
     let run = |sql: &str| -> Option<Vec<Value>> {
-        let mut cmd = Command::new("/usr/bin/sqlite3");
-        cmd.args(["-readonly", "-json", &db, sql])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let began = Instant::now();
-        let child = cmd.spawn().ok()?;
-        let ended = finish::wait(child, SQLITE_MAX_BYTES, |_| {
-            began.elapsed() > SQLITE_TIMEOUT
-        })
-        .ok()?;
-        ended.status.filter(|s| s.success())?;
-        Some(serde_json::from_slice(&ended.stdout).unwrap_or_default())
+        #[cfg(windows)]
+        {
+            sqlite_query_json(db_path, sql)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new("/usr/bin/sqlite3");
+            cmd.args(["-readonly", "-json", &db, sql])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let began = Instant::now();
+            let child = cmd.spawn().ok()?;
+            let ended = finish::wait(child, SQLITE_MAX_BYTES, |_| {
+                began.elapsed() > SQLITE_TIMEOUT
+            })
+            .ok()?;
+            ended.status.filter(|s| s.success())?;
+            Some(serde_json::from_slice(&ended.stdout).unwrap_or_default())
+        }
     };
     let Some(tables) = run(
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2','session','message')",
@@ -458,13 +499,18 @@ pub fn query_opencode_sqlite(db_path: &Path, size: u64, mtime_ms: i64) -> Vec<Ca
 pub fn read_opencode_handoff_text(db_path: &Path, session_id: &str) -> String {
     let safe_id = session_id.replace('\'', "''");
     let sql = format!("SELECT data FROM message WHERE session_id = '{safe_id}' ORDER BY time_created ASC LIMIT 200");
-    let Ok(out) = Command::new("/usr/bin/sqlite3")
-        .args(["-readonly", "-json", &db_path.to_string_lossy(), &sql])
-        .output()
-    else {
-        return String::new();
+    #[cfg(windows)]
+    let rows = sqlite_query_json(db_path, &sql).unwrap_or_default();
+    #[cfg(not(windows))]
+    let rows: Vec<Value> = {
+        let Ok(out) = Command::new("/usr/bin/sqlite3")
+            .args(["-readonly", "-json", &db_path.to_string_lossy(), &sql])
+            .output()
+        else {
+            return String::new();
+        };
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
     };
-    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
     let mut lines = Vec::new();
     for r in rows {
         if let Some(raw) = r["data"].as_str() {
@@ -508,13 +554,21 @@ mod tests {
             INSERT INTO message VALUES ('m1', 's1', 1780000000000, 1780000000000, '{"role":"assistant","providerID":"mirasim-byok","modelID":"gpt-6-astra","time":{"completed":1780000000000},"tokens":{"input":1000,"output":200,"reasoning":10,"cache":{"read":4000,"write":0}},"cost":0}');
             INSERT INTO message VALUES ('m2', 's1', 1780090000000, 1780090000000, '{"role":"assistant","providerID":"mirasim-byok","modelID":"gpt-6-astra","time":{"completed":1780090000000},"tokens":{"input":2000,"output":300,"reasoning":0,"cache":{"read":5000,"write":0}},"cost":0}');
         "#;
-        let ok = Command::new("/usr/bin/sqlite3")
-            .arg(&db)
-            .arg(sql)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
+        #[cfg(windows)]
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(sql).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            let ok = Command::new("/usr/bin/sqlite3")
+                .arg(&db)
+                .arg(sql)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
         let meta = std::fs::metadata(&db).unwrap();
         let sessions = query_opencode_sqlite(&db, meta.len(), 1_780_090_000_000);
         assert_eq!(sessions.len(), 2);

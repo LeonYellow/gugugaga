@@ -27,14 +27,17 @@ impl Menus {
                     let submenu = submenu(item);
                     let _ = bar.append(&submenu);
                 }
-                bar.init_for_nsapp();
-                for (item, kind) in items.iter().zip(bar.items()) {
-                    match (item["role"].as_str(), kind.as_submenu()) {
-                        (Some("window" | "windowMenu"), Some(menu)) => {
-                            menu.set_as_windows_menu_for_nsapp();
+                #[cfg(target_os = "macos")]
+                {
+                    bar.init_for_nsapp();
+                    for (item, kind) in items.iter().zip(bar.items()) {
+                        match (item["role"].as_str(), kind.as_submenu()) {
+                            (Some("window" | "windowMenu"), Some(menu)) => {
+                                menu.set_as_windows_menu_for_nsapp();
+                            }
+                            (Some("help"), Some(menu)) => menu.set_as_help_menu_for_nsapp(),
+                            _ => {}
                         }
-                        (Some("help"), Some(menu)) => menu.set_as_help_menu_for_nsapp(),
-                        _ => {}
                     }
                 }
                 self.bar = Some(bar);
@@ -49,9 +52,18 @@ impl Menus {
                     )
                     .into()
                 });
-                let view = windows.page_view(&message["win"])?;
-                // SAFETY: the view belongs to an open window, which outlives this blocking call.
-                unsafe { menu.show_context_menu_for_nsview(view, position) };
+                #[cfg(target_os = "macos")]
+                {
+                    let view = windows.page_view(&message["win"])?;
+                    // SAFETY: the view belongs to an open window, which outlives this blocking call.
+                    unsafe { menu.show_context_menu_for_nsview(view, position) };
+                }
+                #[cfg(windows)]
+                {
+                    let hwnd = windows.hwnd(&message["win"])?;
+                    // SAFETY: `hwnd` belongs to an open window owned by the UI thread.
+                    unsafe { menu.show_context_menu_for_hwnd(hwnd, position) };
+                }
                 self.popup = Some(menu);
             }
             _ => return None,
@@ -77,14 +89,17 @@ fn fill(menu: &Submenu, items: &[Value]) {
         .iter()
         .filter(|item| item["visible"] != Value::Bool(false))
     {
-        let _ = menu.append(entry(item).as_ref());
+        if let Some(entry) = entry(item) {
+            let _ = menu.append(entry.as_ref());
+        }
     }
 }
 
-fn entry(item: &Value) -> Box<dyn IsMenuItem> {
+fn entry(item: &Value) -> Option<Box<dyn IsMenuItem>> {
     let text = item["label"].as_str();
     // The system runs these itself, on whatever has the keyboard.
-    let role: Option<PredefinedMenuItem> = match item["role"].as_str().unwrap_or_default() {
+    let role_name = item["role"].as_str().unwrap_or_default();
+    let role: Option<PredefinedMenuItem> = match role_name {
         "undo" => Some(PredefinedMenuItem::undo(text)),
         "redo" => Some(PredefinedMenuItem::redo(text)),
         "cut" => Some(PredefinedMenuItem::cut(text)),
@@ -94,11 +109,18 @@ fn entry(item: &Value) -> Box<dyn IsMenuItem> {
         "minimize" => Some(PredefinedMenuItem::minimize(text)),
         "zoom" => Some(PredefinedMenuItem::maximize(text)),
         "togglefullscreen" => Some(PredefinedMenuItem::fullscreen(text)),
+        #[cfg(target_os = "macos")]
         "hide" => Some(PredefinedMenuItem::hide(text)),
+        #[cfg(target_os = "macos")]
         "hideOthers" => Some(PredefinedMenuItem::hide_others(text)),
+        #[cfg(target_os = "macos")]
         "unhide" => Some(PredefinedMenuItem::show_all(text)),
+        #[cfg(target_os = "macos")]
         "front" => Some(PredefinedMenuItem::bring_all_to_front(text)),
+        #[cfg(target_os = "macos")]
         "services" => Some(PredefinedMenuItem::services(text)),
+        #[cfg(not(target_os = "macos"))]
+        "hide" | "hideOthers" | "unhide" | "front" | "services" => return None,
         "about" => Some(PredefinedMenuItem::about(
             text,
             Some(AboutMetadata {
@@ -110,13 +132,13 @@ fn entry(item: &Value) -> Box<dyn IsMenuItem> {
         _ => None,
     };
     if let Some(role) = role {
-        return Box::new(role);
+        return Some(Box::new(role));
     }
     if item["type"] == "separator" {
-        return Box::new(PredefinedMenuItem::separator());
+        return Some(Box::new(PredefinedMenuItem::separator()));
     }
     if item["submenu"].is_array() {
-        return Box::new(submenu(item));
+        return Some(Box::new(submenu(item)));
     }
     let id = item["id"].as_str().unwrap_or_default();
     let text = text.unwrap_or_default();
@@ -124,15 +146,15 @@ fn entry(item: &Value) -> Box<dyn IsMenuItem> {
     let accelerator = item["accelerator"].as_str().and_then(accelerator);
     if matches!(item["type"].as_str(), Some("checkbox" | "radio")) {
         let checked = item["checked"].as_bool().unwrap_or(false);
-        Box::new(CheckMenuItem::with_id(
+        Some(Box::new(CheckMenuItem::with_id(
             id,
             text,
             enabled,
             checked,
             accelerator,
-        ))
+        )))
     } else {
-        Box::new(MenuItem::with_id(id, text, enabled, accelerator))
+        Some(Box::new(MenuItem::with_id(id, text, enabled, accelerator)))
     }
 }
 
@@ -167,6 +189,12 @@ mod tests {
     #[test]
     fn reads_the_hosts_shortcuts() {
         for text in [
+            "Cmd+C",
+            "Cmd+V",
+            "Cmd+X",
+            "Cmd+A",
+            "Cmd+Z",
+            "Shift+Cmd+Z",
             "CmdOrCtrl+Shift+P",
             "CmdOrCtrl+,",
             "CmdOrCtrl+Plus",

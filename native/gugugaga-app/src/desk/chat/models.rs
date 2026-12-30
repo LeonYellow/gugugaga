@@ -59,6 +59,8 @@ pub struct ModelPicker {
     pub focus_effort: bool,
     /// Any provider is still being probed for its models, and how many polls have run.
     pub listing: bool,
+    /// Providers currently being probed for their models.
+    pub listing_agents: HashSet<String>,
     asked: u8,
 }
 
@@ -340,6 +342,7 @@ impl Desk {
                 expanded_legacy,
                 focus_effort,
                 listing: false,
+                listing_agents: HashSet::new(),
                 asked: 0,
             };
         }
@@ -348,23 +351,38 @@ impl Desk {
 
     /// Queries all installed chat providers for their available models (non-blocking).
     fn list_models(&mut self, chat_id: &str, anew: bool) {
-        let Some(chat) = self.chats.get_mut(chat_id) else {
+        let Some(cur_agent) = self.chats.get(chat_id).map(|c| c.agent.clone()) else {
             return;
         };
-        chat.model_picker.listing = true;
+        let providers = self.picker_providers(&cur_agent);
+        let pending: HashSet<String> = providers
+            .into_iter()
+            .filter(|ag| {
+                anew || (self.known_models(ag).is_empty() && self.model_error(ag).is_none())
+            })
+            .collect();
+        if anew {
+            for ag in &pending {
+                self.clear_model_error(ag);
+            }
+        }
+        if let Some(chat) = self.chats.get_mut(chat_id) {
+            chat.model_picker.listing = true;
+            chat.model_picker.listing_agents = pending;
+        }
         let own = chat_id.to_owned();
         let request = json!({ "relist": anew });
         self.client
             .call("agentSession.allModels", request, move |desk, told| {
                 let told = told.unwrap_or_default();
-                let mut still_loading = false;
+                let mut still_loading = HashSet::new();
                 for entry in told["agents"].as_array().into_iter().flatten() {
                     let Some(agent) = entry["agent"].as_str() else {
                         continue;
                     };
                     desk.models_told(agent, entry);
                     if entry["listingInProgress"] == true {
-                        still_loading = true;
+                        still_loading.insert(agent.to_owned());
                     }
                 }
                 desk.load_chat_options(&own);
@@ -372,7 +390,9 @@ impl Desk {
                     return;
                 };
                 picker.asked += 1;
-                picker.listing = still_loading && picker.open && picker.asked < PATIENCE.0;
+                let keep = !still_loading.is_empty() && picker.open && picker.asked < PATIENCE.0;
+                picker.listing = keep;
+                picker.listing_agents = if keep { still_loading } else { HashSet::new() };
                 if picker.listing {
                     desk.later(PATIENCE.1, move |desk| {
                         if desk.chats.get(&own).is_some_and(|it| it.model_picker.open) {
@@ -386,10 +406,12 @@ impl Desk {
     /// Re-probes a single provider's models on demand (e.g. when a user clicks a provider tab
     /// whose earlier background probe timed out or returned empty).
     fn refresh_provider_models(&mut self, chat_id: &str, agent: &str) {
+        self.clear_model_error(agent);
         let Some(chat) = self.chats.get_mut(chat_id) else {
             return;
         };
         chat.model_picker.listing = true;
+        chat.model_picker.listing_agents.insert(agent.to_owned());
         let own = chat_id.to_owned();
         let ag = agent.to_owned();
         let req = json!({ "agent": agent, "waitForListing": true, "relist": true });
@@ -399,7 +421,8 @@ impl Desk {
                 desk.models_told(&ag, &told);
                 desk.load_chat_options(&own);
                 if let Some(c) = desk.chats.get_mut(&own) {
-                    c.model_picker.listing = false;
+                    c.model_picker.listing_agents.remove(&ag);
+                    c.model_picker.listing = !c.model_picker.listing_agents.is_empty();
                 }
             });
     }
@@ -692,14 +715,15 @@ impl Desk {
                     .hover(if is_on { theme.primary } else { theme.accent })
                     .on_click(on(move |desk| {
                         let empty = desk.known_models(&ag_pick).is_empty();
+                        let has_err = desk.model_error(&ag_pick).is_some();
                         let listing = desk
                             .chats
                             .get(&cid_p)
-                            .is_some_and(|c| c.model_picker.listing);
+                            .is_some_and(|c| c.model_picker.listing_agents.contains(&ag_pick));
                         if let Some(c) = desk.chats.get_mut(&cid_p) {
                             c.model_picker.filter_agent = Some(ag_pick.clone());
                         }
-                        if empty && !listing {
+                        if empty && !has_err && !listing {
                             desk.refresh_provider_models(&cid_p, &ag_pick);
                         }
                     })),
@@ -832,14 +856,38 @@ impl Desk {
                 rows.push(row(hdr).gap(5.0).pad(6.0, 8.0, 2.0, 8.0));
             }
             if models.is_empty() {
-                let wait = if picker.listing
-                    || (agent == &chat.agent && chat.options["modelsKnown"] == false)
-                {
+                let loading = picker.listing_agents.contains(agent)
+                    || (agent == &chat.agent
+                        && chat.options["modelsKnown"] == false
+                        && self.model_error(agent).is_none());
+                let wait = if loading {
                     self.say("正在加载模型…", "Loading models…")
+                } else if self.model_error(agent).is_some() {
+                    self.say("获取模型失败，点此重试", "Failed to load models · Retry")
                 } else {
                     self.say("使用默认模型", "Use default model")
                 };
-                if agent != &chat.agent && !picker.listing {
+                if !loading && self.model_error(agent).is_some() {
+                    let cid = chat_id.clone();
+                    let ag = agent.clone();
+                    let err = self.model_error(agent).unwrap_or_default().to_owned();
+                    rows.push(
+                        column([
+                            row([
+                                icon("arrow.clockwise", 11.0, theme.muted_foreground),
+                                words(wait, 11.5, theme.foreground).grow(),
+                            ])
+                            .gap(5.0),
+                            words(err, 10.5, theme.muted_foreground).lines(2),
+                        ])
+                        .name(format!("retry models {agent}"))
+                        .gap(2.0)
+                        .pad(5.0, 8.0, 5.0, 8.0)
+                        .radius(7.0)
+                        .hover(theme.accent)
+                        .on_click(on(move |desk| desk.refresh_provider_models(&cid, &ag))),
+                    );
+                } else if agent != &chat.agent && !loading {
                     let cid = chat_id.clone();
                     let ag = agent.clone();
                     let lbl = agents::name(agent);

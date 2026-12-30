@@ -81,7 +81,7 @@ impl Desk {
             chat,
         });
         self.read_viewed();
-        self.window.makeFirstResponder(None);
+        self.window.clear_focus();
     }
 
     fn read_viewed(&mut self) {

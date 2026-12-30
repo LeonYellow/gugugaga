@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::element::{Acts, Click, Cursor, Drag, Field, Handler, Key, Look, Pasted, Ring, Stroke};
+use crate::platform::{Size, View, Window};
 use crate::{menu, text};
 
 /// A press counts as a drag once it moved this far.
@@ -154,7 +155,12 @@ define_class!(
                 (acts.click.is_some(), acts.drag.is_some(), opens)
             };
             if let Some(items) = opens {
-                return menu::open(&items(), self, 0.0, self.bounds().size.height + 4.0);
+                return menu::open(
+                    &items(),
+                    &View::from_ns(Retained::into_super(self.retain())),
+                    0.0,
+                    self.bounds().size.height + 4.0,
+                );
             }
             if !clicks && !drags {
                 // SAFETY: the superclass takes the same event and passes it on to its parent.
@@ -201,7 +207,12 @@ define_class!(
             match items {
                 Some(items) => {
                     let at = self.convertPoint_fromView(event.locationInWindow(), None);
-                    menu::open(&items(), self, at.x, at.y);
+                    menu::open(
+                        &items(),
+                        &View::from_ns(Retained::into_super(self.retain())),
+                        at.x,
+                        at.y,
+                    );
                 }
                 // SAFETY: as above.
                 None => unsafe { msg_send![super(self), rightMouseDown: event] },
@@ -372,8 +383,18 @@ impl Pane {
         view
     }
 
-    pub fn on_resize(&self, act: impl Fn(NSSize) + 'static) {
-        self.ivars().resized.replace(Some(Rc::new(act)));
+    pub fn on_resize(&self, act: impl Fn(Size) + 'static) {
+        self.ivars()
+            .resized
+            .replace(Some(Rc::new(move |size: NSSize| act(Size::from(size)))));
+    }
+
+    pub fn size(&self) -> Size {
+        Size::from(self.frame().size)
+    }
+
+    pub fn view(&self) -> View {
+        View::from_ns(Retained::into_super(self.retain()))
     }
 
     pub fn look(&self, look: &Look) {
@@ -858,8 +879,8 @@ fn fields_in(view: &NSView, all: &mut Vec<Retained<NSView>>) {
 
 /// Tells the field that has the keyboard of a key the system keeps from it, which is Return while
 /// Command is held. False when nobody there wants it.
-pub fn tell_field(window: &NSWindow, key: Key) -> bool {
-    let text = window.firstResponder();
+pub fn tell_field(window: &Window, key: Key) -> bool {
+    let text = window.ns().firstResponder();
     let Some(text) = text.and_then(|it| it.downcast::<NSTextView>().ok()) else {
         return false;
     };
@@ -875,6 +896,33 @@ pub fn tell_field(window: &NSWindow, key: Key) -> bool {
     }
     let watcher = owner.and_then(|it| it.downcast::<Watcher>().ok());
     watcher.is_some_and(|it| it.offer(key))
+}
+
+/// Dispatches a standard editing action (`copy`, `cut`, `paste`, `pasteAndMatchStyle`, `selectAll`,
+/// `undo`, `redo`, `delete`) directly to `window`'s current first responder, even when `window` is
+/// not currently the key window (e.g. during focus transitions or background tests).
+pub fn perform_edit(window: &Window, name: &str) -> bool {
+    let Some(main) = MainThreadMarker::new() else {
+        return false;
+    };
+    let action = match name {
+        "copy" => sel!(copy:),
+        "cut" => sel!(cut:),
+        "paste" => sel!(paste:),
+        "pasteAndMatchStyle" => sel!(pasteAsPlainText:),
+        "selectAll" => sel!(selectAll:),
+        "undo" => sel!(undo:),
+        "redo" => sel!(redo:),
+        "delete" => sel!(delete:),
+        _ => return false,
+    };
+    let app = NSApplication::sharedApplication(main);
+    let Some(first) = window.ns().firstResponder() else {
+        return false;
+    };
+    let target: &AnyObject = &first;
+    // SAFETY: `action` is a standard AppKit editing selector taking an optional sender.
+    unsafe { app.sendAction_to_from(action, Some(target), None) }
 }
 
 pub struct AreaIvars {
@@ -920,9 +968,67 @@ define_class!(
             true
         }
 
+        #[unsafe(method(copy:))]
+        fn copy(&self, sender: Option<&NSObject>) {
+            if crate::clipboard::is_isolated() {
+                let chosen = NSTextInputClient::selectedRange(self as &NSTextView);
+                if chosen.length > 0 {
+                    let selected = self.string().substringWithRange(chosen).to_string();
+                    crate::clipboard::write(&selected);
+                }
+                return;
+            }
+            // SAFETY: the superclass takes the same sender.
+            unsafe { msg_send![super(self), copy: sender] }
+        }
+
+        #[unsafe(method(cut:))]
+        fn cut(&self, sender: Option<&NSObject>) {
+            if crate::clipboard::is_isolated() {
+                let own: &NSTextView = self;
+                let chosen = NSTextInputClient::selectedRange(own);
+                if chosen.length > 0 {
+                    let selected = self.string().substringWithRange(chosen).to_string();
+                    crate::clipboard::write(&selected);
+                    if self.isEditable() {
+                        let empty = NSString::from_str("");
+                        // SAFETY: `chosen` is the current selected range on `own`.
+                        unsafe { NSTextInputClient::insertText_replacementRange(own, &empty, chosen) };
+                    }
+                }
+                return;
+            }
+            // SAFETY: the superclass takes the same sender.
+            unsafe { msg_send![super(self), cut: sender] }
+        }
+
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&NSObject>) {
             let act = self.ivars().pasted.borrow().clone();
+            if crate::clipboard::is_isolated() {
+                let files = crate::clipboard::files();
+                let taken = act.is_some_and(|act| {
+                    if !files.is_empty() {
+                        return act(Pasted::Files(files));
+                    }
+                    if let Some(png) = crate::clipboard::picture() {
+                        return act(Pasted::Picture(png));
+                    }
+                    let plain = crate::clipboard::read();
+                    !plain.is_empty() && act(Pasted::Text(plain))
+                });
+                if !taken && self.isEditable() {
+                    let plain = crate::clipboard::read();
+                    if !plain.is_empty() {
+                        let own: &NSTextView = self;
+                        let chosen = NSTextInputClient::selectedRange(own);
+                        let text = NSString::from_str(&plain);
+                        // SAFETY: `chosen` is the current selected range on `own`.
+                        unsafe { NSTextInputClient::insertText_replacementRange(own, &text, chosen) };
+                    }
+                }
+                return;
+            }
             let taken = act.is_some_and(|act| {
                 let board = NSPasteboard::generalPasteboard();
                 let files = files(&board);
@@ -934,7 +1040,7 @@ define_class!(
                 }
                 // SAFETY: constant string AppKit defines.
                 let plain = unsafe { board.stringForType(NSPasteboardTypeString) };
-                plain.is_some_and(|text| act(Pasted::Text(text.to_string())))
+                plain.is_some_and(|text| text.length() > 0 && act(Pasted::Text(text.to_string())))
             });
             if !taken {
                 // SAFETY: the superclass takes the same sender. Fonts and colours stay behind.
@@ -944,7 +1050,33 @@ define_class!(
     }
 );
 
-/// A picture on a pasteboard as PNG, but not one that comes along with text.
+/// Whether plain text accompanying image data on the clipboard looks like metadata from a
+/// browser/messenger "Copy Image" action (empty, image URL, or image filename) rather than real
+/// copied text (such as Word/Excel/Keynote selections that also export a TIFF preview).
+fn is_image_metadata_text(plain: &str) -> bool {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains(['\n', '\r', '\t']) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://"))
+        && !trimmed.contains(' ')
+    {
+        return true;
+    }
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".tiff", ".tif", ".svg",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+/// A picture on a pasteboard as PNG, ignoring TIFF/PNG thumbnails that accompany real copied text.
 pub fn picture(board: &NSPasteboard) -> Option<Vec<u8>> {
     // SAFETY: constant strings AppKit defines.
     let (text, png, tiff) = unsafe {
@@ -954,15 +1086,36 @@ pub fn picture(board: &NSPasteboard) -> Option<Vec<u8>> {
             NSPasteboardTypeTIFF,
         )
     };
-    if board.stringForType(text).is_some() {
-        return None;
+    if let Some(plain) = board.stringForType(text) {
+        if !is_image_metadata_text(&plain.to_string()) {
+            return None;
+        }
     }
     if let Some(data) = board.dataForType(png) {
         return Some(data.to_vec());
     }
-    let bitmap = NSBitmapImageRep::imageRepWithData(&*board.dataForType(tiff)?)?;
-    let bitmap = bitmap.downcast::<NSBitmapImageRep>().ok()?;
-    crate::picture::png(&bitmap)
+    if let Some(data) = board.dataForType(tiff) {
+        let bitmap = NSBitmapImageRep::imageRepWithData(&data)?;
+        let bitmap = bitmap.downcast::<NSBitmapImageRep>().ok()?;
+        return crate::picture::png(&bitmap);
+    }
+    for uti in [
+        "public.jpeg",
+        "com.compuserve.gif",
+        "org.webmproject.webp",
+        "public.heic",
+    ] {
+        if let Some(data) = board.dataForType(&NSString::from_str(uti)) {
+            if let Some(bitmap) = NSBitmapImageRep::imageRepWithData(&data)
+                .and_then(|rep| rep.downcast::<NSBitmapImageRep>().ok())
+            {
+                if let Some(encoded) = crate::picture::png(&bitmap) {
+                    return Some(encoded);
+                }
+            }
+        }
+    }
+    None
 }
 
 impl Area {
@@ -1197,5 +1350,61 @@ impl SketchView {
         if self.ivars().strokes.replace(Rc::clone(&strokes)) != strokes {
             self.setNeedsDisplay(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_image_metadata_text_from_copied_prose() {
+        assert!(is_image_metadata_text(""));
+        assert!(is_image_metadata_text("   "));
+        assert!(is_image_metadata_text("https://example.com/photo.png"));
+        assert!(is_image_metadata_text("file:///Users/a/shot.jpeg"));
+        assert!(is_image_metadata_text("screenshot 2026.PNG"));
+        assert!(!is_image_metadata_text("hello world"));
+        assert!(!is_image_metadata_text("col1\tcol2"));
+        assert!(!is_image_metadata_text("line1\nline2.png"));
+    }
+
+    #[test]
+    fn reads_png_from_pasteboard_with_or_without_image_metadata_text() {
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        // SAFETY: constant AppKit pasteboard type strings.
+        let (plain_t, png_t) = unsafe { (NSPasteboardTypeString, NSPasteboardTypePNG) };
+        let data = objc2_foundation::NSData::with_bytes(png_bytes);
+
+        // 1. Pure PNG
+        board.clearContents();
+        board.setData_forType(Some(&data), png_t);
+        assert_eq!(picture(&board).as_deref(), Some(png_bytes));
+
+        // 2. PNG + empty string (some apps emit this)
+        board.clearContents();
+        board.setData_forType(Some(&data), png_t);
+        board.setString_forType(&NSString::from_str(""), plain_t);
+        assert_eq!(picture(&board).as_deref(), Some(png_bytes));
+
+        // 3. PNG + image URL (Safari/Chrome "Copy Image")
+        board.clearContents();
+        board.setData_forType(Some(&data), png_t);
+        board.setString_forType(&NSString::from_str("https://cdn.test/img.webp"), plain_t);
+        assert_eq!(picture(&board).as_deref(), Some(png_bytes));
+
+        // 4. PNG + real copied text (Word/Excel/Keynote) -> text wins
+        board.clearContents();
+        board.setData_forType(Some(&data), png_t);
+        board.setString_forType(&NSString::from_str("Copied paragraph text"), plain_t);
+        assert!(picture(&board).is_none());
+        board.clearContents();
     }
 }

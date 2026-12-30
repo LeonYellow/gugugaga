@@ -1,27 +1,42 @@
 //! A list of any length that only has views for the rows in sight.
 
+#[cfg(target_os = "macos")]
 use block2::RcBlock;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSScrollView, NSViewBoundsDidChangeNotification};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize};
-use std::cell::{Cell, RefCell};
+#[cfg(target_os = "macos")]
+use std::cell::Cell;
+use std::cell::RefCell;
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
+#[cfg(target_os = "macos")]
+use std::rc::Weak;
 
 use crate::element::{Element, Handler};
+#[cfg(target_os = "macos")]
 use crate::tree::{Seen, Tree};
+#[cfg(target_os = "macos")]
 use crate::views::Pane;
+#[cfg(target_os = "macos")]
 use crate::zoom;
 
 /// Rows are ready this far outside of what is in sight.
-const READY: f64 = 240.0;
+pub(crate) const READY: f64 = 240.0;
 /// This close to the end counts as being there.
-const NEAR: f64 = 24.0;
+pub(crate) const NEAR: f64 = 24.0;
 /// With less than this many screens left, more is asked for. Whoever swipes fast is past one in no time.
-const AHEAD: f64 = 3.0;
+pub(crate) const AHEAD: f64 = 3.0;
 
 /// Stands for the end of a list, wherever that is.
 pub const END: usize = usize::MAX;
@@ -40,7 +55,7 @@ pub enum RowHeight {
 
 impl RowHeight {
     /// What is thought of a row nobody has seen.
-    fn guess(&self, at: usize) -> f64 {
+    pub(crate) fn guess(&self, at: usize) -> f64 {
         match self {
             Self::Exactly(height) | Self::About(height) => *height,
             Self::Each(height) | Self::Near(height) => height(at),
@@ -59,17 +74,17 @@ pub struct Scrolled {
 
 /// A row that was in sight: its key, which one it was, and how much of it was above the top. That is
 /// negative when it began further down.
-type Mark = (String, usize, f64);
+pub(crate) type Mark = (String, usize, f64);
 
 /// Where a list was left.
 #[derive(Clone, Debug, Default)]
 pub struct Place {
     /// What was in sight, from the top.
-    rows: Vec<Mark>,
+    pub(crate) rows: Vec<Mark>,
     /// How much there is above all that is in sight.
     pub top: f64,
-    follows: bool,
-    revealed: Option<u64>,
+    pub(crate) follows: bool,
+    pub(crate) revealed: Option<u64>,
 }
 
 impl Place {
@@ -152,13 +167,13 @@ impl List {
 
 /// Where rows are, given how high each is.
 #[derive(Default)]
-struct Offsets {
+pub(crate) struct Offsets {
     /// The top of every row, and the end of the last.
-    tops: Vec<f64>,
+    pub(crate) tops: Vec<f64>,
 }
 
 impl Offsets {
-    fn new(margin: f64, heights: impl Iterator<Item = f64>) -> Self {
+    pub(crate) fn new(margin: f64, heights: impl Iterator<Item = f64>) -> Self {
         let mut tops = vec![margin];
         for height in heights {
             tops.push(tops[tops.len() - 1] + height);
@@ -166,12 +181,12 @@ impl Offsets {
         Self { tops }
     }
 
-    fn end(&self) -> f64 {
+    pub(crate) fn end(&self) -> f64 {
         self.tops.last().copied().unwrap_or(0.0)
     }
 
     /// The row at a height: the last one that starts at or above it.
-    fn at(&self, y: f64) -> usize {
+    pub(crate) fn at(&self, y: f64) -> usize {
         let rows = self.tops.len().saturating_sub(1);
         self.tops
             .partition_point(|top| *top <= y)
@@ -180,6 +195,7 @@ impl Offsets {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Why {
     /// The user moved it, down or not.
@@ -188,6 +204,7 @@ enum Why {
     Changed,
 }
 
+#[cfg(target_os = "macos")]
 struct Row {
     tree: Tree,
     holder: Retained<Pane>,
@@ -196,6 +213,7 @@ struct Row {
     wanted: u64,
 }
 
+#[cfg(target_os = "macos")]
 pub struct ListState {
     main: MainThreadMarker,
     view: Retained<NSScrollView>,
@@ -221,6 +239,7 @@ pub struct ListState {
     observer: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
 }
 
+#[cfg(target_os = "macos")]
 impl ListState {
     pub fn new(
         main: MainThreadMarker,
@@ -498,7 +517,10 @@ impl ListState {
                 let inner = Retained::into_super(holder.clone());
                 self.inside.addSubview(&holder);
                 Row {
-                    tree: Tree::new(self.main, inner),
+                    tree: Tree::new(
+                        crate::platform::MainThread::from_marker(self.main),
+                        crate::platform::View::from_ns(inner),
+                    ),
                     holder,
                     described: 0,
                     wanted: 0,
@@ -566,12 +588,13 @@ impl ListState {
 }
 
 /// Where the row of a key is now, looked for from where it was.
-fn place(list: &List, key: &str, was: usize) -> Option<usize> {
+pub(crate) fn place(list: &List, key: &str, was: usize) -> Option<usize> {
     let is = |at: &usize| (list.key)(*at) == key;
     let same = Some(was).filter(|at| *at < list.count && is(at));
     same.or_else(|| (0..list.count).find(is))
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for ListState {
     fn drop(&mut self) {
         self.rows.borrow_mut().clear();

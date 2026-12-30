@@ -3,6 +3,7 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -133,13 +134,21 @@ fn measure_directory(
 }
 
 fn unique_file_bytes(meta: &std::fs::Metadata, seen: &mut HashSet<(u64, u64)>) -> u64 {
-    if meta.nlink() > 1 && meta.ino() != 0 && !seen.insert((meta.dev(), meta.ino())) {
-        return 0;
+    #[cfg(unix)]
+    {
+        if meta.nlink() > 1 && meta.ino() != 0 && !seen.insert((meta.dev(), meta.ino())) {
+            return 0;
+        }
+        let blocks_bytes = meta.blocks().saturating_mul(512);
+        if blocks_bytes > 0 {
+            blocks_bytes
+        } else {
+            meta.len()
+        }
     }
-    let blocks_bytes = meta.blocks().saturating_mul(512);
-    if blocks_bytes > 0 {
-        blocks_bytes
-    } else {
+    #[cfg(not(unix))]
+    {
+        let _ = seen;
         meta.len()
     }
 }

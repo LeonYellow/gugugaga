@@ -5,8 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/native/target
+
 jobs:
-  verify:
+  verify-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,5 +35,31 @@ jobs:
       - name: Unit tests (workspace)
         run: cargo test --manifest-path native/Cargo.toml --workspace
 
-      - name: Build GuguGaga
+      - name: Build GuguGaga (macOS)
+        run: node gugugaga/gugugaga.mjs build
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native -> target
+
+      - name: Setup local Node/pnpm tooling and viewer assets
+        run: node gugugaga/gugugaga.mjs setup
+
+      - name: Clippy (workspace)
+        run: cargo clippy --manifest-path native/Cargo.toml --workspace --lib --bins --tests -- -D warnings
+
+      - name: Unit tests (workspace)
+        run: cargo test --manifest-path native/Cargo.toml --workspace
+
+      - name: Build GuguGaga (Windows x64)
         run: node gugugaga/gugugaga.mjs build

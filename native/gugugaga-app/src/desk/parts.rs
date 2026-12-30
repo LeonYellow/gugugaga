@@ -391,7 +391,7 @@ impl Desk {
         let wait = std::time::Duration::from_millis(5_000 + 60 * letters + to_act);
         self.later(wait, move |desk| {
             // Nobody reads it while they work in another app.
-            let is_seen = desk.window.isKeyWindow() || desk.backend.background;
+            let is_seen = desk.window.is_key() || desk.backend.background;
             if is_seen && !desk.notices.iter().any(|it| it.id == id && it.is_held) {
                 return desk.notices.retain(|it| it.id != id);
             }

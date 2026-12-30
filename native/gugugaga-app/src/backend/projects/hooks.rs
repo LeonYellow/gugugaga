@@ -3,6 +3,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -319,7 +320,12 @@ pub fn setup_env_vars(
     let ws_name = display_name
         .filter(|_| is_folder)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| workspace_path.rsplit('/').next().unwrap_or(workspace_path));
+        .unwrap_or_else(|| {
+            workspace_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(workspace_path)
+        });
     let mut env = Map::new();
     for (k, v) in [
         ("GUGUGAGA_ROOT_PATH", repo_root),
@@ -392,6 +398,7 @@ pub fn create_setup_runner(
     let text = build_posix_runner_script(script);
     write_whole(&runner_path, text.as_bytes())
         .map_err(|e| format!("Could not write setup runner: {e}"))?;
+    #[cfg(unix)]
     let _ = std::fs::set_permissions(&runner_path, std::fs::Permissions::from_mode(0o755));
 
     let wait_policy = owner["hookSettings"]["setupAgentStartupPolicy"]

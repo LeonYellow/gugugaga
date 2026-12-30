@@ -8,8 +8,10 @@ import {
   base,
   fail,
   inRoot,
+  IS_WIN,
   NODE,
   NODE_DIR,
+  NPM_CLI,
   PM_DIR,
   pnpm,
   pnpmVersion,
@@ -23,7 +25,9 @@ function installNode() {
   if (existsSync(NODE)) {
     return
   }
-  const file = `node-v${base.node}-darwin-${process.arch}.tar.gz`
+  const file = IS_WIN
+    ? `node-v${base.node}-win-${process.arch}.zip`
+    : `node-v${base.node}-darwin-${process.arch}.tar.gz`
   const url = `https://nodejs.org/dist/v${base.node}`
   const archive = path.join(TOOLS, file)
   mkdirSync(NODE_DIR, { recursive: true })
@@ -43,17 +47,28 @@ function installNode() {
 }
 
 const version = (command) => {
-  const result = spawnSync(command, ['--version'], { encoding: 'utf8' })
+  const result = spawnSync(command, ['--version'], {
+    encoding: 'utf8',
+    shell: IS_WIN
+  })
   return result.status === 0 ? result.stdout.trim().split('\n')[0] : null
 }
 
 export function setup() {
-  if (process.platform !== 'darwin') {
-    fail('咕咕嘎嘎只支持 macOS')
+  if (process.platform !== 'darwin' && process.platform !== 'win32') {
+    fail('咕咕嘎嘎目前支持 macOS 与 Windows')
   }
   installNode()
   if (!toolsReady()) {
-    run('npm', ['install', '--prefix', PM_DIR, '--no-audit', '--no-fund', `pnpm@${pnpmVersion}`])
+    run(NODE, [
+      NPM_CLI,
+      'install',
+      '--prefix',
+      PM_DIR,
+      '--no-audit',
+      '--no-fund',
+      `pnpm@${pnpmVersion}`
+    ])
   }
   pnpm('install', '--frozen-lockfile')
   writePointers()
@@ -73,6 +88,7 @@ export function doctor() {
   )
   const built =
     existsSync(inRoot('out/host/vendor/render.html')) &&
+    (!IS_WIN || existsSync(inRoot('out/host/surface.js'))) &&
     (existsSync(appBinary('release')) || existsSync(appBinary('quick')))
   console.log(`编译产物    ${state(built, '有', '没有，运行 build')}`)
   for (const cli of [

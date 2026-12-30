@@ -261,7 +261,7 @@ impl Desk {
     /// Agents make something happen all the time, so nothing moves while the user is about to click.
     pub(in crate::desk) fn order_spaces(&mut self) {
         // A pointer that leaves together with the sidebar or the window is not heard of.
-        self.sort_spaces(self.order_held && self.window.isKeyWindow());
+        self.sort_spaces(self.order_held && self.window.is_key());
     }
 
     /// How much a workspace wants the user, and since when.

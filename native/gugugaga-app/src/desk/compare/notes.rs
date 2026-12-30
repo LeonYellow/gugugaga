@@ -176,7 +176,7 @@ impl Desk {
         };
         comparison.change();
         let home = comparison.home.clone();
-        self.window.makeFirstResponder(None);
+        self.window.clear_focus();
         let text = writing.text.trim();
         if !keeps || text.is_empty() {
             return;

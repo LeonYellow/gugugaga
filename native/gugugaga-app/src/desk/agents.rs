@@ -528,7 +528,7 @@ impl Desk {
             }
         }
         // Nobody looks at an unattended run, but tests want to see the marks go.
-        if !self.backend.background && !self.window.isKeyWindow() {
+        if !self.backend.background && !self.window.is_key() {
             return;
         }
         let mut panes = self.panes_in_sight();

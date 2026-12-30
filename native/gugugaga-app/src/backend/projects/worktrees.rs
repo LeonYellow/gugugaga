@@ -143,7 +143,7 @@ fn link_shared_paths(from: &Path, to: &Path, paths: &[String]) {
             if let Some(parent) = target.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::os::unix::fs::symlink(source, target);
+            let _ = crate::platform::symlink(&source, &target);
         }
     }
 }
@@ -1070,6 +1070,7 @@ mod tests {
             assert!(out.status.success(), "{:?}: {:?}", args, out);
         };
         run_git(&src, &["init", "-b", "main"]);
+        run_git(&src, &["config", "core.autocrlf", "false"]);
         fs::write(src.join(".gitignore"), ".env*\nsecret.key\n").unwrap();
         fs::write(src.join(".worktreeinclude"), ".env*\n").unwrap();
         fs::write(src.join("tracked.txt"), "base\n").unwrap();

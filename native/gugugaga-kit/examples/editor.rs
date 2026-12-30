@@ -126,8 +126,13 @@ fn main() {
         changed: Some(Rc::new(move || heard.set(heard.get() + 1))),
         ..Listener::default()
     };
-    let editor = Editor::new(main, look(&theme), listener);
-    let tree = Rc::new(RefCell::new(Tree::new(main, Retained::into_super(host))));
+    let mt = gugugaga_kit::platform::MainThread::from_marker(main);
+    let win = gugugaga_kit::platform::Window::from_ns(window.clone());
+    let editor = Editor::new(mt, look(&theme), listener);
+    let tree = Rc::new(RefCell::new(Tree::new(
+        mt,
+        gugugaga_kit::platform::View::from_ns(Retained::into_super(host)),
+    )));
     {
         let head = row([words("token.rs", 13.0, theme.foreground)])
             .height(40.0)
@@ -150,7 +155,7 @@ fn main() {
         );
     } else {
         editor.load(SAMPLE, "rs");
-        check(&editor, &window, &changes);
+        check(&editor, &win, &changes);
     }
     let count = Cell::new(0);
     let step = RcBlock::new(move |_: NonNull<NSTimer>| {
@@ -177,13 +182,13 @@ fn main() {
                 column: 1,
                 length: 0,
             }),
-            2 => enter(&window, "/*"),
+            2 => enter(&win, "/*"),
             3 => editor.go_to(Spot {
                 line: 10,
                 column: 5,
                 length: 3,
             }),
-            4 => enter(&window, "x"),
+            4 => enter(&win, "x"),
             _ => {
                 picture();
                 std::process::exit(0);
@@ -202,7 +207,7 @@ fn main() {
 }
 
 /// Types and presses keys, and looks what becomes of the text.
-fn check(editor: &Editor, window: &NSWindow, changes: &Cell<usize>) {
+fn check(editor: &Editor, window: &gugugaga_kit::platform::Window, changes: &Cell<usize>) {
     editor.focus();
     let line = |at: usize| {
         editor

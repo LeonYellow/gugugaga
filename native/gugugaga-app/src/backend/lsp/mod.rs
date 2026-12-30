@@ -6,9 +6,8 @@ pub mod codec;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -53,20 +52,13 @@ impl LspClient {
         binary: &Path,
         args: &[&str],
     ) -> Result<Arc<Self>, String> {
-        let mut cmd = Command::new(binary);
+        let mut cmd = programs::command(&binary.to_string_lossy());
         cmd.args(args)
             .current_dir(root)
-            .envs(programs::environment().as_ref())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the language server process group.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
+        crate::platform::own_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn {}: {err}", binary.display()))?;

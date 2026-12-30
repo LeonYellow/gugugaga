@@ -1,6 +1,8 @@
 //! Multiple carets and column selections, kept in UTF-16 units. When there is only one caret, `all`
 //! stays empty so normal typing and input methods go straight through the system's text view.
 
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::ops::Range;
 
 use crate::lines::Lines;
@@ -37,6 +39,7 @@ impl Caret {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub const fn len(self) -> usize {
         self.end() - self.start()
     }
@@ -45,6 +48,7 @@ impl Caret {
         self.anchor == self.head
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub const fn range(self) -> Range<usize> {
         self.start()..self.end()
     }

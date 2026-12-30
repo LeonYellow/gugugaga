@@ -6,9 +6,11 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync
 } from 'node:fs'
 import path from 'node:path'
@@ -159,4 +161,45 @@ export function bundle(app, { binary = appBinary('release') } = {}) {
   rmSync(backup, { recursive: true, force: true })
   const size = execFileSync('du', ['-sm', app], { encoding: 'utf8' }).split('\t')[0]
   console.log(`已组装 ${productName} ${version}，${size} MB`)
+}
+
+function dirSizeBytes(dir) {
+  let total = 0
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      total += dirSizeBytes(full)
+    } else if (entry.isFile()) {
+      total += statSync(full).size
+    }
+  }
+  return total
+}
+
+/** 组装 Windows 绿色便携版目录（dist/GuguGaga-win64/）。 */
+export function bundleWin(dir, { binary = appBinary('release') } = {}) {
+  const resources = path.join(dir, 'resources')
+  const hostOut = path.join(resources, 'interface', 'host')
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(hostOut, { recursive: true })
+  for (const item of ['vendor', 'surface.html', 'surface.js']) {
+    cpSync(inRoot('out/host', item), path.join(hostOut, item), { recursive: true })
+  }
+  cpSync(inRoot('out/plugins'), path.join(resources, 'interface', 'plugins'), {
+    recursive: true
+  })
+  copyFileSync(inRoot('LICENSE'), path.join(dir, 'LICENSE'))
+  copyFileSync(binary, path.join(dir, 'GuguGaga.exe'))
+  const mb = (dirSizeBytes(dir) / (1024 * 1024)).toFixed(1)
+  console.log(`已组装 咕咕嘎嘎 ${version} (Windows 便携版)，${mb} MB`)
+}
+
+/** 将 Windows 便携版目录压缩成 zip。 */
+export function zipWin(dir, zipPath) {
+  rmSync(zipPath, { force: true })
+  const parent = path.dirname(dir)
+  const folder = path.basename(dir)
+  execFileSync('tar', ['-a', '-cf', zipPath, '-C', parent, folder], { stdio: 'inherit' })
+  const mb = (statSync(zipPath).size / (1024 * 1024)).toFixed(1)
+  console.log(`已压缩 ${path.basename(zipPath)}，${mb} MB`)
 }

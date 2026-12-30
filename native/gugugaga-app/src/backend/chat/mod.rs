@@ -4,7 +4,7 @@
 //! program is started by the first message and may end at any time; the conversation goes on with the
 //! next one. The names and shapes the interface expects are in `src/shared/agent-session`.
 
-mod acp;
+pub(crate) mod acp;
 pub mod activity;
 pub mod checkpoints;
 mod claude;
@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::{programs, runtime::Stream, wire, Answer, Backend, Document};
+use super::{runtime::Stream, wire, Answer, Backend, Document};
 use crate::host::lock;
 use session::Chat;
 
@@ -61,7 +61,7 @@ impl Chats {
     }
 
     pub fn publish_availability(&self, backend: &Backend) {
-        let piece = availability();
+        let piece = availability(backend);
         backend
             .runtime
             .publish(backend, "agentSession.subscribeAvailability", &piece);
@@ -176,6 +176,11 @@ impl Chats {
     }
 }
 
+/// SHA-256 digest helper shared within `chat/`.
+pub(crate) fn session_digest(text: &str) -> String {
+    session::digest(text)
+}
+
 /// What the interface calls the place where a chat is shown, whichever tab that is.
 pub fn pane_key(id: &str) -> String {
     let hash = session::digest(id);
@@ -212,20 +217,17 @@ fn catalogue() -> Vec<Value> {
     all
 }
 
-fn is_installed(agent: &str) -> bool {
-    let command = match agent {
-        "claude" | "codex" => agent,
-        other => match acp::command_of(other) {
-            Some(command) => command,
-            None => return false,
-        },
+fn is_installed(backend: &Backend, agent: &str) -> bool {
+    let fallback = match agent {
+        "claude" | "codex" => Some(agent),
+        other => acp::command_of(other),
     };
-    programs::find(command).is_some()
+    super::installed::is_agent_installed(backend, agent, fallback)
 }
 
-fn availability() -> Value {
+fn availability(backend: &Backend) -> Value {
     let agents = catalogue().into_iter().map(|it| {
-        let there = is_installed(it["agent"].as_str().unwrap_or_default());
+        let there = is_installed(backend, it["agent"].as_str().unwrap_or_default());
         json!({
             "agent": it["agent"],
             "state": if there { "available" } else { "unknown" },
@@ -382,7 +384,7 @@ fn begin(backend: &Backend, stream: &Stream) -> Result<(), String> {
             let own = backend.clone();
             let stream = stream.clone();
             backend.runtime.follow(&stream);
-            std::thread::spawn(move || own.runtime.send(&own, &stream, &availability()));
+            std::thread::spawn(move || own.runtime.send(&own, &stream, &availability(&own)));
         }
         "agentSession.subscribeTurnCompletions" => backend.runtime.follow(stream),
         _ => return Err("structured_agent_session_unsupported".into()),
@@ -401,7 +403,7 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
         "agents" => return Ok(json!({ "agents": catalogue() })),
         "createSupport" => {
             let agent = params["agent"].as_str().unwrap_or_default();
-            return Ok(if is_installed(agent) {
+            return Ok(if is_installed(backend, agent) {
                 json!({ "supported": true, "seedOptions": { "permissionMode": permission(backend, agent) } })
             } else {
                 json!({ "supported": false, "reason": "programMissing" })
@@ -415,7 +417,7 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
             let mut entries = Vec::new();
             for item in catalogue() {
                 let agent = item["agent"].as_str().unwrap_or_default();
-                if agent.is_empty() || !is_installed(agent) {
+                if agent.is_empty() || !is_installed(backend, agent) {
                     continue;
                 }
                 let catalog = chats.models.read(
@@ -426,11 +428,15 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
                         "relist": relist,
                     }),
                 );
-                entries.push(json!({
+                let mut entry = json!({
                     "agent": agent,
                     "models": catalog["models"].as_array().cloned().unwrap_or_default(),
                     "listingInProgress": catalog["listingInProgress"] == true,
-                }));
+                });
+                if let Some(err) = catalog["error"].as_str().filter(|s| !s.is_empty()) {
+                    entry["error"] = json!(err);
+                }
+                entries.push(entry);
             }
             return Ok(json!({ "agents": entries }));
         }
@@ -501,7 +507,13 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
         "previewRewind" => chat.preview_rewind(params),
         "rewind" => chat.rewind(params).map(|value| chat.did(value)),
         "setTargetSelection" => Ok(chat.did(json!({ "stagedTargetSelection": null }))),
-        "options" => Ok(chat.options(&chats.models.peek(&chat.agent()))),
+        "options" => {
+            let agent = chat.agent();
+            let offered = chats
+                .models
+                .read(backend, &json!({ "agent": agent, "waitForListing": false }));
+            Ok(chat.options(&offered))
+        }
         "commands" => Ok(chat.commands()),
         "history" => Ok(json!({ "ok": true, "page": chat.page(
             params["direction"].as_str().unwrap_or("tail"),

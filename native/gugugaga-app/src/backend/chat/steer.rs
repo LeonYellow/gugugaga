@@ -545,7 +545,7 @@ impl Chats {
                     .preferences
                     .setting("defaultTuiAgent")
                     .as_str()
-                    .filter(|s| !s.is_empty() && *s != "blank" && super::is_installed(s))
+                    .filter(|s| !s.is_empty() && *s != "blank" && super::is_installed(backend, s))
                     .unwrap_or("codex")
                     .to_owned()
             });

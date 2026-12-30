@@ -1,10 +1,16 @@
 //! Lines that are folded away under the one they belong to. Whoever shows a text can leave lines out as
 //! well, and the user sees no difference between the two.
 
+#![cfg_attr(windows, allow(dead_code))]
+
+#[cfg(target_os = "macos")]
 use objc2::DefinedClass;
 use std::ops::Range;
 
-use super::between::{differing, Moves};
+#[cfg(target_os = "macos")]
+use super::between::differing;
+use super::between::Moves;
+#[cfg(target_os = "macos")]
 use super::EditorView;
 
 #[derive(Debug, Default)]
@@ -50,6 +56,7 @@ impl Folds {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl EditorView {
     /// Shows what should be shown now, and leaves the text where it is.
     pub(super) fn settle_folds(&self) {

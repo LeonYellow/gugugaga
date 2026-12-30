@@ -247,7 +247,12 @@ fn main() {
         width: 260.0,
         ..Page::default()
     }));
-    let mut tree = Tree::new(main, Retained::into_super(host));
+    let mt = gugugaga_kit::platform::MainThread::from_marker(main);
+    let win = gugugaga_kit::platform::Window::from_ns(window.clone());
+    let mut tree = Tree::new(
+        mt,
+        gugugaga_kit::platform::View::from_ns(Retained::into_super(host)),
+    );
     let show = {
         let page = Rc::clone(&page);
         move |tree: &mut Tree| {
@@ -270,11 +275,11 @@ fn main() {
     assert!(tree.find("点了 2 次").is_some());
 
     drive::click(&named(&tree, "single"), None, 1);
-    drive::enter(&window, "hello 你好");
+    drive::enter(&win, "hello 你好");
     show(&mut tree);
     assert_eq!(page.borrow().name, "hello 你好");
     assert!(drive::click(&named(&tree, "multi"), None, 1));
-    drive::enter(&window, "一行\n两行\nthree");
+    drive::enter(&win, "一行\n两行\nthree");
     show(&mut tree);
     assert_eq!(page.borrow().note, "一行\n两行\nthree");
 

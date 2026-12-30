@@ -321,7 +321,7 @@ fn text_object_range(
                 .filter(|(_, ch)| *ch == obj)
                 .map(|(u, _)| *u)
                 .collect();
-            for pair in positions.chunks_exact(2) {
+            for pair in positions.as_chunks::<2>().0 {
                 if pair[0] <= col && col <= pair[1] {
                     return if around {
                         Some(start + pair[0]..start + pair[1] + 1)
@@ -400,6 +400,7 @@ fn line_range_with_break(doc: &str, lines: &Lines, first: usize, last: usize) ->
 }
 
 impl Vim {
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -413,6 +414,7 @@ impl Vim {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn reset(&mut self) {
         self.mode = Mode::Normal;
         self.clear_pending();

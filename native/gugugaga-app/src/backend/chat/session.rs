@@ -178,13 +178,7 @@ fn payload(text: &str, truncated: bool) -> Value {
 
 /// SHA-256, only to tell one output from another.
 pub fn digest(text: &str) -> String {
-    extern "C" {
-        fn CC_SHA256(data: *const u8, length: u32, digest: *mut u8) -> *mut u8;
-    }
-    let mut hash = [0_u8; 32];
-    // SAFETY: the text is as long as said, and the hash is 32 bytes.
-    unsafe { CC_SHA256(text.as_ptr(), text.len() as u32, hash.as_mut_ptr()) };
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::platform::sha256_hex(text.as_bytes())
 }
 
 fn pending() -> Value {
@@ -2066,7 +2060,10 @@ impl Chat {
             }
             Said::Models(models) => {
                 let agent = inner.agent.clone();
-                self.backend.chats.models.record_live(&agent, models);
+                self.backend
+                    .chats
+                    .models
+                    .record_live(&self.backend, &agent, models);
             }
             Said::Account(account) => {
                 if inner.agent == "claude" {
@@ -2677,7 +2674,7 @@ impl Chat {
     pub fn options(&self, offered: &Value) -> Value {
         let inner = lock(&self.inner);
         let known = offered["models"].as_array().filter(|it| !it.is_empty());
-        let models = known.cloned().unwrap_or_else(|| usual_models(&inner.agent));
+        let models = known.cloned().unwrap_or_default();
         let options = &inner.options;
         let chosen = options
             .get("model")
@@ -3225,30 +3222,6 @@ fn main_input(input: &Value) -> String {
     ];
     let first = names.iter().find_map(|name| input[name].as_str());
     first.unwrap_or_default().to_owned()
-}
-
-/// Shown until the agent has said what it offers.
-fn usual_models(agent: &str) -> Vec<Value> {
-    if agent != "claude" {
-        return Vec::new();
-    }
-    let efforts = json!([
-        { "value": "low", "label": "Low" }, { "value": "medium", "label": "Medium" },
-        { "value": "high", "label": "High" }, { "value": "xhigh", "label": "Extra high" },
-        { "value": "max", "label": "Max" },
-    ]);
-    let models = [
-        (
-            "fable",
-            "Fable",
-            "Most capable for the hardest, longest-running tasks",
-        ),
-        ("opus", "Opus", "Best for everyday, complex tasks"),
-        ("sonnet", "Sonnet", "Efficient for routine tasks"),
-        ("haiku", "Haiku", "Fastest for quick answers"),
-    ];
-    let model = |(id, label, about): (&str, &str, &str)| json!({ "id": id, "label": label, "description": about, "isDefault": false, "efforts": efforts });
-    models.into_iter().map(model).collect()
 }
 
 #[cfg(test)]

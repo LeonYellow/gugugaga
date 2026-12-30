@@ -80,13 +80,24 @@ pub fn spec_for_path(path: &str) -> Option<(ServerSpec, &'static str)> {
     Some((spec, lang_id))
 }
 
-/// Encodes an absolute POSIX path as a RFC 8089 `file://` URI.
+/// Encodes an absolute POSIX or Windows path as an RFC 8089 `file://` URI.
 pub fn path_to_uri(path: &str) -> String {
-    let mut out = String::from("file://");
-    for byte in path.as_bytes() {
+    let normalized = if path.contains('\\') {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
+    let is_win_drive = normalized.len() >= 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':';
+    let mut out = String::from(if is_win_drive { "file:///" } else { "file://" });
+    for (idx, byte) in normalized.as_bytes().iter().enumerate() {
         match *byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(char::from(*byte));
+            }
+            b':' if is_win_drive && idx == 1 => {
+                out.push(':');
             }
             other => {
                 out.push_str(&format!("%{other:02X}"));
@@ -96,7 +107,7 @@ pub fn path_to_uri(path: &str) -> String {
     out
 }
 
-/// Decodes a `file://` URI back into a POSIX path.
+/// Decodes a `file://` URI back into a POSIX or Windows path.
 pub fn uri_to_path(uri: &str) -> Option<String> {
     let raw = uri.strip_prefix("file://")?;
     let raw = raw.strip_prefix("localhost").unwrap_or(raw);
@@ -116,7 +127,12 @@ pub fn uri_to_path(uri: &str) -> Option<String> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).ok()
+    let decoded = String::from_utf8(out).ok()?;
+    let b = decoded.as_bytes();
+    if b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && b[3] == b'/' {
+        return Some(decoded[1..].to_owned());
+    }
+    Some(decoded)
 }
 
 /// Writes one LSP JSON-RPC message with `Content-Length` framing.

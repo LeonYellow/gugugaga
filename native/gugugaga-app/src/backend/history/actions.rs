@@ -35,7 +35,7 @@ pub fn session_to_wire(s: &CachedSession) -> Value {
     let mut obj = json!({
         "id": format!("local:{}:{}:{}", s.agent, s.session_id, s.file_path),
         "executionHostId": "local",
-        "executionHostPlatform": "darwin",
+        "executionHostPlatform": crate::platform::PLATFORM,
         "agent": s.agent,
         "sessionId": s.session_id,
         "title": title,
@@ -249,7 +249,7 @@ pub fn prepare_resume(index: &Index, backend: &Backend, args: &Value) -> Value {
                     "filePath": file.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
                     "cwd": cwd,
                     "codexHome": null,
-                    "executionHostPlatform": "darwin",
+                    "executionHostPlatform": crate::platform::PLATFORM,
                 }
             });
         }
@@ -339,6 +339,9 @@ pub fn delete_session(index: &Index, args: &Value) -> Value {
     };
     let target = Path::new(file_path);
     let Ok(meta) = fs::symlink_metadata(target) else {
+        if !missing_target_inside_roots(target, &allowed_roots) {
+            return json!({ "outcome": "rejected", "agent": agent, "reason": "path-outside-known-roots" });
+        }
         index.evict(file_path);
         return json!({ "outcome": "deleted" });
     };
@@ -398,6 +401,43 @@ pub fn delete_session(index: &Index, args: &Value) -> Value {
     }
     index.evict(file_path);
     json!({ "outcome": "deleted" })
+}
+
+fn missing_target_inside_roots(target: &Path, allowed_roots: &[PathBuf]) -> bool {
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let mut tail = Vec::new();
+    let mut cur = Some(target);
+    let mut resolved = None;
+    while let Some(path) = cur {
+        if let Ok(canon) = fs::canonicalize(path) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            resolved = Some(full);
+            break;
+        }
+        if let Some(name) = path.file_name() {
+            tail.push(name.to_os_string());
+            cur = path.parent();
+        } else {
+            break;
+        }
+    }
+    let Some(real_target) = resolved else {
+        return false;
+    };
+    allowed_roots.iter().any(|root| {
+        fs::canonicalize(root)
+            .map(|r| real_target.starts_with(&r) && real_target != r)
+            .unwrap_or(false)
+    })
 }
 
 fn split_db_path<'a>(file_path: &'a str, fallback_sid: &'a str) -> Option<(&'a str, &'a str)> {

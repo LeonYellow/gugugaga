@@ -91,7 +91,31 @@ pub fn write_whole(path: &Path, content: &[u8]) -> std::io::Result<()> {
         file.write_all(content)?;
         file.sync_data()
     });
-    let done = written.and_then(|()| std::fs::rename(&staged, path));
+    let done = written.and_then(|()| {
+        #[cfg(windows)]
+        {
+            let mut last_err = None;
+            for attempt in 0..8 {
+                match std::fs::rename(&staged, path) {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 =>
+                    {
+                        last_err = Some(err);
+                        std::thread::sleep(Duration::from_millis(5 * (attempt + 1)));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&staged, path)
+        }
+    });
     if done.is_err() {
         let _ = std::fs::remove_file(&staged);
     }

@@ -7,7 +7,6 @@
 //! the circuit breaker automatically so the loop never burns tokens spinning in place.
 
 use serde_json::{json, Value};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -190,12 +189,22 @@ pub fn run_verify(
     cancel: Arc<AtomicBool>,
     timeout: Duration,
 ) -> VerifyResult {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-lc", command])
-        .stdin(Stdio::null())
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-lc", command]);
+        c
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    crate::platform::own_group(&mut cmd);
     if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
         cmd.current_dir(cwd);
     }
@@ -262,8 +271,8 @@ pub fn workspace_fingerprint(cwd: &str) -> String {
         let mut cmd = programs::git_command(Path::new(cwd), args, true);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
+            .stderr(Stdio::null());
+        crate::platform::own_group(&mut cmd);
         let Ok(child) = cmd.spawn() else {
             return String::new();
         };
@@ -448,18 +457,24 @@ mod tests {
 
     #[test]
     fn runs_real_shell_verify_command_and_cancels_cleanly() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let ok_cmd = if cfg!(windows) {
+            "echo verify-ok"
+        } else {
+            "printf 'verify-ok'"
+        };
+        let sleep_cmd = if cfg!(windows) {
+            "ping -n 6 127.0.0.1 >nul"
+        } else {
+            "sleep 5"
+        };
         let cancel = Arc::new(AtomicBool::new(false));
-        let ok = run_verify(
-            "/tmp",
-            "printf 'verify-ok'",
-            Arc::clone(&cancel),
-            Duration::from_secs(5),
-        );
+        let ok = run_verify(&cwd, ok_cmd, Arc::clone(&cancel), Duration::from_secs(5));
         assert_eq!(ok.exit_code, Some(0));
         assert_eq!(ok.output_tail, "verify-ok");
 
         let cancel2 = Arc::new(AtomicBool::new(true));
-        let stopped = run_verify("/tmp", "sleep 5", cancel2, Duration::from_secs(5));
+        let stopped = run_verify(&cwd, sleep_cmd, cancel2, Duration::from_secs(5));
         assert!(stopped.cancelled);
     }
 }

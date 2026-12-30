@@ -1,4 +1,4 @@
-// Compile and launch GuguGaga: pure Rust native AppKit app with offline rendering assets.
+// Compile and launch GuguGaga: pure Rust native app (macOS AppKit / Windows WebView2) with offline rendering assets.
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
   constants,
@@ -14,9 +14,9 @@ import {
   writeFileSync
 } from 'node:fs'
 import { request } from 'node:http'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
-import { appBinary, fail, inRoot, NODE, read, ROOT, run, sleep } from './common.mjs'
+import { appBinary, fail, inRoot, IS_WIN, NODE, read, ROOT, run, sleep } from './common.mjs'
 
 const WORKSPACE = 'native/Cargo.toml'
 export const APP = appBinary('release')
@@ -55,6 +55,7 @@ function buildHost(force) {
   if (
     !force &&
     existsSync(inRoot('out/host/vendor/render.html')) &&
+    (!IS_WIN || existsSync(inRoot('out/host/surface.js'))) &&
     existsSync(stampFile) &&
     readFileSync(stampFile, 'utf8') === stamp
   ) {
@@ -96,12 +97,14 @@ function gatherPlugins(force) {
     return
   }
   rmSync(out, { recursive: true, force: true })
-  const mode = constants.COPYFILE_FICLONE
+  const copyOpts = IS_WIN
+    ? { recursive: true }
+    : { recursive: true, mode: constants.COPYFILE_FICLONE }
   const launch = 'resources/plugins/launch'
   for (const { path: name } of JSON.parse(read(`${launch}/bundled-plugins.json`)).plugins) {
-    cpSync(inRoot(launch, name), path.join(out, 'installed', name), { recursive: true, mode })
+    cpSync(inRoot(launch, name), path.join(out, 'installed', name), copyOpts)
   }
-  cpSync(inRoot('gugugaga/plugins'), path.join(out, 'offered'), { recursive: true, mode })
+  cpSync(inRoot('gugugaga/plugins'), path.join(out, 'offered'), copyOpts)
   mkdirSync(inRoot('out'), { recursive: true })
   writeFileSync(stampFile, stamp)
 }
@@ -115,7 +118,9 @@ export function dev(args = []) {
     build(release ? [] : ['--quick'])
   }
   const binary = release ? APP : QUICK_APP
-  const profile = path.join(homedir(), 'Library/Application Support/gugugaga-dev')
+  const profile = IS_WIN
+    ? path.join(process.env.APPDATA ?? homedir(), 'gugugaga-dev')
+    : path.join(homedir(), 'Library/Application Support/gugugaga-dev')
   const env = { GUGUGAGA_DEV_USER_DATA_PATH: profile, ...process.env }
   const { status } = spawnSync(binary, { cwd: ROOT, env: appEnv(env), stdio: 'inherit' })
   process.exit(status ?? 0)
@@ -123,6 +128,9 @@ export function dev(args = []) {
 
 // ---- 隐藏启动：给 AI 用，不弹窗、不碰用户的配置和剪贴板 ----
 function processesUsing(folder) {
+  if (IS_WIN) {
+    return []
+  }
   const rows = execFileSync('ps', ['-axEo', 'pid=,command='], {
     encoding: 'utf8',
     maxBuffer: 1 << 28
@@ -134,7 +142,17 @@ function processesUsing(folder) {
     .filter((pid) => pid !== process.pid)
 }
 
-async function stop(folder) {
+async function stop(folder, pids = []) {
+  if (IS_WIN) {
+    for (const pid of pids) {
+      if (pid) {
+        spawnSync('taskkill', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore' })
+      }
+    }
+    await sleep(600)
+    rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
+    return
+  }
   for (const signal of ['SIGTERM', 'SIGKILL']) {
     const pids = processesUsing(folder)
     if (pids.length === 0) {
@@ -154,7 +172,20 @@ async function stop(folder) {
 
 function ask(socketPath, route, body = '') {
   return new Promise((resolve, reject) => {
-    const call = request({ socketPath, path: route, method: 'POST' }, (response) => {
+    let opts = { socketPath, path: route, method: 'POST' }
+    if (IS_WIN) {
+      let port
+      try {
+        port = Number.parseInt(readFileSync(socketPath, 'utf8').trim(), 10)
+      } catch (err) {
+        return reject(err)
+      }
+      if (!Number.isFinite(port) || port <= 0) {
+        return reject(new Error('invalid control port'))
+      }
+      opts = { host: '127.0.0.1', port, path: route, method: 'POST' }
+    }
+    const call = request(opts, (response) => {
       const parts = []
       response.on('data', (part) => parts.push(part))
       response.on('end', () => {
@@ -184,8 +215,8 @@ export async function withHiddenApp(
   visit,
   { bundle, program: given, signedIn, firstTime, prepare } = {}
 ) {
-  // Unix socket 路径有长度上限，所以不用 macOS 很长的默认临时目录。
-  const folder = mkdtempSync('/tmp/ts-shot-')
+  // Unix socket 路径有长度上限，所以用尽量短的临时目录前缀。
+  const folder = mkdtempSync(IS_WIN ? path.join(tmpdir(), 'gg-') : '/tmp/gg-shot-')
   const data = path.join(folder, 'data')
   mkdirSync(path.join(data, 'state'), { recursive: true })
   if (!firstTime) {
@@ -201,20 +232,29 @@ export async function withHiddenApp(
     ...(bundle ? clean : appEnv(clean)),
     ...(!signedIn && {
       HOME: folder,
-      CFFIXED_USER_HOME: folder
+      ...(IS_WIN ? { USERPROFILE: folder } : { CFFIXED_USER_HOME: folder })
     }),
-    TMPDIR: '/tmp',
+    TMPDIR: IS_WIN ? tmpdir() : '/tmp',
     GUGUGAGA_BACKGROUND_LAUNCH: '1',
     GUGUGAGA_DEV_USER_DATA_PATH: data,
     GUGUGAGA_TEST_CONTROL: control
   }
   const output = openSync(logFile, 'a')
-  const program = given ?? (bundle ? path.join(bundle, 'Contents/MacOS/gugugaga-app') : APP)
+  const bundledBin = bundle
+    ? IS_WIN
+      ? path.join(bundle, 'GuguGaga.exe')
+      : path.join(bundle, 'Contents/MacOS/gugugaga-app')
+    : APP
+  const program = given ?? bundledBin
   const log = () => readFileSync(logFile, 'utf8')
   let app = null
+  const spawnedPids = []
   const start = async () => {
     rmSync(control, { force: true })
     app = spawn(program, { cwd: folder, env, stdio: ['ignore', output, output] })
+    if (app.pid) {
+      spawnedPids.push(app.pid)
+    }
     let ready = false
     for (let attempt = 0; attempt < 300 && !ready && app.exitCode === null; attempt += 1) {
       if (attempt > 0) {
@@ -262,7 +302,7 @@ export async function withHiddenApp(
     })
   } finally {
     prepared?.close?.()
-    await stop(folder)
+    await stop(folder, spawnedPids)
   }
 }
 

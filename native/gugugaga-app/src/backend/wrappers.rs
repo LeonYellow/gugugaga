@@ -3,6 +3,7 @@
 //! an agent is never touched.
 
 use serde_json::{json, Map, Value};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,7 @@ pub fn folder(data: &Path) -> PathBuf {
 }
 
 /// Leaves this folder out of PATH, so the next command of the same name is the real one.
+#[cfg(unix)]
 const REAL: &str = r#"own=${0%/*}
 rest=
 IFS=:
@@ -25,6 +27,7 @@ PATH=${rest#:}
 export PATH
 "#;
 
+#[cfg(unix)]
 const CLAUDE: &str = r#"case ${1-} in
 	# A subcommand such as "claude mcp" holds no conversation.
 	[a-z]*[!a-z-]* | -* | '' | [!a-z]*) ;;
@@ -38,10 +41,12 @@ exec claude --settings "$settings" "$@"
 "#;
 
 /// A `notify` of the user's own is left to them.
+#[cfg(unix)]
 const CODEX: &str = r#"! grep -qs '^ *notify *=' "${CODEX_HOME:-$HOME/.codex}/config.toml" || exec codex "$@"
 exec codex -c "notify=$notify" "$@"
 "#;
 
+#[cfg(unix)]
 pub fn write(data: &Path) -> std::io::Result<()> {
     let app = std::env::current_exe()?.to_string_lossy().into_owned();
     let settings = data.join("agents/claude.json");
@@ -70,6 +75,32 @@ pub fn write(data: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755))
 }
 
+#[cfg(windows)]
+pub fn write(data: &Path) -> std::io::Result<()> {
+    let app = std::env::current_exe()?.to_string_lossy().into_owned();
+    let settings = data.join("agents").join("claude.json");
+    write_changed(&settings, &claude_settings(&app).to_string())?;
+    let notify = json!([app, crate::report::ARGUMENT, "codex"]).to_string();
+    let bin = folder(data);
+    let bin_str = bin.to_string_lossy().into_owned();
+
+    // Strip our wrapper dir from PATH before calling the real CLI to avoid recursion.
+    let claude_cmd = format!(
+        "@echo off\r\nsetlocal\r\nset \"PATH=%PATH:{bin_str};=%\"\r\nset \"PATH=%PATH:;{bin_str}=%\"\r\nset \"GUGUGAGA_SETTINGS={}\"\r\nif exist \"%GUGUGAGA_SETTINGS%\" (\r\n  claude --settings \"%GUGUGAGA_SETTINGS%\" %*\r\n) else (\r\n  claude %*\r\n)\r\n",
+        settings.to_string_lossy()
+    );
+    write_changed(&bin.join("claude.cmd"), &claude_cmd)?;
+
+    let codex_cmd = format!(
+        "@echo off\r\nsetlocal\r\nset \"PATH=%PATH:{bin_str};=%\"\r\nset \"PATH=%PATH:;{bin_str}=%\"\r\ncodex -c \"notify={}\" %*\r\n",
+        notify.replace('"', "\"\"")
+    );
+    write_changed(&bin.join("codex.cmd"), &codex_cmd)?;
+
+    let gugugaga_cmd = format!("@echo off\r\n\"{app}\" {} %*\r\n", crate::cli::ARGUMENT);
+    write_changed(&bin.join("gugugaga.cmd"), &gugugaga_cmd)
+}
+
 fn write_changed(file: &Path, content: &str) -> std::io::Result<()> {
     if std::fs::read_to_string(file).is_ok_and(|it| it == content) {
         return Ok(());
@@ -77,6 +108,7 @@ fn write_changed(file: &Path, content: &str) -> std::io::Result<()> {
     write_whole(file, content.as_bytes())
 }
 
+#[cfg(unix)]
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
@@ -98,9 +130,17 @@ fn claude_settings(app: &str) -> Value {
         "StopFailure",
         "SessionEnd",
     ];
-    let app = quoted(app);
-    // An app that was moved or deleted must not get in Claude's way.
-    let command = format!("[ ! -x {app} ] || {app} {} claude", crate::report::ARGUMENT);
+    #[cfg(unix)]
+    let command = {
+        let app = quoted(app);
+        // An app that was moved or deleted must not get in Claude's way.
+        format!("[ ! -x {app} ] || {app} {} claude", crate::report::ARGUMENT)
+    };
+    #[cfg(windows)]
+    let command = format!(
+        "if exist \"{app}\" \"{app}\" {} claude",
+        crate::report::ARGUMENT
+    );
     let hook = json!([{ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }]);
     let hooks: Map<String, Value> = EVENTS
         .into_iter()
@@ -112,11 +152,12 @@ fn claude_settings(app: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     /// Starts a wrapper with a stand-in for the real program, which prints how it was called.
+    #[cfg(unix)]
     #[test]
     fn start_the_real_program() {
+        use std::process::Command;
         let data = std::env::temp_dir().join(format!("gugugaga-test-{}", super::super::new_id()));
         write(&data).unwrap();
         let real = data.join("real");
@@ -155,6 +196,18 @@ mod tests {
         assert!(run("codex", &["hi"]).starts_with("-c|notify=[\"/"));
         write_whole(&data.join(".codex/config.toml"), b"notify = [\"x\"]\n").unwrap();
         assert_eq!(run("codex", &["hi"]), "hi|");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn writes_windows_wrappers() {
+        let data = std::env::temp_dir().join(format!("gugugaga-test-{}", super::super::new_id()));
+        write(&data).unwrap();
+        assert!(folder(&data).join("claude.cmd").is_file());
+        assert!(folder(&data).join("codex.cmd").is_file());
+        assert!(folder(&data).join("gugugaga.cmd").is_file());
+        assert!(data.join("agents").join("claude.json").is_file());
         std::fs::remove_dir_all(data).unwrap();
     }
 }

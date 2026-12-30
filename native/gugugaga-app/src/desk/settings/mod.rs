@@ -169,7 +169,7 @@ impl Desk {
         }
         if !own.typed.is_empty() {
             own.typed.clear();
-            self.window.makeFirstResponder(None);
+            self.window.clear_focus();
         } else if !own.query.is_empty() {
             own.query.clear();
         } else if own.page != Page::Plugins || !self.leave_plugin() {

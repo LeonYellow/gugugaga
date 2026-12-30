@@ -2,23 +2,23 @@
 
 Read this page before making changes. Keep it concise and under 80 lines.
 
-## Current State (`v0.1.0`)
+## Current State (`v0.1.1`)
 
-- **Standalone Open-Source Slim-Core Edition**: **咕咕嘎嘎 / GuguGaga** (pure Rust + native macOS AppKit, zero Electron, MIT License). Packed app bundle: `dist/咕咕嘎嘎.app`.
-- Unified Cargo workspace (`native/Cargo.toml`) with shared `.git/gugugaga-target` cache, minimal `objc2-*` features, `--quick` dev profile, atomic `.app` staging, and `.woff2`-only KaTeX fonts.
-- Unit tests & lint: `gugugaga-core` (15 passed), `gugugaga-kit` (83 passed), `gugugaga-app` (395 passed, 1 ignored); all pass `cargo clippy --workspace --all-targets -- -D warnings`.
+- **Standalone Open-Source Slim-Core Edition**: **咕咕嘎嘎 / GuguGaga** (pure Rust, macOS native AppKit + Windows x64 WebView2 surface & ConPTY, zero Electron, MIT License). Packed app bundles: `dist/咕咕嘎嘎.app` (macOS) and `dist/GuguGaga-win64.zip` (Windows portable).
+- Unified Cargo workspace (`native/Cargo.toml`) with shared `.git/gugugaga-target` cache, minimal `objc2-*` features, `--quick` dev profile, atomic `.app` staging, Windows `build.rs` icon/manifest embedding, and `.woff2`-only KaTeX fonts.
+- Unit tests & lint: `gugugaga-core` (15 passed), `gugugaga-kit` (85 passed), `gugugaga-app` (400 passed, 1 ignored); macOS passes `cargo clippy --workspace --all-targets -- -D warnings`, and `gugugaga-core`/`gugugaga-kit` pass `x86_64-pc-windows-gnu` cross-check.
 - Removed non-core modules: Bots, Automations, Phone/LAN server, GitHub PR/Issue integration, Local Todos, SSH remote hosts, Built-in WebKit browser, and Ports panel.
 - Crates:
   - `native/gugugaga-core/`: Pure-Rust `#![forbid(unsafe_code)]` core (document buffer, LSP codec, symbol indexer, pricing, wire helpers).
-  - `native/gugugaga-kit/`: Declarative AppKit controls, TextKit 1 editor core, terminal view (DEC 2026 synchronized output), TextMate grammar engine, PDF/thumbnail helpers, slab allocator (`unsafe` isolated here).
-  - `native/gugugaga-app/`: Native UI (`src/desk/`, `#![deny(unsafe_code)]`), local backend (`src/backend/`), standalone PTY terminal host, offline viewer host (`src/guests/`), and `gugugaga` CLI.
-- Offline viewers (`gugugaga/host/`): `vendor/render.html` (Mermaid/KaTeX), `vendor/pdf.html`, `vendor/media.html`.
+  - `native/gugugaga-kit/`: Declarative native UI kit (`src/win/*` Windows WebView2 surface + macOS AppKit/TextKit 1), terminal view (DEC 2026 synchronized output), TextMate grammar engine, PDF/thumbnail helpers, slab allocator (`unsafe` isolated here).
+  - `native/gugugaga-app/`: Native UI (`src/desk/`, `#![deny(unsafe_code)]`), cross-platform layer (`src/platform.rs`, `src/guests/win.rs`, `build.rs`), local backend (`src/backend/`), standalone PTY/ConPTY terminal host, offline viewer host (`src/guests/`), and `gugugaga` CLI.
+- Host assets (`gugugaga/host/`): Windows WebView2 surface (`surface.html`/`surface.js`) and offline viewers (`vendor/render.html`, `vendor/pdf.html`, `vendor/media.html`).
 - Bundled data-only plugins (`resources/plugins/launch/`): `leonyellow.gugugaga-github-vscode-theme`, `leonyellow.gugugaga-vscode-default-themes`.
 - Community & CI/CD files: `LICENSE`, `THIRD_PARTY_NOTICES.md`, bilingual `README.md` / `README.zh-CN.md`, `CONTRIBUTING.md`, `SECURITY.md`, `.github/workflows/{ci,release}.yml`, issue & PR templates.
 
 ## Core Features
 
-- Multi-vendor AI chat (`Mode::Chat`, `⌘N` global standalone chat with context bind/unbind, on-demand Git worktree isolation, all-workspace new session, unified searchable model picker with cross-provider switching & fail-closed permission downgrade, shadow Git index turn checkpoints & rollback preflight, `/goal` auto-verification loop with stall circuit breaker, side-by-side Queue/Steer controls with one-step ACP interrupt-and-send, ACP clickable `ask_question` cards & image-reply path fallback, streaming batching, `gugugaga chat` CLI, terminal chat reader `⇧⌘J`, slash commands, skills, native CLI MCP configs).
+- Multi-vendor AI chat (`Mode::Chat`, `⌘N` global standalone chat with context bind/unbind, on-demand Git worktree isolation, all-workspace new session, cross-platform CLI/model auto-discovery & dynamic probing with per-provider retry, cross-provider switching & fail-closed permission downgrade, shadow Git index turn checkpoints & rollback preflight, `/goal` auto-verification loop with stall circuit breaker, side-by-side Queue/Steer controls with one-step ACP interrupt-and-send, ACP clickable `ask_question` cards & image-reply path fallback, macOS/Windows text & image copy-paste, streaming batching, `gugugaga chat` CLI, terminal chat reader `⇧⌘J`, slash commands, skills, native CLI MCP configs).
 - Projects, Git worktree & folder workspaces, nested hierarchy, activity inbox, tabs/splits, standalone PTY host (DEC 2026 synchronized output), quick commands, command palette (`⌘K`), quick open (`⌘P`).
 - TextKit 1 code editor (TextMate grammars, pure-Rust multi-language LSP bridge for diagnostics/hover/definition/references/completion, Vim mode, minimap, sticky scroll, folding, multi-cursor, symbols, format-on-save) and offline viewers (Markdown/Mermaid/KaTeX, PDF, CSV/TSV, `.ipynb` + `kernel-bridge.py`, image/SVG lightbox + annotation, audio/video).
 - Local Git (Changes panel, editable inline & side-by-side diffs, review notes bar, Git graph, conflict resolver, branch picker, compare, rebase).
@@ -26,7 +26,7 @@ Read this page before making changes. Keep it concise and under 80 lines.
 
 ## Key Conventions
 
-- `node gugugaga/gugugaga.mjs <cmd>` runs `setup`, `build [--quick]`, `pack [--quick]`, `shot`, `smoke`, `memory`, `check`, `harness`, `doctor`, `exec`.
+- `node gugugaga/gugugaga.mjs <cmd>` runs `setup`, `build [--quick]`, `pack [--quick|--clean]`, `repack`, `clean`, `shot`, `smoke`, `memory`, `check`, `harness`, `doctor`, `exec`.
 - `desk/settings/table.rs` defines active settings (tested against `backend/defaults/settings.json`).
 - `desk/commands.rs` registers commands and shortcuts (`~/.gugugaga/keybindings.json`).
 - `desk/mod.rs::Desk::begin` restores `session:get` -> `desk.recall_drafts(&session["chatDrafts"])` on startup.

@@ -34,11 +34,10 @@ pub fn caught<T>(work: impl FnOnce() -> T) -> Result<T, String> {
 /// How large a log may get before the next start puts it aside.
 const LOG_LIMIT: u64 = 4 << 20;
 
-/// Sends what the app complains about to a file, because an app opened from the Finder has nobody
+/// Sends what the app complains about to a file, because an app opened from the GUI has nobody
 /// who reads its standard error. Runs from a terminal or for a test keep theirs.
 pub fn keep_log(home: &Path) {
     use std::io::{IsTerminal, Write};
-    use std::os::fd::AsRawFd;
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("a thread").to_owned();
@@ -50,7 +49,7 @@ pub fn keep_log(home: &Path) {
     if started_by_hand {
         return;
     }
-    let folder = home.join("Library/Logs/GuguGaga");
+    let folder = crate::platform::log_dir(home);
     let file = folder.join("app.log");
     if file.metadata().is_ok_and(|it| it.len() > LOG_LIMIT) {
         let _ = std::fs::rename(&file, folder.join("app.1.log"));
@@ -68,8 +67,20 @@ pub fn keep_log(home: &Path) {
             crate::backend::now(),
             crate::backend::VERSION
         );
-        // SAFETY: both descriptors are open; standard error then goes on as a copy of the file's.
-        unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: both descriptors are open; standard error then goes on as a copy of the file's.
+            unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::IntoRawHandle;
+            use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+            let raw = file.into_raw_handle();
+            // SAFETY: `raw` is an open file handle kept alive for process lifetime as stderr.
+            unsafe { SetStdHandle(STD_ERROR_HANDLE, raw) };
+        }
     }
 }
 
@@ -78,9 +89,24 @@ pub fn interface_root() -> PathBuf {
     if let Some(root) = std::env::var_os("GUGUGAGA_INTERFACE_ROOT") {
         return root.into();
     }
-    let program = std::env::current_exe()
-        .and_then(|it| it.canonicalize())
-        .unwrap_or_default();
+    let program = crate::platform::strip_unc(
+        std::env::current_exe()
+            .and_then(|it| it.canonicalize())
+            .unwrap_or_default(),
+    );
+    #[cfg(windows)]
+    {
+        if let Some(dir) = program.parent() {
+            let direct = dir.join("resources").join("interface");
+            if direct.exists() {
+                return direct;
+            }
+            let flat = dir.join("interface");
+            if flat.exists() {
+                return flat;
+            }
+        }
+    }
     let contents = program
         .parent()
         .and_then(Path::parent)

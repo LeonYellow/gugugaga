@@ -11,17 +11,26 @@ use std::sync::Mutex;
 static OWN: AtomicBool = AtomicBool::new(false);
 static TEXT: Mutex<String> = Mutex::new(String::new());
 static FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PICTURE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
 /// From now on copies to a clipboard nobody else sees.
 pub fn keep_to_ourselves() {
     OWN.store(true, Ordering::Relaxed);
 }
 
+/// Whether the process is using its isolated in-memory clipboard (background test mode).
+pub fn is_isolated() -> bool {
+    OWN.load(Ordering::Relaxed)
+}
+
 pub fn write(text: &str) {
     if OWN.load(Ordering::Relaxed) {
-        if let (Ok(mut own), Ok(mut files)) = (TEXT.lock(), FILES.lock()) {
+        if let (Ok(mut own), Ok(mut files), Ok(mut pic)) =
+            (TEXT.lock(), FILES.lock(), PICTURE.lock())
+        {
             text.clone_into(&mut own);
             files.clear();
+            *pic = None;
         }
         return;
     }
@@ -80,7 +89,20 @@ pub fn files() -> Vec<String> {
 /// The picture that is there, as PNG.
 pub fn picture() -> Option<Vec<u8>> {
     if OWN.load(Ordering::Relaxed) {
-        return None;
+        return PICTURE.lock().ok().and_then(|it| it.clone());
     }
     crate::views::picture(&NSPasteboard::generalPasteboard())
+}
+
+/// Puts PNG bytes on the isolated clipboard (used by background runs so tests never touch system clipboard).
+pub fn write_isolated_picture(png: &[u8]) {
+    if OWN.load(Ordering::Relaxed) {
+        if let (Ok(mut own), Ok(mut files), Ok(mut pic)) =
+            (TEXT.lock(), FILES.lock(), PICTURE.lock())
+        {
+            own.clear();
+            files.clear();
+            *pic = Some(png.to_vec());
+        }
+    }
 }

@@ -17,6 +17,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use crate::platform::{Modifiers, View, Window};
+
 /// Keys by name with what they type and their number on the keyboard.
 const KEYS: [(&str, &str, u16); 15] = [
     ("enter", "\r", 36),
@@ -44,24 +46,24 @@ const WINDOW: CGEventField = CGEventField(51);
 pub struct Stroke {
     pub text: String,
     pub code: u16,
-    pub flags: NSEventModifierFlags,
+    pub flags: Modifiers,
 }
 
 pub fn stroke(name: &str) -> Stroke {
-    let mut flags = NSEventModifierFlags::empty();
+    let mut flags = Modifiers::empty();
     let mut key = name;
     while let Some((modifier, rest)) = key.split_once('+').filter(|it| !it.1.is_empty()) {
         flags |= match modifier {
-            "cmd" => NSEventModifierFlags::Command,
-            "shift" => NSEventModifierFlags::Shift,
-            "alt" => NSEventModifierFlags::Option,
-            "ctrl" => NSEventModifierFlags::Control,
+            "cmd" => Modifiers::COMMAND,
+            "shift" => Modifiers::SHIFT,
+            "alt" => Modifiers::OPTION,
+            "ctrl" => Modifiers::CONTROL,
             _ => break,
         };
         key = rest;
     }
     let known = KEYS.iter().find(|it| it.0 == key);
-    let shifted = flags.contains(NSEventModifierFlags::Shift) && known.is_none();
+    let shifted = flags.contains(Modifiers::SHIFT) && known.is_none();
     Stroke {
         text: known.map_or_else(
             || {
@@ -92,17 +94,14 @@ fn mouse(
 
 /// Clicks a view in the middle, or so far from its top left corner. False when something else is there
 /// instead.
-pub fn click(view: &NSView, place: Option<(f64, f64)>, count: isize) -> bool {
-    click_with(view, place, count, NSEventModifierFlags::empty())
+pub fn click(view: &View, place: Option<(f64, f64)>, count: isize) -> bool {
+    click_with(view, place, count, Modifiers::empty())
 }
 
 /// The same while keys are held down.
-pub fn click_with(
-    view: &NSView,
-    place: Option<(f64, f64)>,
-    count: isize,
-    flags: NSEventModifierFlags,
-) -> bool {
+pub fn click_with(view: &View, place: Option<(f64, f64)>, count: isize, flags: Modifiers) -> bool {
+    let view = view.ns();
+    let flags: NSEventModifierFlags = flags.into();
     let Some(window) = view.window() else {
         return false;
     };
@@ -175,7 +174,8 @@ pub fn click_with(
 }
 
 /// How far it is from the middle of a view to a point of another one, given in shares of that.
-pub fn distance(view: &NSView, other: &NSView, share: (f64, f64)) -> (f64, f64) {
+pub fn distance(view: &View, other: &View, share: (f64, f64)) -> (f64, f64) {
+    let (view, other) = (view.ns(), other.ns());
     let point = |view: &NSView, share: (f64, f64)| {
         let size = view.bounds().size;
         view.convertPoint_toView(
@@ -189,7 +189,8 @@ pub fn distance(view: &NSView, other: &NSView, share: (f64, f64)) -> (f64, f64) 
 
 /// Presses in the middle of a view and moves `x` to the right and `y` further down, where it may
 /// let go.
-pub fn drag(view: &NSView, x: f64, y: f64, lets_go: bool) {
+pub fn drag(view: &View, x: f64, y: f64, lets_go: bool) {
+    let view = view.ns();
     let Some(window) = view.window() else { return };
     let size = view.bounds().size;
     let from = view.convertPoint_toView(NSPoint::new(size.width / 2.0, size.height / 2.0), None);
@@ -211,7 +212,8 @@ pub fn drag(view: &NSView, x: f64, y: f64, lets_go: bool) {
 
 /// Scrolls what a view is or lies in, to the right and down when these are positive. False when that
 /// does not scroll.
-pub fn scroll(view: &NSView, (x, y): (f64, f64)) -> bool {
+pub fn scroll(view: &View, (x, y): (f64, f64)) -> bool {
+    let view = view.ns();
     let own = view.downcast_ref::<NSScrollView>().map(|it| it.retain());
     // That of an editor is within it.
     let within = || {
@@ -325,7 +327,8 @@ impl Gesture {
 /// Moves two fingers over a trackpad, with the pointer in the middle of a view or so far from its top left
 /// corner: one event for each distance, to the right and down when these are positive. Then they are lifted,
 /// and it rolls on by itself. False when the view is out of sight or does not scroll.
-pub fn swipe(view: &NSView, place: Option<(f64, f64)>, moves: &[(f64, f64)]) -> bool {
+pub fn swipe(view: &View, place: Option<(f64, f64)>, moves: &[(f64, f64)]) -> bool {
+    let view = view.ns();
     let (Some(main), Some(window)) = (MainThreadMarker::new(), view.window()) else {
         return false;
     };
@@ -383,9 +386,9 @@ pub fn swiped() -> Option<Vec<Glimpse>> {
 
 /// What the system makes of keys in a text, whatever input method is on.
 fn command(stroke: &Stroke) -> Option<Sel> {
-    let shift = stroke.flags.contains(NSEventModifierFlags::Shift);
+    let shift = stroke.flags.shift();
     Some(match stroke.code {
-        36 if stroke.flags.contains(NSEventModifierFlags::Option) => {
+        36 if stroke.flags.option() => {
             sel!(insertNewlineIgnoringFieldEditor:)
         }
         36 if shift => sel!(insertLineBreak:),
@@ -407,12 +410,21 @@ fn command(stroke: &Stroke) -> Option<Sel> {
 
 /// Presses a key in a window, wherever the keyboard is there. Text goes in as an input method would
 /// hand it over, because the user's own may be one that puts letters together.
-pub fn press(window: &NSWindow, stroke: &Stroke) {
+pub fn press(window: &Window, stroke: &Stroke) {
+    let window = window.ns();
+    let mut ns_flags: NSEventModifierFlags = stroke.flags.into();
     let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
     // With Option the arrows do something else, which is up to the view.
     let is_arrow = (123..=126).contains(&stroke.code);
-    let is_special = stroke.flags.intersects(held)
-        || is_arrow && stroke.flags.contains(NSEventModifierFlags::Option);
+    // Real macOS hardware arrow/function keys carry these flags; AppKit's NSMenu shortcut matching
+    // relies on them so `Cmd+Down` does not spuriously match `Shift+Cmd+Down`.
+    if is_arrow {
+        ns_flags |= NSEventModifierFlags::NumericPad | NSEventModifierFlags::Function;
+    } else if matches!(stroke.code, 111 | 115 | 116 | 117 | 119 | 121) {
+        ns_flags |= NSEventModifierFlags::Function;
+    }
+    let is_special =
+        ns_flags.intersects(held) || is_arrow && ns_flags.contains(NSEventModifierFlags::Option);
     let client = window
         .firstResponder()
         .filter(|it| it.respondsToSelector(sel!(insertText:replacementRange:)) && !is_special);
@@ -420,15 +432,23 @@ pub fn press(window: &NSWindow, stroke: &Stroke) {
         let text = NSString::from_str(&stroke.text);
         for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
             let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                kind, NSPoint::new(0.0, 0.0), stroke.flags, 0.0, window.windowNumber(), None, &text, &text, false, stroke.code,
+                kind, NSPoint::new(0.0, 0.0), ns_flags, 0.0, window.windowNumber(), None, &text, &text, false, stroke.code,
             );
             let Some(event) = event else { continue };
-            // A program asks its views about these before anything else.
-            let is_command = stroke.flags.contains(NSEventModifierFlags::Command);
+            // A program asks its views about these before anything else, then the main menu bar.
+            let is_command = ns_flags.contains(NSEventModifierFlags::Command);
             if is_command && kind == NSEventType::KeyDown && window.performKeyEquivalent(&event) {
                 return;
             }
-            // The Edit menu takes this one, and a window without the keyboard does not reach it.
+            if is_command
+                && kind == NSEventType::KeyDown
+                && MainThreadMarker::new()
+                    .and_then(|main| NSApplication::sharedApplication(main).mainMenu())
+                    .is_some_and(|menu| menu.performKeyEquivalent(&event))
+            {
+                return;
+            }
+            // Fallback for selectAll when no main menu was installed yet.
             if is_command && stroke.text == "a" && select_all(window) {
                 return;
             }
@@ -455,7 +475,7 @@ fn select_all(window: &NSWindow) -> bool {
 }
 
 /// Types text letter by letter.
-pub fn enter(window: &NSWindow, text: &str) {
+pub fn enter(window: &Window, text: &str) {
     for letter in text.chars() {
         press(
             window,
@@ -472,7 +492,7 @@ fn plain(letter: char) -> Stroke {
     Stroke {
         text: letter.into(),
         code: 0,
-        flags: NSEventModifierFlags::empty(),
+        flags: Modifiers::empty(),
     }
 }
 
@@ -482,7 +502,7 @@ mod tests {
 
     #[test]
     fn reads_strokes() {
-        let both = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+        let both = Modifiers::COMMAND | Modifiers::SHIFT;
         assert_eq!(
             stroke("cmd+shift+p"),
             Stroke {

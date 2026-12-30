@@ -1,12 +1,13 @@
 {
   "name": "gugugaga",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "prepare": "husky"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "husky": "^9.1.7",
     "katex": "0.18.10",
     "lint-staged": "^16.4.0",

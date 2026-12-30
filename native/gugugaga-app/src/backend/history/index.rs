@@ -1211,12 +1211,16 @@ mod tests {
         drop(f);
 
         let idx = Index::open(&state, &home);
-        // Scope path using `/private/tmp/proj` must match transcript with `/tmp/proj`.
-        let listed =
-            idx.list_sessions(&json!({ "scopePaths": ["/private/tmp/proj"], "scopeOnly": true }));
+        #[cfg(not(windows))]
+        let scope = "/private/tmp/proj";
+        #[cfg(windows)]
+        let scope = "/tmp/proj";
+        // Scope path using `/private/tmp/proj` must match transcript with `/tmp/proj` on macOS.
+        let listed = idx.list_sessions(&json!({ "scopePaths": [scope], "scopeOnly": true }));
         let arr = listed["sessions"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["title"], "Hello");
+        #[cfg(not(windows))]
         assert!(arr[0]["cwdAliases"]
             .as_array()
             .unwrap()
@@ -1225,7 +1229,9 @@ mod tests {
 
         let idx2 = Index::open(&state, &home);
         let fp = listed["fingerprint"].as_str().unwrap();
-        let unchanged = idx2.list_sessions(&json!({ "scopePaths": ["/private/tmp/proj"], "scopeOnly": true, "afterFingerprint": fp }));
+        let unchanged = idx2.list_sessions(
+            &json!({ "scopePaths": [scope], "scopeOnly": true, "afterFingerprint": fp }),
+        );
         assert_eq!(unchanged["unchanged"], true);
 
         assert_eq!(
@@ -1357,10 +1363,10 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_real_home_readonly() {
-        let Some(home) = std::env::var_os("HOME") else {
+        let home = crate::platform::home_dir();
+        if !home.is_dir() {
             return;
-        };
-        let home = PathBuf::from(home);
+        }
         let state =
             std::env::temp_dir().join(format!("ts-hist-bench-{}", crate::backend::new_id()));
         fs::create_dir_all(&state).unwrap();

@@ -1,17 +1,23 @@
 //! Menus of the system, described by what they offer.
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
+#[cfg(target_os = "macos")]
 use objc2::{
     define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSImage,
-    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSView,
+    NSImageSymbolConfiguration, NSMenu, NSMenuItem,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSData, NSPoint, NSSize, NSString};
 use std::rc::Rc;
 
+use crate::platform::View;
 use crate::theme::Rgba;
 
 #[derive(Clone)]
@@ -100,10 +106,12 @@ impl From<Act> for Item {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub struct TargetIvars {
     acts: Vec<Rc<dyn Fn()>>,
 }
 
+#[cfg(target_os = "macos")]
 define_class!(
     /// Hears which item was chosen. Items know theirs by number.
     // SAFETY: NSObject has no subclassing requirements, and this adds no Drop.
@@ -127,6 +135,7 @@ define_class!(
 );
 
 /// Every item that does something, in the order of their numbers.
+#[cfg(target_os = "macos")]
 fn acts(items: &[Item], all: &mut Vec<Rc<dyn Fn()>>) {
     for item in items {
         match item {
@@ -138,6 +147,7 @@ fn acts(items: &[Item], all: &mut Vec<Rc<dyn Fn()>>) {
 }
 
 /// The key and its modifiers from how a shortcut is written.
+#[cfg(target_os = "macos")]
 fn keys(shortcut: &str) -> (String, NSEventModifierFlags) {
     let mut flags = NSEventModifierFlags::empty();
     let mut key = String::new();
@@ -159,6 +169,7 @@ fn keys(shortcut: &str) -> (String, NSEventModifierFlags) {
     (key, flags)
 }
 
+#[cfg(target_os = "macos")]
 fn fill(
     menu: &NSMenu,
     items: &[Item],
@@ -237,6 +248,7 @@ fn fill(
 }
 
 /// A menu, and what has to be kept for as long as something in it can be chosen.
+#[cfg(target_os = "macos")]
 pub(crate) fn build(
     items: &[Item],
     main: MainThreadMarker,
@@ -254,15 +266,23 @@ pub(crate) fn build(
 
 /// Opens a menu at a point of a view, measured in the view's own coordinates. Returns once it is
 /// closed again.
-pub fn open(items: &[Item], view: &NSView, x: f64, y: f64) {
-    let Some(main) = MainThreadMarker::new() else {
-        return;
-    };
-    let (menu, _target) = build(items, main);
-    menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), Some(view));
+pub fn open(items: &[Item], view: &View, x: f64, y: f64) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(main) = MainThreadMarker::new() else {
+            return;
+        };
+        let (menu, _target) = build(items, main);
+        menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), Some(view.ns()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::win::menu::open(items, view.win(), x, y);
+    }
 }
 
 /// An item for a menu of the system, which calls `action` on its target.
+#[cfg(target_os = "macos")]
 pub(crate) fn plain(
     main: MainThreadMarker,
     offer: &crate::element::Offer,
@@ -351,6 +371,7 @@ mod tests {
         assert!(choose(&items, "Open") && choose(&items, "More › Deep"));
         assert!(!choose(&items, "More › Off") && !choose(&items, "Deep"));
         assert_eq!(count.get(), 11);
+        #[cfg(target_os = "macos")]
         assert_eq!(
             keys("⇧⌘P"),
             (

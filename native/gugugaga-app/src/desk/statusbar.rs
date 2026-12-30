@@ -90,7 +90,9 @@ impl BlameCache {
             .filter_map(|v| v.as_u64().map(|n| n as usize))
             .collect();
         let ranges = flat
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|chunk| (chunk[0], chunk[1], chunk[2]))
             .collect();
         let (head_text, _) =

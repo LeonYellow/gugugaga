@@ -10,6 +10,7 @@ use super::projects::{expand, split_shell_words};
 use super::{programs, wrappers, Answer, Backend, Call, Reply};
 
 /// Where a shell finds our command. macOS has it in every PATH.
+#[cfg(not(windows))]
 const COMMAND: &str = "/usr/local/bin/gugugaga";
 
 fn catalogue() -> Vec<Value> {
@@ -31,7 +32,7 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
     let settings = backend.preferences.settings();
     let command = settings["agentCmdOverrides"][agent].as_str();
     let mut command = split_shell_words(command.unwrap_or_default());
-    if let Some(program) = command.first_mut().filter(|it| it.contains('/')) {
+    if let Some(program) = command.first_mut().filter(|it| it.contains(['/', '\\'])) {
         let whole = expand(program, &backend.home);
         *program = whole.to_string_lossy().into_owned();
     }
@@ -42,6 +43,89 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
     }
 }
 
+/// Resolves whether a shell command string (possibly quoted with spaces, or a bare program name)
+/// points to an existing executable.
+fn resolve_command_token(command: &str, home: &Path) -> Option<PathBuf> {
+    let words = split_shell_words(command);
+    let program = words.first()?.as_str();
+    if program.contains(['/', '\\']) || program.starts_with('~') {
+        let whole = expand(program, home);
+        if whole.is_file() {
+            return Some(whole);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let cand = whole.with_extension(ext);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    } else {
+        programs::find(program)
+    }
+}
+
+/// Resolves the actual executable path for `agent`, respecting `agentCmdOverrides` first and
+/// falling back to the command aliases in `agents.json` (or `fallback_cmd` if given).
+pub fn program_path(backend: &Backend, agent: &str, fallback_cmd: Option<&str>) -> Option<PathBuf> {
+    let settings = backend.preferences.settings();
+    if let Some(custom) = settings["agentCmdOverrides"][agent]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return resolve_command_token(custom, &backend.home);
+    }
+    if let Some(entry) = catalogue().into_iter().find(|it| it["id"] == agent) {
+        let names = |list: &Value| -> Vec<String> {
+            list.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|it| it.as_str().map(Into::into))
+                .collect()
+        };
+        let reqs_ok = names(&entry["requires"])
+            .iter()
+            .all(|it| resolve_command_token(it, &backend.home).is_some());
+        if !reqs_ok {
+            return None;
+        }
+        if let Some(found) = names(&entry["commands"])
+            .iter()
+            .find_map(|it| resolve_command_token(it, &backend.home))
+        {
+            return Some(found);
+        }
+    }
+    fallback_cmd.and_then(|cmd| resolve_command_token(cmd, &backend.home))
+}
+
+/// Whether `agent` is installed on this computer (respecting `agentCmdOverrides` and `agents.json`).
+pub fn is_agent_installed(backend: &Backend, agent: &str, fallback_cmd: Option<&str>) -> bool {
+    program_path(backend, agent, fallback_cmd).is_some()
+}
+
+/// Builds a `Command` for running `agent` (e.g. for model discovery), honoring any custom command
+/// override and environment variables configured by the user in Settings -> Agents.
+pub fn command_for(backend: &Backend, agent: &str, default_program: &str) -> Command {
+    let custom = own(backend, agent);
+    let (program, args) = match custom.command.split_first() {
+        Some((first, rest)) => (first.as_str(), rest),
+        None => (default_program, [].as_slice()),
+    };
+    let mut cmd = programs::command(program);
+    cmd.args(args);
+    cmd.envs(
+        custom
+            .env
+            .iter()
+            .filter_map(|(name, value)| Some((name, value.as_str()?))),
+    );
+    cmd
+}
+
 /// The agents that can be started, but not those the user switched off.
 fn agents(backend: &Backend, enabled_only: bool) -> Vec<Value> {
     let settings = backend.preferences.settings();
@@ -50,14 +134,7 @@ fn agents(backend: &Backend, enabled_only: bool) -> Vec<Value> {
         .cloned()
         .unwrap_or_default();
     let own = &settings["agentCmdOverrides"];
-    let is_there = |command: &str| {
-        let program = command.split_whitespace().next().unwrap_or_default();
-        if program.contains('/') {
-            expand(program, &backend.home).exists()
-        } else {
-            programs::find(program).is_some()
-        }
-    };
+    let is_there = |command: &str| resolve_command_token(command, &backend.home).is_some();
     let names = |list: &Value| -> Vec<String> {
         let list = list.as_array().into_iter().flatten();
         list.filter_map(|it| it.as_str().map(Into::into)).collect()
@@ -111,9 +188,17 @@ fn check() -> Value {
 // ---- our own command ----
 
 fn launcher(backend: &Backend) -> PathBuf {
-    wrappers::folder(&backend.data).join("gugugaga")
+    #[cfg(windows)]
+    {
+        wrappers::folder(&backend.data).join("gugugaga.cmd")
+    }
+    #[cfg(not(windows))]
+    {
+        wrappers::folder(&backend.data).join("gugugaga")
+    }
 }
 
+#[cfg(not(windows))]
 fn command_status(backend: &Backend) -> Value {
     let launcher = launcher(backend);
     let target = std::fs::read_link(COMMAND).ok();
@@ -129,7 +214,7 @@ fn command_status(backend: &Backend) -> Value {
         _ => format!("Register {COMMAND} to use GuguGaga from the terminal."),
     };
     json!({
-        "platform": "darwin",
+        "platform": crate::platform::PLATFORM,
         "commandName": "gugugaga",
         "commandPath": COMMAND,
         "pathDirectory": "/usr/local/bin",
@@ -145,6 +230,7 @@ fn command_status(backend: &Backend) -> Value {
 }
 
 /// Runs a shell line, and asks the user for their password when the folder belongs to root.
+#[cfg(not(windows))]
 fn as_owner(line: &str) -> Result<(), String> {
     let run = |program: &str, arguments: &[&str]| {
         let output = Command::new(program)
@@ -168,6 +254,7 @@ fn as_owner(line: &str) -> Result<(), String> {
     run("/usr/bin/osascript", &["-e", &script])
 }
 
+#[cfg(not(windows))]
 fn change_command(backend: &Backend, install: bool) -> Answer {
     if command_status(backend)["state"] == "conflict" {
         return Err(format!("Another program is at {COMMAND}. Remove it first."));
@@ -179,6 +266,195 @@ fn change_command(backend: &Backend, install: bool) -> Answer {
         format!("rm -f {COMMAND}")
     };
     as_owner(&line)?;
+    Ok(command_status(backend))
+}
+
+#[cfg(windows)]
+fn read_user_path() -> String {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
+    let value_name: Vec<u16> = "Path\0".encode_utf16().collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: valid HKCU subkey query.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut key,
+        )
+    } != 0
+        || key.is_null()
+    {
+        return String::new();
+    }
+    let mut bytes = 0u32;
+    // SAFETY: querying required buffer size for `Path`.
+    let q = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut bytes,
+        )
+    };
+    let mut result = String::new();
+    if q == 0 && bytes > 0 {
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        // SAFETY: `buf` has enough space for `bytes`.
+        let r = unsafe {
+            RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        if r == 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            result = String::from_utf16_lossy(&buf[..len]);
+        }
+    }
+    // SAFETY: closing opened registry handle.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn write_user_path(value: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_EXPAND_SZ,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
+    let value_name: Vec<u16> = "Path\0".encode_utf16().collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: opening user Environment registry key for writing.
+    let open = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &raw mut key,
+        )
+    };
+    if open != 0 || key.is_null() {
+        return Err(format!("Cannot open HKCU\\Environment (error {open})"));
+    }
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and byte length matches `REG_EXPAND_SZ`.
+    let set = unsafe {
+        RegSetValueExW(
+            key,
+            value_name.as_ptr(),
+            0,
+            REG_EXPAND_SZ,
+            wide.as_ptr().cast(),
+            (wide.len() * 2) as u32,
+        )
+    };
+    // SAFETY: closing registry handle.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if set != 0 {
+        return Err(format!(
+            "Cannot update HKCU\\Environment\\Path (error {set})"
+        ));
+    }
+    let env_name: Vec<u16> = "Environment\0".encode_utf16().collect();
+    // SAFETY: broadcasting WM_SETTINGCHANGE to notify Explorer/new terminals.
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env_name.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            2000,
+            std::ptr::null_mut(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn command_status(backend: &Backend) -> Value {
+    let dir = wrappers::folder(&backend.data);
+    let launcher = launcher(backend);
+    let dir_str = dir.to_string_lossy().into_owned();
+    let dir_norm = dir_str.trim_end_matches(['\\', '/']).to_lowercase();
+    let user_path = read_user_path();
+    let in_path = user_path.split(';').any(|part| {
+        part.trim()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(&dir_norm)
+    });
+    let state = if in_path && launcher.is_file() {
+        "installed"
+    } else {
+        "not_installed"
+    };
+    let detail = if state == "installed" {
+        format!("{} is on your user PATH.", launcher.display())
+    } else {
+        format!(
+            "Add {} to your user PATH to use `gugugaga` from any terminal.",
+            dir_str
+        )
+    };
+    json!({
+        "platform": crate::platform::PLATFORM,
+        "commandName": "gugugaga",
+        "commandPath": launcher,
+        "pathDirectory": dir_str,
+        "pathConfigured": in_path,
+        "launcherPath": launcher,
+        "installMethod": "path",
+        "supported": true,
+        "state": state,
+        "currentTarget": if state == "installed" { json!(launcher) } else { Value::Null },
+        "unsupportedReason": null,
+        "detail": detail,
+    })
+}
+
+#[cfg(windows)]
+fn change_command(backend: &Backend, install: bool) -> Answer {
+    let dir = wrappers::folder(&backend.data);
+    let dir_str = dir.to_string_lossy().into_owned();
+    let dir_norm = dir_str.trim_end_matches(['\\', '/']).to_lowercase();
+    if install {
+        let _ = wrappers::write(&backend.data);
+    }
+    let current = read_user_path();
+    let mut parts: Vec<String> = current
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            !s.trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(&dir_norm)
+        })
+        .map(str::to_owned)
+        .collect();
+    if install {
+        parts.push(dir_str);
+    }
+    write_user_path(&parts.join(";"))?;
     Ok(command_status(backend))
 }
 
@@ -220,5 +496,31 @@ mod tests {
             .all(|it| it["commands"][0].is_string() && it["process"].is_string()));
         assert_eq!(super::agent_of("cursor-agent").as_deref(), Some("cursor"));
         assert_eq!(super::agent_of("vim"), None);
+    }
+
+    #[test]
+    fn resolves_quoted_and_tilde_command_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "gugugaga-installed-test-{}",
+            super::super::new_id()
+        ));
+        let spaced = root.join("my tools");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let bin = spaced.join("custom-agent");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        let quoted = format!("\"{}\" --flag", bin.display());
+        assert_eq!(
+            super::resolve_command_token(&quoted, &root),
+            Some(bin.clone())
+        );
+        assert_eq!(
+            super::resolve_command_token("~/my tools/custom-agent", &root),
+            None
+        );
+        assert_eq!(
+            super::resolve_command_token("\"~/my tools/custom-agent\" --x", &root),
+            Some(bin)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

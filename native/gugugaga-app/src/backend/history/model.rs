@@ -410,9 +410,22 @@ pub fn encode_claude_project_path(path: &str) -> String {
 
 pub fn norm_path(path: &str) -> String {
     let trimmed = path.trim();
+    #[cfg(windows)]
+    let trimmed = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
     if trimmed == "/" {
-        "/".into()
-    } else {
+        return "/".into();
+    }
+    #[cfg(windows)]
+    {
+        let normalized = trimmed.replace('\\', "/");
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' && normalized.ends_with('/') {
+            normalized
+        } else {
+            normalized.trim_end_matches('/').to_owned()
+        }
+    }
+    #[cfg(not(windows))]
+    {
         trimmed.trim_end_matches('/').to_owned()
     }
 }
@@ -432,6 +445,7 @@ pub fn path_variants(path: &str) -> Vec<String> {
     if let Ok(real) = std::fs::canonicalize(&base) {
         push(norm_path(&real.to_string_lossy()));
     }
+    #[cfg(not(windows))]
     for (link, real) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
         if base == link || base.starts_with(&format!("{link}/")) {
             push(format!("{real}{}", &base[link.len()..]));
@@ -455,16 +469,34 @@ pub fn matches_scope(cwd: &str, scopes: &[String]) -> bool {
     let cwd_vars = path_variants(cwd);
     for scope in scopes {
         for sv in path_variants(scope) {
-            let prefix = if sv == "/" {
-                "/".to_owned()
-            } else {
-                format!("{sv}/")
-            };
-            if cwd_vars
-                .iter()
-                .any(|cv| cv == &sv || cv.starts_with(&prefix))
+            #[cfg(windows)]
             {
-                return true;
+                let sv_low = sv.to_lowercase();
+                let prefix = if sv_low.ends_with('/') {
+                    sv_low.clone()
+                } else {
+                    format!("{sv_low}/")
+                };
+                if cwd_vars.iter().any(|cv| {
+                    let cv_low = cv.to_lowercase();
+                    cv_low == sv_low || cv_low.starts_with(&prefix)
+                }) {
+                    return true;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let prefix = if sv == "/" {
+                    "/".to_owned()
+                } else {
+                    format!("{sv}/")
+                };
+                if cwd_vars
+                    .iter()
+                    .any(|cv| cv == &sv || cv.starts_with(&prefix))
+                {
+                    return true;
+                }
             }
         }
     }

@@ -82,6 +82,13 @@ impl Runtime {
         });
         let mut status = status.clone();
         status["runtimeId"] = json!(self.id());
+        status["hostPlatform"] = json!(crate::platform::PLATFORM);
+        #[cfg(windows)]
+        if let Ok(name) = std::env::var("COMPUTERNAME") {
+            if !name.trim().is_empty() {
+                status["machineName"] = json!(name.trim());
+            }
+        }
         status
     }
 }

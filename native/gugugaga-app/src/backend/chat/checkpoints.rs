@@ -49,7 +49,10 @@ fn run_git_env(
     extra_env: &[(&str, &str)],
     reads: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut cmd = git_command(cwd, args, reads);
+    let mut full_args = Vec::with_capacity(args.len() + 4);
+    full_args.extend(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]);
+    full_args.extend_from_slice(args);
+    let mut cmd = git_command(cwd, &full_args, reads);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_AUTHOR_NAME", "GuguGaga")
         .env("GIT_AUTHOR_EMAIL", "checkpoint@gugugaga.local")
@@ -88,11 +91,9 @@ fn resolve_repo(folder: &Path) -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     let repo_root = PathBuf::from(&root_str);
-    if repo_root == Path::new("/") {
-        return None;
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_path = PathBuf::from(home);
+    repo_root.parent()?;
+    let home_path = crate::platform::home_dir();
+    if !home_path.as_os_str().is_empty() {
         if repo_root == home_path {
             return None;
         }
@@ -389,12 +390,31 @@ pub fn restore_to_tree(
     }
     git_with_input(
         repo_root,
-        ["apply", "--check", "--whitespace=nowarn"],
+        [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.safecrlf=false",
+            "apply",
+            "--check",
+            "--whitespace=nowarn",
+        ],
         &patch,
     )
     .map_err(|err| format!("无法恢复工作区文件：{}", err.message))?;
-    git_with_input(repo_root, ["apply", "--whitespace=nowarn"], &patch)
-        .map_err(|err| format!("无法恢复工作区文件：{}", err.message))?;
+    git_with_input(
+        repo_root,
+        [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.safecrlf=false",
+            "apply",
+            "--whitespace=nowarn",
+        ],
+        &patch,
+    )
+    .map_err(|err| format!("无法恢复工作区文件：{}", err.message))?;
     Ok(true)
 }
 
@@ -426,15 +446,36 @@ pub fn revert_turn_patch(
     }
     if git_with_input(
         repo_root,
-        ["apply", "-R", "--check", "--whitespace=nowarn"],
+        [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.safecrlf=false",
+            "apply",
+            "-R",
+            "--check",
+            "--whitespace=nowarn",
+        ],
         &patch,
     )
     .is_err()
     {
         return Err("后续改动与该轮重叠，无法单独逆向撤销该轮文件改动".into());
     }
-    git_with_input(repo_root, ["apply", "-R", "--whitespace=nowarn"], &patch)
-        .map_err(|err| format!("撤销该轮文件改动失败：{}", err.message))?;
+    git_with_input(
+        repo_root,
+        [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.safecrlf=false",
+            "apply",
+            "-R",
+            "--whitespace=nowarn",
+        ],
+        &patch,
+    )
+    .map_err(|err| format!("撤销该轮文件改动失败：{}", err.message))?;
     Ok(true)
 }
 

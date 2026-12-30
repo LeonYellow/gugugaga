@@ -7,11 +7,11 @@ use gugugaga_kit::element::*;
 use gugugaga_kit::grammar::is_word;
 use gugugaga_kit::theme::{Rgb, Rgba, Theme};
 use gugugaga_kit::thumb::Thumb;
-use objc2_foundation::NSString;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::model::Project;
@@ -80,9 +80,8 @@ const FILLERS: [&str; 18] = [
 ];
 
 fn whole(name: &str) -> String {
-    // The system keeps names with accents apart from their letters.
-    let name = NSString::from_str(name);
-    name.precomposedStringWithCanonicalMapping().to_string()
+    // Normalize decomposed accents to NFC so initials and word splitting match across platforms.
+    name.nfc().collect()
 }
 
 /// `myApp2` is made of `my`, `App` and `2`.

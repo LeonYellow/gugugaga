@@ -2,7 +2,6 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -259,18 +258,19 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             let supported = status != "unsupported";
             Ok(json!({
                 "supported": supported,
-                "platform": "darwin",
+                "platform": crate::platform::PLATFORM,
                 "requested": supported && status != "not-determined",
                 "authorizationStatus": status,
             }))
         }),
         "notifications:probeDelivery" => Reply::ok(json!({ "delivered": true })),
         "notifications:openSystemSettings" => Reply::later(|| {
-            let page = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
-            Command::new("/usr/bin/open")
-                .arg(page)
-                .status()
-                .map_err(|it| it.to_string())?;
+            let page = if cfg!(windows) {
+                "ms-settings:notifications"
+            } else {
+                "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+            };
+            super::shell::open(&[page])?;
             Ok(json!(true))
         }),
         "notifications:getDesktopAwayState" => Reply::ok(json!(false)),

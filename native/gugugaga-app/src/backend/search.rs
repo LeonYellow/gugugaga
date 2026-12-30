@@ -112,7 +112,14 @@ fn walk(args: &Value, ignored_too: bool) -> Result<WalkBuilder, String> {
 
 fn relative(root: &str, path: &Path) -> String {
     let inside = path.strip_prefix(root).unwrap_or(path);
-    inside.to_string_lossy().into_owned()
+    #[cfg(windows)]
+    {
+        inside.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        inside.to_string_lossy().into_owned()
+    }
 }
 
 /// The files of a folder, by their path in it.

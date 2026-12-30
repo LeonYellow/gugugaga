@@ -2,21 +2,21 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{BufReader, Error, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::frame::Frame;
 use super::program::{Activity, Turn};
-use super::pty::{self, Size};
+use super::pty::{self, Master, Process, Size};
 use super::screen::{Ask, Fact, Screen, FOREGROUND};
 use crate::host::lock;
+use crate::platform::{LocalListener, LocalStream};
 
 /// With no terminal and no app left there is nothing to stay for.
 const IDLE: Duration = Duration::from_secs(20);
@@ -51,7 +51,7 @@ struct Terminal {
     /// Tells apart two terminals that had the same id.
     incarnation: String,
     process: i32,
-    master: File,
+    master: Master,
     keys: Sender<Vec<u8>>,
     state: Mutex<State>,
     /// Told when the app has read more, or has gone.
@@ -79,6 +79,7 @@ struct State {
 /// Runs until nobody needs it.
 pub fn run(socket: &Path) -> Result<(), Error> {
     // Signals meant for the app that started this must not end the terminals.
+    #[cfg(unix)]
     // SAFETY: neither call touches memory; failing is harmless.
     unsafe {
         libc::setsid();
@@ -86,11 +87,12 @@ pub fn run(socket: &Path) -> Result<(), Error> {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
     }
     // A socket somebody still answers belongs to them.
-    if UnixStream::connect(socket).is_ok() {
+    if LocalStream::connect(socket).is_ok() {
         return Ok(());
     }
     let _ = std::fs::remove_file(socket);
-    let listener = UnixListener::bind(socket)?;
+    let listener = LocalListener::bind(socket)?;
+    #[cfg(unix)]
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     let host = Arc::new(Host {
         terminals: Mutex::default(),
@@ -122,7 +124,7 @@ pub fn run(socket: &Path) -> Result<(), Error> {
 }
 
 impl Host {
-    fn serve(self: Arc<Self>, stream: UnixStream) {
+    fn serve(self: Arc<Self>, stream: LocalStream) {
         let Ok(mut writer) = stream.try_clone() else {
             return;
         };
@@ -303,10 +305,11 @@ impl Host {
             }
             "signal" => {
                 let terminal = self.terminal(message)?;
-                let number = pty::signal_number(message["signal"].as_str().unwrap_or_default())
-                    .ok_or("Unknown signal")?;
-                let group = pty::foreground(&terminal.master).unwrap_or(terminal.process);
-                pty::signal(-group, number);
+                pty::send_signal(
+                    &terminal.master,
+                    terminal.process,
+                    message["signal"].as_str().unwrap_or_default(),
+                )?;
                 Ok(Value::Null)
             }
             "process" => Ok(self.terminal(message)?.processes()),
@@ -343,8 +346,8 @@ impl Host {
         let size = size(message);
         let pty = pty::spawn(command, size)?;
         let (keys, typed) = channel::<Vec<u8>>();
-        let mut writer = pty.master.try_clone()?;
-        let mut reader = pty.master.try_clone()?;
+        let mut writer = pty.master.writer()?;
+        let mut reader = pty.master.reader()?;
         let lines = message["history"].as_u64().unwrap_or(5000) as usize;
         let mut screen = Screen::new(size.columns.into(), size.rows.into(), lines);
         if let Some(earlier) = message["earlier"].as_str() {
@@ -353,7 +356,7 @@ impl Host {
         let terminal = Arc::new(Terminal {
             id: text("terminal"),
             incarnation: text("incarnation"),
-            process: pty.child.id() as i32,
+            process: pty.child.id(),
             master: pty.master,
             keys,
             state: Mutex::new(State {
@@ -512,8 +515,8 @@ impl Host {
         })
     }
 
-    fn wait(&self, terminal: &Terminal, mut child: Child) {
-        let code = child.wait().map_or(-1, pty::exit_code);
+    fn wait(&self, terminal: &Terminal, mut child: Process) {
+        let code = child.wait();
         // What it printed last may still be on its way.
         std::thread::sleep(Duration::from_millis(60));
         let mut terminals = lock(&self.terminals);
@@ -650,10 +653,11 @@ impl Terminal {
     /// Types a command once the shell reads keys itself. Before that the terminal would show it
     /// too, and the prompt a second time.
     fn type_in(&self, command: String) {
-        let (keys, master) = (self.keys.clone(), self.master.try_clone());
+        let keys = self.keys.clone();
+        let probe = self.master.try_clone_probe();
         std::thread::spawn(move || {
             let asked = Instant::now();
-            while asked.elapsed() < PATIENCE && !master.as_ref().is_ok_and(pty::reads_keys) {
+            while asked.elapsed() < PATIENCE && !probe.as_ref().is_ok_and(pty::reads_keys_probe) {
                 std::thread::sleep(Duration::from_millis(4));
             }
             let _ = keys.send(format!("{command}\r").into_bytes());
@@ -673,19 +677,7 @@ impl Terminal {
 
     /// Asks everything in the terminal to end, and insists after a while.
     fn stop(&self) {
-        let shell = self.process;
-        let group = pty::foreground(&self.master);
-        for target in group.into_iter().chain([shell]) {
-            pty::signal(-target, libc::SIGHUP);
-            pty::signal(-target, libc::SIGCONT);
-        }
-        std::thread::spawn(move || {
-            std::thread::sleep(PATIENCE);
-            // Its session is gone once the shell is, and then nothing is left to insist on.
-            for target in group.into_iter().chain([shell]) {
-                pty::signal(-target, libc::SIGKILL);
-            }
-        });
+        pty::stop_terminal(&self.master, self.process, PATIENCE);
     }
 }
 

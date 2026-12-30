@@ -187,17 +187,12 @@ pub fn format_reset_clock(resets_at_ms: i64, now: i64) -> String {
     }
 }
 
-#[cfg(unix)]
 fn local_parts(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
-    let secs = ms.div_euclid(1000) as libc::time_t;
-    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-    // SAFETY: `secs` and `tm` are valid pointers for the duration of the call; `localtime_r` is thread-safe.
-    let ptr = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
-    if ptr.is_null() {
+    let secs = ms.div_euclid(1000);
+    let tm = crate::platform::local_time(secs);
+    if tm.tm_year == 0 && tm.tm_mday == 0 {
         return utc_parts(ms);
     }
-    // SAFETY: `localtime_r` returned non-null, so `tm` is fully initialized.
-    let tm = unsafe { tm.assume_init() };
     (
         tm.tm_year + 1900,
         (tm.tm_mon + 1).max(1) as u32,
@@ -206,11 +201,6 @@ fn local_parts(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
         tm.tm_min.clamp(0, 59) as u32,
         tm.tm_wday.clamp(0, 6) as u32,
     )
-}
-
-#[cfg(not(unix))]
-fn local_parts(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
-    utc_parts(ms)
 }
 
 fn utc_parts(ms: i64) -> (i32, u32, u32, u32, u32, u32) {

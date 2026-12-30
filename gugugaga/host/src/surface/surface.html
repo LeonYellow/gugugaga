@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>GuguGaga</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      html,
+      body,
+      #root {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0a0a0a;
+        color: #f0f0f0;
+        font-family:
+          'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', system-ui,
+          -apple-system, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+        -webkit-user-select: none;
+        cursor: default;
+      }
+      #root {
+        position: relative;
+        transform-origin: 0 0;
+      }
+      .ts-node {
+        position: relative;
+        min-width: 0;
+        min-height: 0;
+      }
+      .ts-label {
+        display: block;
+        white-space: pre-wrap;
+        word-break: break-word;
+        line-height: 1.38;
+        pointer-events: none;
+      }
+      .ts-label.one-line {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .ts-label.clamp {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .ts-rich {
+        display: block;
+        user-select: text;
+        -webkit-user-select: text;
+        outline: none;
+        cursor: text;
+        min-width: 0;
+        width: 100%;
+      }
+      .ts-rich-p {
+        position: relative;
+        margin: 0;
+        word-break: break-word;
+        white-space: pre-wrap;
+      }
+      .ts-rich-p.nowrap {
+        white-space: pre;
+        overflow-x: auto;
+      }
+      .ts-rich-link {
+        cursor: pointer;
+        text-decoration: none;
+      }
+      .ts-rich-link:hover {
+        text-decoration: underline;
+      }
+      .ts-rich-margin {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        display: flex;
+        align-items: baseline;
+        user-select: none;
+        pointer-events: auto;
+      }
+      .ts-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        pointer-events: none;
+      }
+      .ts-icon svg,
+      .ts-icon img {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      .ts-pic {
+        display: block;
+        object-fit: contain;
+        pointer-events: none;
+      }
+      .ts-field,
+      .ts-area {
+        width: 100%;
+        background: transparent;
+        border: none;
+        outline: none;
+        resize: none;
+        font: inherit;
+        color: inherit;
+        padding: 0;
+        margin: 0;
+        user-select: text;
+        -webkit-user-select: text;
+      }
+      .ts-area {
+        overflow-y: auto;
+        line-height: 1.45;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .ts-field::placeholder,
+      .ts-area::placeholder {
+        color: var(--ph, rgba(160, 160, 160, 0.65));
+      }
+      .ts-switch {
+        position: relative;
+        width: 34px;
+        height: 20px;
+        border-radius: 10px;
+        background: rgba(140, 140, 150, 0.35);
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 0.14s ease;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      .ts-switch.on {
+        background: #3b82f6;
+      }
+      .ts-switch.dis {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .ts-switch::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+        transition: transform 0.14s ease;
+      }
+      .ts-switch.on::after {
+        transform: translateX(14px);
+      }
+      .ts-spinner {
+        border: 2px solid rgba(160, 160, 170, 0.28);
+        border-top-color: currentColor;
+        border-radius: 50%;
+        animation: ts-spin 0.75s linear infinite;
+        flex-shrink: 0;
+      }
+      @keyframes ts-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .ts-scroll {
+        overflow-y: auto;
+        overflow-x: hidden;
+      }
+      .ts-list {
+        position: relative;
+        overflow-y: auto;
+        overflow-x: hidden;
+      }
+      .ts-list-canvas {
+        position: relative;
+        width: 100%;
+      }
+      .ts-list-row {
+        position: absolute;
+        left: 0;
+        right: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      /* Thin custom scrollbars */
+      ::-webkit-scrollbar {
+        width: 7px;
+        height: 7px;
+      }
+      ::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: rgba(150, 150, 160, 0.28);
+        border-radius: 4px;
+      }
+      ::-webkit-scrollbar-thumb:hover {
+        background: rgba(150, 150, 160, 0.48);
+      }
+      /* Context Menu Overlay */
+      #ts-menu-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 99990;
+        display: none;
+      }
+      .ts-menu {
+        position: fixed;
+        z-index: 99995;
+        min-width: 186px;
+        max-width: 340px;
+        max-height: 75vh;
+        overflow-y: auto;
+        padding: 5px;
+        border-radius: 9px;
+        background: #1e1e22;
+        color: #f0f0f2;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow:
+          0 12px 32px rgba(0, 0, 0, 0.55),
+          0 2px 6px rgba(0, 0, 0, 0.3);
+        font-size: 12.5px;
+        line-height: 1.35;
+      }
+      .ts-menu-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 9px;
+        border-radius: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .ts-menu-item:hover:not(.dis),
+      .ts-menu-item.hi {
+        background: rgba(96, 165, 250, 0.22);
+      }
+      .ts-menu-item.dis {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .ts-menu-check {
+        width: 14px;
+        text-align: center;
+        font-size: 11px;
+        flex-shrink: 0;
+      }
+      .ts-menu-body {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .ts-menu-title {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .ts-menu-about {
+        font-size: 11px;
+        opacity: 0.62;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        margin-top: 1px;
+      }
+      .ts-menu-sc {
+        font-size: 11px;
+        opacity: 0.55;
+        margin-left: 12px;
+        flex-shrink: 0;
+      }
+      .ts-menu-line {
+        height: 1px;
+        background: rgba(255, 255, 255, 0.1);
+        margin: 4px 6px;
+      }
+      .ts-menu-head {
+        padding: 4px 10px 2px;
+        font-size: 11px;
+        font-weight: 600;
+        opacity: 0.55;
+      }
+      /* Native Terminal Canvas Host */
+      .ts-terminal {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        outline: none;
+      }
+      .ts-terminal canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      .ts-ime-sink {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 2px;
+        height: 18px;
+        opacity: 0;
+        border: 0;
+        padding: 0;
+        margin: 0;
+        resize: none;
+        pointer-events: none;
+        background: transparent;
+        color: transparent;
+        caret-color: transparent;
+      }
+      /* Native Code Editor Host */
+      .ts-editor {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        outline: none;
+        display: flex;
+        flex-direction: column;
+      }
+      .ts-ed-sticky {
+        position: sticky;
+        top: 0;
+        z-index: 4;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        font-family: 'Cascadia Mono', Consolas, monospace;
+      }
+      .ts-ed-scroll {
+        position: relative;
+        flex: 1;
+        overflow: auto;
+        font-family: 'Cascadia Mono', Consolas, monospace;
+      }
+      .ts-ed-content {
+        position: relative;
+        min-width: 100%;
+      }
+      .ts-ed-row {
+        position: absolute;
+        left: 0;
+        right: 0;
+        display: flex;
+        align-items: stretch;
+        white-space: pre;
+      }
+      .ts-ed-gutter {
+        flex-shrink: 0;
+        text-align: right;
+        padding: 0 10px 0 8px;
+        user-select: none;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 3px;
+      }
+      .ts-ed-mark {
+        width: 3px;
+        height: 100%;
+        flex-shrink: 0;
+      }
+      .ts-ed-code {
+        position: relative;
+        flex: 1;
+        padding-left: 6px;
+        white-space: pre;
+        cursor: text;
+      }
+      .ts-ed-code.wrap {
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .ts-ed-caret {
+        position: absolute;
+        top: 1px;
+        bottom: 1px;
+        width: 1.5px;
+        pointer-events: none;
+        animation: ts-blink 1.05s steps(1) infinite;
+      }
+      @keyframes ts-blink {
+        50% {
+          opacity: 0;
+        }
+      }
+      .ts-ed-zone {
+        position: absolute;
+        left: 0;
+        right: 12px;
+        z-index: 3;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <div id="ts-menu-backdrop"></div>
+    <script src="surface.js"></script>
+  </body>
+</html>

@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 pub use textgen::split_shell_words;
 
-use super::programs::{command, git, git_command};
+use super::programs::{git, git_command};
 use super::{finish, new_id, now, Answer, Backend, Call, Document, Reply};
 
 pub use rename::maybe_auto_rename_branch;
@@ -241,7 +241,7 @@ impl Projects {
         } else if !short.is_empty() {
             short
         } else {
-            checkout.path.rsplit('/').next().unwrap_or_default()
+            checkout.path.rsplit(['/', '\\']).next().unwrap_or_default()
         };
         let ours = main || details["createdAt"].is_number() || details["imported"] == true;
         let all_guard = self.all.read();
@@ -674,7 +674,7 @@ fn answer_repos(backend: &Backend, call: &Call) -> Option<Reply> {
         }
         "repos:cloneAbort" => {
             if let Some(pid) = *crate::host::lock(&projects.cloning) {
-                let _ = command("kill").arg(pid.to_string()).status();
+                crate::platform::kill_tree(pid, false);
             }
             return Reply::done();
         }
@@ -772,7 +772,7 @@ fn clone(backend: &Backend, window: u32, args: &Value) -> Answer {
     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     let mut cmd_args = vec!["clone", "--progress", "--", url];
     let custom_name = args["folderName"].as_str().filter(|s| !s.trim().is_empty());
-    if custom_name.is_some_and(|it| it.contains('/') || it.starts_with(['.', '-'])) {
+    if custom_name.is_some_and(|it| it.contains(['/', '\\']) || it.starts_with(['.', '-'])) {
         return Err("The folder name cannot contain slashes, or begin with a dot or a dash".into());
     }
     if let Some(n) = custom_name {
@@ -818,7 +818,11 @@ fn clone(backend: &Backend, window: u32, args: &Value) -> Answer {
 
 /// Canonicalizes path-like selectors (`/…`, `~/…`, `./…`) so symlinks such as `/tmp` -> `/private/tmp` match stored canonical paths.
 fn canonical_selector_path(text: &str, home: &Path) -> Option<PathBuf> {
-    if !text.starts_with('/') && !text.starts_with('~') && !text.starts_with('.') {
+    if !Path::new(text).is_absolute()
+        && !text.starts_with('/')
+        && !text.starts_with('~')
+        && !text.starts_with('.')
+    {
         return None;
     }
     let expanded = expand(text, home);
@@ -859,7 +863,7 @@ mod tests {
         let real_dir = root.join("real/demo-repo");
         let link_parent = root.join("linked");
         std::fs::create_dir_all(&real_dir).unwrap();
-        std::os::unix::fs::symlink(root.join("real"), &link_parent).unwrap();
+        crate::platform::symlink(&root.join("real"), &link_parent).unwrap();
         let via_link = link_parent.join("demo-repo");
 
         let projects = Projects::open(&root.join("state"), &root);

@@ -2,7 +2,7 @@
 
 # GuguGaga
 
-GuguGaga is a pure Rust + native macOS AppKit AI development environment (no Electron) structured as a Cargo workspace (`native/Cargo.toml`). `native/gugugaga-core/` holds pure-Rust core logic (`#![forbid(unsafe_code)]`: document buffer, LSP codec, symbols, pricing, wire). `native/gugugaga-kit/` provides declarative AppKit controls, TextKit 1 editor core, terminal view, and TextMate grammar engine (low-level `unsafe` stays here). `native/gugugaga-app/` contains the native desktop UI (`src/desk/`, `#![deny(unsafe_code)]`), standalone PTY terminal host, CLI (`gugugaga`), and local backend (`src/backend/`). `gugugaga/host/` only builds offline viewer assets (Mermaid/KaTeX/PDF/Media).
+GuguGaga is a pure Rust native AI development environment for macOS (AppKit) and Windows x64 (WebView2 surface + ConPTY), structured as a Cargo workspace (`native/Cargo.toml`, zero Electron). `native/gugugaga-core/` holds pure-Rust core logic (`#![forbid(unsafe_code)]`: document buffer, LSP codec, symbols, pricing, wire). `native/gugugaga-kit/` provides the declarative native UI kit (macOS AppKit / TextKit 1 and Windows WebView2 surface), terminal view, and TextMate grammar engine (low-level `unsafe` stays here). `native/gugugaga-app/` contains the desktop UI (`src/desk/`, `#![deny(unsafe_code)]`), standalone PTY/ConPTY terminal host, CLI (`gugugaga`), and local backend (`src/backend/`). `gugugaga/host/` builds the Windows WebView2 surface script (`surface.html`/`surface.js`) and offline viewer assets (Mermaid/KaTeX/PDF/Media).
 
 ## Start & Finish
 
@@ -14,18 +14,18 @@ GuguGaga is a pure Rust + native macOS AppKit AI development environment (no Ele
 
 Use `node gugugaga/gugugaga.mjs <command>`. `setup` installs pinned Node/pnpm inside `.git/gugugaga-tools`; do not modify system versions or call system `pnpm` directly.
 
-| Command                               | Purpose                                                     |
-| ------------------------------------- | ----------------------------------------------------------- |
-| `setup`                               | Install pinned Node/pnpm and viewer dependencies            |
-| `build [--quick]`                     | Build offline viewer assets and native Rust binary          |
-| `shot out.png [--do=<step>] [--tree]` | Hidden launch with temp profile, capture screenshot, exit   |
-| `smoke` / `memory`                    | Run hidden end-to-end smoke flows or verify memory budgets  |
-| `check`                               | Pre-commit checks (harness, `oxfmt`, `oxlint`, `cargo fmt`) |
-| `exec <cmd>`                          | Run any command with the pinned toolchain                   |
-| `dev`                                 | Build and launch a visible window (only when asked by user) |
-| `pack`                                | Package `dist/咕咕嘎嘎.app` and verify hidden startup       |
-| `harness`                             | Regenerate AI tool pointer files (`CLAUDE.md`, `GEMINI.md`) |
-| `doctor`                              | Inspect local environment                                   |
+| Command                               | Purpose                                                                    |
+| ------------------------------------- | -------------------------------------------------------------------------- |
+| `setup`                               | Install pinned Node/pnpm and viewer dependencies                           |
+| `build [--quick]`                     | Build offline viewer assets and native Rust binary                         |
+| `shot out.png [--do=<step>] [--tree]` | Hidden launch with temp profile, capture screenshot, exit                  |
+| `smoke` / `memory`                    | Run hidden end-to-end smoke flows or verify memory budgets                 |
+| `check`                               | Pre-commit checks (harness, `oxfmt`, `oxlint`, `cargo fmt`)                |
+| `exec <cmd>`                          | Run any command with the pinned toolchain                                  |
+| `dev`                                 | Build and launch a visible window (only when asked by user)                |
+| `pack` / `repack` / `clean`           | Package `dist/咕咕嘎嘎.app` (macOS) or `dist/GuguGaga-win64.zip` (Windows) |
+| `harness`                             | Regenerate AI tool pointer files (`CLAUDE.md`, `GEMINI.md`)                |
+| `doctor`                              | Inspect local environment                                                  |
 
 ## Rules
 

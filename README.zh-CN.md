@@ -2,9 +2,9 @@
 
 [English](./README.md) | 简体中文
 
-**咕咕嘎嘎（GuguGaga）** 是一款使用**纯 Rust + macOS 原生 AppKit** 构建的轻量级 AI 开发环境——彻底脱离 Electron 与内置 Chromium，具备极快冷启动速度与极低内存占用。
+**咕咕嘎嘎（GuguGaga）** 是一款使用**纯 Rust** 构建的轻量级原生 AI 开发环境（macOS 原生 AppKit / Windows 原生 WebView2 Surface）——彻底脱离 Electron 与内置 Chromium，具备极快冷启动速度与极低内存占用。
 
-它将多厂商 AI 编码智能体、Git Worktree 工作区、纯 Rust TextKit 1 代码编辑器、离线文档查看器、本地 Git 工作流和独立 PTY 终端宿主整合进一个原生 macOS 应用中。
+它将多厂商 AI 编码智能体、Git Worktree 工作区、纯 Rust 代码编辑器、离线文档查看器、本地 Git 工作流和独立 PTY / ConPTY 终端宿主整合进一个原生桌面应用中，支持 **macOS 与 Windows x64**。
 
 ![GuguGaga 工作区](./docs/images/workspace.png)
 
@@ -12,7 +12,7 @@
 
 ## 核心特性
 
-- **纯 Rust 与原生 AppKit**：通过 `objc2` 直接构建在 macOS AppKit、CoreText 与 TextKit 1 之上，打包体积约 ~31 MB，内存占用极低。
+- **纯 Rust 与跨平台原生界面**：macOS 直接构建在 AppKit / CoreText / TextKit 1 之上，Windows 采用原生 WebView2 Surface + ConPTY，打包体积约 ~33 MB，内存占用极低。
 - **多厂商 AI 聊天（`⌘N`）**：
   - 兼容本机安装的 **Claude Code**、**Codex**、**OpenCode** 与 **Antigravity**。
   - 支持全局独立聊天（`⌘N`），可在输入框底部随时绑定、切换或解绑项目与本地文件夹，并支持按需自动创建 Git Worktree 隔离工作区。
@@ -32,19 +32,19 @@
 
 ## 架构概览
 
-| 路径                    | 职责                                                                                                 |
-| ----------------------- | ---------------------------------------------------------------------------------------------------- |
-| `native/gugugaga-core/` | 纯 Rust `#![forbid(unsafe_code)]` 核心库：文档缓冲区、LSP 编解码、符号索引、计价与线协议             |
-| `native/gugugaga-kit/`  | 声明式 AppKit 控件库、TextKit 1 编辑器内核、终端视图、TextMate 语法引擎、PDF/缩略图工具              |
-| `native/gugugaga-app/`  | macOS 原生主程序：桌面界面（`src/desk/`，`#![deny(unsafe_code)]`）、后端（`src/backend/`）、PTY 宿主 |
-| `gugugaga/host/`        | 离线查看器资源构建（`render.html` Mermaid/KaTeX、`pdf.html`、`media.html`）                          |
-| `resources/plugins/`    | 内置的纯数据 VS Code 默认主题与 GitHub 主题插件                                                      |
-| `gugugaga/`             | 统一命令入口（`gugugaga.mjs`）、构建打包脚本、隐藏截图与端到端冒烟测试框架                           |
+| 路径                    | 职责                                                                                                      |
+| ----------------------- | --------------------------------------------------------------------------------------------------------- |
+| `native/gugugaga-core/` | 纯 Rust `#![forbid(unsafe_code)]` 核心库：文档缓冲区、LSP 编解码、符号索引、计价与线协议                  |
+| `native/gugugaga-kit/`  | 声明式原生控件库（macOS AppKit / TextKit 1 与 Windows WebView2 Surface）、终端视图、TextMate 语法引擎     |
+| `native/gugugaga-app/`  | 原生桌面主程序：桌面界面（`src/desk/`，`#![deny(unsafe_code)]`）、后端（`src/backend/`）、PTY/ConPTY 宿主 |
+| `gugugaga/host/`        | Windows WebView2 Surface 脚本（`surface.html`/`surface.js`）与离线查看器资源（Mermaid/KaTeX/PDF/Media）   |
+| `resources/plugins/`    | 内置的纯数据 VS Code 默认主题与 GitHub 主题插件                                                           |
+| `gugugaga/`             | 统一命令入口（`gugugaga.mjs`）、构建打包脚本、隐藏截图与端到端冒烟测试框架                                |
 
 ## 环境要求
 
-- **macOS 13+**（推荐 Apple Silicon，亦支持 Intel）
-- **Xcode Command Line Tools**（`xcode-select --install`）
+- **macOS 13.4+**（推荐 Apple Silicon，亦支持 Intel）或 **Windows 10/11 x64**（需系统自带 Edge WebView2 Runtime）
+- **macOS**：Xcode Command Line Tools（`xcode-select --install`）；**Windows**：Visual Studio Build Tools（MSVC C++ 工作负载）
 - **Rust** stable 工具链（含 `rustfmt` 与 `clippy`）
 - **Node.js**（仅用于运行 `node gugugaga/gugugaga.mjs`；固定版本的 Node/pnpm 会隔离安装在 `.git/gugugaga-tools`）
 
@@ -57,10 +57,10 @@ cd gugugaga
 # 安装固定本地 Node/pnpm 工具链与查看器依赖
 node gugugaga/gugugaga.mjs setup
 
-# 构建离线查看器资源与 Rust 原生主程序
+# 构建 Surface / 离线查看器资源与 Rust 原生主程序
 node gugugaga/gugugaga.mjs build
 
-# 打包 dist/咕咕嘎嘎.app 并在后台隐藏启动验证
+# 打包 dist/咕咕嘎嘎.app（macOS）或 dist/GuguGaga-win64.zip（Windows 便携版）
 node gugugaga/gugugaga.mjs pack
 ```
 

@@ -38,7 +38,7 @@ impl Desk {
                 place: Rc::default(),
             });
             // Nothing typed now is meant for the agent.
-            self.window.makeFirstResponder(None);
+            self.window.clear_focus();
         }
     }
 

@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use super::finish::{self, Ended};
 use crate::host::lock;
 
-const SHELL_TIMEOUT: Duration = Duration::from_secs(6);
+#[cfg(not(windows))]
+const SHELL_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(windows))]
+const FAST_SHELL_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(not(windows))]
 const MARK: &str = "__GUGUGAGA_ENV__";
 
 type Environment = Arc<HashMap<String, String>>;
@@ -37,31 +41,440 @@ fn read() -> (HashMap<String, String>, bool) {
         // What this app was started with is its own business.
         .filter(|(name, _)| !name.starts_with("GUGUGAGA_"))
         .collect();
-    let shell = login_shell();
-    let answered = shell.is_some();
-    match shell {
-        Some(shell) => all.extend(shell),
-        None => {
-            let path = all.entry("PATH".into()).or_default();
-            for folder in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-                if !path.split(':').any(|it| it == folder) {
-                    path.push(':');
-                    path.push_str(folder);
+    #[cfg(windows)]
+    {
+        // Normalize Windows `Path` key to `PATH` so all callers looking up `PATH` find it.
+        if !all.contains_key("PATH") {
+            let path_key = all.keys().find(|k| k.eq_ignore_ascii_case("PATH")).cloned();
+            if let Some(k) = path_key {
+                if let Some(v) = all.remove(&k) {
+                    all.insert("PATH".into(), v);
                 }
             }
         }
+        let home = home_from_env(&all);
+        let merged = merge_windows_path(
+            all.get("PATH").map(String::as_str).unwrap_or_default(),
+            &home,
+            &all,
+        );
+        all.insert("PATH".into(), merged);
+        return (all, true);
     }
-    (all, answered)
+    #[cfg(not(windows))]
+    {
+        let shell = login_shell();
+        let answered = shell.is_some();
+        if let Some(shell) = shell {
+            all.extend(shell);
+        }
+        let home = home_from_env(&all);
+        let raw_path = all.get("PATH").map(String::as_str).unwrap_or_default();
+        let merged = merge_unix_path(raw_path, &home);
+        all.insert("PATH".into(), merged);
+        (all, answered)
+    }
+}
+
+fn home_from_env(env: &HashMap<String, String>) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let get_ci = |key: &str| {
+            env.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        get_ci("USERPROFILE")
+            .or_else(|| get_ci("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::platform::home_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        env.get("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::platform::home_dir)
+    }
+}
+
+/// Parses a `vX.Y.Z` node version folder name so the newest installed version wins.
+fn semver_key(name: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = name.trim_start_matches('v');
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|s| s.split('-').next()?.parse().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+#[cfg(not(windows))]
+fn expand_tilde_dir(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+#[cfg(not(windows))]
+fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let versions_root = home.join(".nvm/versions/node");
+    let Ok(entries) = std::fs::read_dir(&versions_root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            let bin = e.path().join("bin");
+            bin.is_dir().then_some((name, bin))
+        })
+        .collect();
+    found.sort_by(|a, b| semver_key(&b.0).cmp(&semver_key(&a.0)).then(b.0.cmp(&a.0)));
+    // Put `.nvm/alias/default` match first when present.
+    if let Ok(default_raw) = std::fs::read_to_string(home.join(".nvm/alias/default")) {
+        let wanted = default_raw.trim().trim_start_matches('v');
+        if !wanted.is_empty() {
+            if let Some(pos) = found.iter().position(|(name, _)| {
+                let n = name.trim_start_matches('v');
+                n == wanted || n.starts_with(&format!("{wanted}."))
+            }) {
+                let picked = found.remove(pos);
+                found.insert(0, picked);
+            }
+        }
+    }
+    found.into_iter().map(|(_, bin)| bin).collect()
+}
+
+#[cfg(not(windows))]
+fn fnm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in [
+        home.join("Library/Application Support/fnm/node-versions"),
+        home.join(".local/share/fnm/node-versions"),
+        home.join(".fnm/node-versions"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut vers: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                let bin = e.path().join("installation/bin");
+                bin.is_dir().then_some((name, bin))
+            })
+            .collect();
+        vers.sort_by(|a, b| semver_key(&b.0).cmp(&semver_key(&a.0)).then(b.0.cmp(&a.0)));
+        out.extend(vers.into_iter().map(|(_, bin)| bin));
+    }
+    out
+}
+
+/// Standard user and package-manager bin directories appended after the login shell PATH on macOS/Unix
+/// so Finder/Dock launches, slow `.zshrc` timeouts, or lazy-loaded version managers never hide CLIs.
+#[cfg(not(windows))]
+fn unix_extra_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let static_rel = [
+        ".local/bin",
+        ".opencode/bin",
+        ".gemini/antigravity-cli/bin",
+        ".claude/local/bin",
+        ".claude/bin",
+        ".claude/local",
+        ".cursor/bin",
+        ".bun/bin",
+        ".cargo/bin",
+        ".volta/bin",
+        ".asdf/shims",
+        ".mise/shims",
+        ".local/share/mise/shims",
+        ".fnm/aliases/default/bin",
+        "Library/Application Support/fnm/aliases/default/bin",
+        ".local/share/fnm/aliases/default/bin",
+        ".npm-global/bin",
+        ".npm/bin",
+        "Library/pnpm",
+        ".local/share/pnpm",
+        ".yarn/bin",
+        "bin",
+        ".bin",
+    ];
+    for rel in static_rel {
+        let cand = home.join(rel);
+        if cand.is_dir() {
+            dirs.push(cand);
+        }
+    }
+    dirs.extend(nvm_bin_dirs(home));
+    dirs.extend(fnm_bin_dirs(home));
+    for sys in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/opt/local/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        dirs.push(PathBuf::from(sys));
+    }
+    dirs
+}
+
+#[cfg(not(windows))]
+fn merge_unix_path(raw_path: &str, home: &Path) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        let s = dir.to_string_lossy().trim_end_matches('/').to_owned();
+        let norm = if s.is_empty() { "/".to_owned() } else { s };
+        if !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    };
+    for part in raw_path.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(expand_tilde_dir(part, home));
+    }
+    for extra in unix_extra_bin_dirs(home) {
+        push_unique(extra);
+    }
+    out.join(":")
+}
+
+/// Expands `%VAR%` placeholders (as found in Windows Registry `REG_EXPAND_SZ` `Path` values)
+/// case-insensitively against `env`, leaving unknown tokens intact.
+#[cfg(any(windows, test))]
+fn expand_windows_env_vars(raw: &str, env: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push('%');
+            out.push_str(after);
+            return out;
+        };
+        let key = &after[..end];
+        if !key.is_empty() {
+            if let Some((_, val)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                out.push_str(val);
+            } else {
+                out.push('%');
+                out.push_str(key);
+                out.push('%');
+            }
+        } else {
+            out.push_str("%%");
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(windows)]
+fn read_registry_path(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    env: &HashMap<String, String>,
+) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ,
+    };
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_w: Vec<u16> = "Path".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: valid registry open for read-only Path lookup.
+    if unsafe { RegOpenKeyExW(hkey, subkey_w.as_ptr(), 0, KEY_READ, &raw mut key) } != 0
+        || key.is_null()
+    {
+        return None;
+    }
+    let mut bytes = 0u32;
+    // SAFETY: querying byte size of Path value.
+    let q = unsafe {
+        RegQueryValueExW(
+            key,
+            value_w.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut bytes,
+        )
+    };
+    let mut raw = None;
+    if q == 0 && bytes > 0 {
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        // SAFETY: `buf` has sufficient space for `bytes`.
+        let r = unsafe {
+            RegQueryValueExW(
+                key,
+                value_w.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        if r == 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let text = String::from_utf16_lossy(&buf[..len]);
+            raw = Some(expand_windows_env_vars(&text, env));
+        }
+    }
+    // SAFETY: closing opened registry handle.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    raw
+}
+
+#[cfg(windows)]
+fn windows_extra_bin_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let get = |k: &str| {
+        env.iter()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+            .map(|(_, v)| PathBuf::from(v))
+    };
+    let appdata = get("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    let local = get("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+    let prog_files = get("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let mut dirs = Vec::new();
+    let candidates = [
+        home.join(".local").join("bin"),
+        home.join(".opencode").join("bin"),
+        home.join(".gemini").join("antigravity-cli").join("bin"),
+        home.join(".claude").join("local").join("bin"),
+        home.join(".claude").join("bin"),
+        home.join(".claude").join("local"),
+        home.join(".cursor").join("bin"),
+        appdata.join("npm"),
+        local.join("pnpm"),
+        home.join(".yarn").join("bin"),
+        local.join("Yarn").join("bin"),
+        home.join(".bun").join("bin"),
+        home.join(".cargo").join("bin"),
+        home.join(".volta").join("bin"),
+        local.join("mise").join("shims"),
+        home.join("scoop").join("shims"),
+        local.join("Microsoft").join("WinGet").join("Links"),
+        get("ProgramData")
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("chocolatey")
+            .join("bin"),
+        prog_files.join("nodejs"),
+        local.join("Programs").join("nodejs"),
+        local.join("Programs").join("Claude"),
+        local.join("Programs").join("Antigravity").join("bin"),
+        local.join("Programs").join("Antigravity"),
+        home.join("bin"),
+    ];
+    for cand in candidates {
+        if cand.is_dir() {
+            dirs.push(cand);
+        }
+    }
+    if let Some(sym) = get("NVM_SYMLINK").filter(|p| p.is_dir()) {
+        dirs.push(sym);
+    }
+    let nvm_root = get("NVM_HOME").unwrap_or_else(|| appdata.join("nvm"));
+    if let Ok(entries) = std::fs::read_dir(&nvm_root) {
+        let mut vers: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                let p = e.path();
+                (p.is_dir() && semver_key(&name).is_some()).then_some((name, p))
+            })
+            .collect();
+        vers.sort_by(|a, b| semver_key(&b.0).cmp(&semver_key(&a.0)).then(b.0.cmp(&a.0)));
+        dirs.extend(vers.into_iter().map(|(_, p)| p));
+    }
+    for fnm_root in [
+        appdata.join("fnm").join("node-versions"),
+        local.join("fnm").join("node-versions"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&fnm_root) {
+            let mut vers: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_owned();
+                    let p = e.path().join("installation");
+                    p.is_dir().then_some((name, p))
+                })
+                .collect();
+            vers.sort_by(|a, b| semver_key(&b.0).cmp(&semver_key(&a.0)).then(b.0.cmp(&a.0)));
+            dirs.extend(vers.into_iter().map(|(_, p)| p));
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn merge_windows_path(process_path: &str, home: &Path, env: &HashMap<String, String>) -> String {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let hkcu = read_registry_path(HKEY_CURRENT_USER, "Environment", env).unwrap_or_default();
+    let hklm = read_registry_path(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        env,
+    )
+    .unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = trimmed.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if !norm.is_empty() && !seen.iter().any(|it| it == &norm) {
+            seen.push(norm);
+            out.push(trimmed.to_owned());
+        }
+    };
+    for source in [process_path, &hkcu, &hklm] {
+        for seg in source.split(';') {
+            push_unique(seg);
+        }
+    }
+    for extra in windows_extra_bin_dirs(home, env) {
+        push_unique(&extra.to_string_lossy());
+    }
+    out.join(";")
 }
 
 pub fn shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
+    #[cfg(windows)]
+    {
+        if let Some(pwsh) = find("pwsh") {
+            return pwsh.to_string_lossy().into_owned();
+        }
+        if let Some(ps) = find("powershell") {
+            return ps.to_string_lossy().into_owned();
+        }
+        std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
+    }
 }
 
-fn login_shell() -> Option<HashMap<String, String>> {
-    let child = Command::new(shell())
+#[cfg(not(windows))]
+fn probe_shell(shell_bin: &str, flags: &str, timeout: Duration) -> Option<HashMap<String, String>> {
+    let child = Command::new(shell_bin)
         .args([
-            "-ilc",
+            flags,
             &format!("printf {MARK}; /usr/bin/env -0; printf {MARK}"),
         ])
         .env("GUGUGAGA_READING_ENVIRONMENT", "1")
@@ -72,7 +485,7 @@ fn login_shell() -> Option<HashMap<String, String>> {
         .ok()?;
     let started = Instant::now();
     // A start-up file that waits for something must not keep the app waiting too.
-    let late = |_: &Ended| started.elapsed() > SHELL_TIMEOUT;
+    let late = |_: &Ended| started.elapsed() > timeout;
     let ended = finish::wait(child, usize::MAX, late).ok()?;
     ended.status?;
     let text = String::from_utf8_lossy(&ended.stdout);
@@ -91,26 +504,161 @@ fn login_shell() -> Option<HashMap<String, String>> {
     found.contains_key("PATH").then_some(found)
 }
 
+#[cfg(not(windows))]
+fn login_shell() -> Option<HashMap<String, String>> {
+    let user_shell = shell();
+    // 1. Try interactive login shell so `.zshrc` / `.bashrc` PATH exports are captured.
+    if let Some(found) = probe_shell(&user_shell, "-ilc", SHELL_TIMEOUT) {
+        return Some(found);
+    }
+    // 2. If interactive rc timed out (e.g. slow nvm/conda/p10k) or failed, fall back to a fast
+    // non-interactive login shell to still pick up `.zprofile` / `.bash_profile` / `/etc/paths`.
+    if let Some(found) = probe_shell(&user_shell, "-lc", FAST_SHELL_TIMEOUT) {
+        return Some(found);
+    }
+    if user_shell != "/bin/zsh" && Path::new("/bin/zsh").is_file() {
+        return probe_shell("/bin/zsh", "-lc", FAST_SHELL_TIMEOUT);
+    }
+    None
+}
+
 /// Where the user's shell would find `program`.
 pub fn find(program: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let runs = |file: &Path| {
-        file.metadata()
-            .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
-    };
-    environment()
-        .get("PATH")?
-        .split(':')
-        .map(|folder| Path::new(folder).join(program))
-        .find(|file| runs(file))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let runs = |file: &Path| {
+            file.metadata()
+                .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
+        };
+        if program.contains('/') {
+            let env = environment();
+            let home = home_from_env(&env);
+            let direct = expand_tilde_dir(program, &home);
+            return runs(&direct).then_some(direct);
+        }
+        let env = environment();
+        let home = home_from_env(&env);
+        env.get("PATH")?
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|folder| expand_tilde_dir(folder, &home).join(program))
+            .find(|file| runs(file))
+    }
+    #[cfg(windows)]
+    {
+        let p = Path::new(program);
+        if p.components().count() > 1 {
+            if p.is_file() {
+                return Some(p.to_path_buf());
+            }
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let cand = p.with_extension(ext);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            return None;
+        }
+        let env = environment();
+        let path_val = env.get("PATH")?;
+        let has_ext = p.extension().is_some();
+        let exts: Vec<String> = env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
+            .map(|(_, v)| {
+                v.split(';')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![".exe".into(), ".cmd".into(), ".bat".into(), ".com".into()]);
+        for folder in std::env::split_paths(path_val) {
+            if has_ext {
+                let cand = folder.join(program);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            } else {
+                // Prefer native `.exe` before `.cmd`/`.bat` shims in each PATH folder.
+                for ext in &exts {
+                    let cand = folder.join(format!("{program}{ext}"));
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+                let exact = folder.join(program);
+                if exact.is_file() {
+                    return Some(exact);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Resolves an npm-generated `.cmd` wrapper (e.g. `claude.cmd`, `codex.cmd`) to `(node, script)`
+/// so spawning bypasses `cmd.exe` quoting limits and flashing console windows.
+#[cfg(windows)]
+fn resolve_npm_cmd(cmd_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let text = std::fs::read_to_string(cmd_path).ok()?;
+    let dir = cmd_path.parent()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("%dp0%") && !trimmed.contains("%~dp0") {
+            continue;
+        }
+        for token in trimmed.split('"') {
+            if let Some(rel) = token
+                .strip_prefix("%dp0%\\")
+                .or_else(|| token.strip_prefix("%~dp0\\"))
+            {
+                let low = rel.to_ascii_lowercase();
+                if low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs") {
+                    let script = dir.join(rel);
+                    if script.is_file() {
+                        let node = dir
+                            .join("node.exe")
+                            .is_file()
+                            .then(|| dir.join("node.exe"))
+                            .or_else(|| find("node"))?;
+                        return Some((node, script));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn command(program: &str) -> Command {
-    let mut command = Command::new(find(program).unwrap_or_else(|| program.into()));
+    let resolved = find(program).unwrap_or_else(|| program.into());
+    #[cfg(windows)]
+    let mut command = {
+        let is_batch = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        if is_batch {
+            if let Some((node, script)) = resolve_npm_cmd(&resolved) {
+                let mut c = Command::new(node);
+                c.arg(script);
+                c
+            } else {
+                Command::new(&resolved)
+            }
+        } else {
+            Command::new(&resolved)
+        }
+    };
+    #[cfg(not(windows))]
+    let mut command = Command::new(resolved);
     command
         .env_clear()
         .envs(environment().iter())
         .stdin(Stdio::null());
+    crate::platform::hide_console(&mut command);
     command
 }
 
@@ -346,5 +894,75 @@ mod tests {
         for line in ["-c a.b=c log -1", "worktree list", "symbolic-ref -q HEAD"] {
             assert!(reads(line), "{line}");
         }
+    }
+
+    #[test]
+    fn expands_windows_registry_env_placeholders() {
+        let mut env = HashMap::new();
+        env.insert("USERPROFILE".into(), r"C:\Users\Leon".into());
+        env.insert("AppData".into(), r"C:\Users\Leon\AppData\Roaming".into());
+        assert_eq!(
+            expand_windows_env_vars(r"%userprofile%\.local\bin;%APPDATA%\npm;%UNKNOWN%", &env),
+            r"C:\Users\Leon\.local\bin;C:\Users\Leon\AppData\Roaming\npm;%UNKNOWN%"
+        );
+    }
+
+    #[test]
+    fn semver_orders_node_versions_newest_first() {
+        assert!(semver_key("v24.13.1") > semver_key("v22.9.0"));
+        assert!(semver_key("v22.9.0") > semver_key("v22.2.0"));
+        assert!(semver_key("v20.0.0") > semver_key("v18.20.4-rc1"));
+        assert_eq!(semver_key("not-a-version"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn merges_unix_path_with_tilde_expansion_user_bins_and_nvm_default() {
+        let root =
+            std::env::temp_dir().join(format!("gugugaga-path-test-{}", super::super::new_id()));
+        std::fs::create_dir_all(root.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(root.join(".opencode/bin")).unwrap();
+        std::fs::create_dir_all(root.join(".gemini/antigravity-cli/bin")).unwrap();
+        std::fs::create_dir_all(root.join(".nvm/versions/node/v20.10.0/bin")).unwrap();
+        std::fs::create_dir_all(root.join(".nvm/versions/node/v24.1.0/bin")).unwrap();
+        std::fs::create_dir_all(root.join(".nvm/alias")).unwrap();
+        std::fs::write(root.join(".nvm/alias/default"), "20\n").unwrap();
+
+        let merged = merge_unix_path("~/custom/bin:/usr/bin:/usr/bin", &root);
+        let parts: Vec<&str> = merged.split(':').collect();
+        // Existing PATH entries stay first and expand `~`.
+        assert_eq!(parts[0], root.join("custom/bin").to_string_lossy());
+        assert_eq!(parts[1], "/usr/bin");
+        // No duplicates.
+        assert_eq!(parts.iter().filter(|&&p| p == "/usr/bin").count(), 1);
+        // Standard user CLI bins discovered even when absent from raw PATH.
+        assert!(parts.contains(&root.join(".local/bin").to_string_lossy().as_ref()));
+        assert!(parts.contains(&root.join(".opencode/bin").to_string_lossy().as_ref()));
+        assert!(parts.contains(
+            &root
+                .join(".gemini/antigravity-cli/bin")
+                .to_string_lossy()
+                .as_ref()
+        ));
+        // NVM default alias (v20) comes ahead of newer v24, and both are present.
+        let p20 = parts
+            .iter()
+            .position(|&p| {
+                p == root
+                    .join(".nvm/versions/node/v20.10.0/bin")
+                    .to_string_lossy()
+            })
+            .unwrap();
+        let p24 = parts
+            .iter()
+            .position(|&p| {
+                p == root
+                    .join(".nvm/versions/node/v24.1.0/bin")
+                    .to_string_lossy()
+            })
+            .unwrap();
+        assert!(p20 < p24);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

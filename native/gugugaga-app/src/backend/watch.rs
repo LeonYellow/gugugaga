@@ -79,7 +79,7 @@ impl Batch {
 fn inside_git(path: &Path) -> Option<String> {
     let mut parts = path.components();
     parts.find(|part| part.as_os_str() == ".git")?;
-    Some(parts.as_path().to_string_lossy().into_owned())
+    Some(parts.as_path().to_string_lossy().replace('\\', "/"))
 }
 
 /// What a commit, a checkout, staging or a fetch leaves behind.
@@ -220,14 +220,38 @@ impl Watches {
 
 /// What tells one state of a file from another.
 fn look(path: &str) -> Value {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata(path) {
-        Ok(it) => json!({
-            "state": "bound",
-            "identity": format!("{}:{}", it.dev(), it.ino()),
-            "stamp": format!("{}:{}.{}", it.len(), it.mtime(), it.mtime_nsec()),
-        }),
-        Err(_) => json!({ "state": "missing" }),
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(path) {
+            Ok(it) => json!({
+                "state": "bound",
+                "identity": format!("{}:{}", it.dev(), it.ino()),
+                "stamp": format!("{}:{}.{}", it.len(), it.mtime(), it.mtime_nsec()),
+            }),
+            Err(_) => json!({ "state": "missing" }),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::metadata(path) {
+            Ok(it) => {
+                let (secs, nanos) = it
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+                let id = std::fs::canonicalize(path)
+                    .map(|p| p.to_string_lossy().to_lowercase())
+                    .unwrap_or_else(|_| path.to_lowercase());
+                json!({
+                    "state": "bound",
+                    "identity": id,
+                    "stamp": format!("{}:{secs}.{nanos}", it.len()),
+                })
+            }
+            Err(_) => json!({ "state": "missing" }),
+        }
     }
 }
 

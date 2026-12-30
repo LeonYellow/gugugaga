@@ -322,7 +322,7 @@ impl Desk {
         };
         self.discard_drawing();
         self.drawing = Some(drawing);
-        self.window.makeFirstResponder(None);
+        self.window.clear_focus();
     }
 
     pub(in crate::desk) fn drawing_of(&self, page_id: &str) -> Option<&Drawing> {
@@ -354,7 +354,7 @@ impl Desk {
             if let Some(drawing) = kept.take() {
                 desk.discard_drawing();
                 desk.drawing = Some(drawing);
-                desk.window.makeFirstResponder(None);
+                desk.window.clear_focus();
             }
         });
         let said = self.say("标注已丢弃", "The drawing was discarded");

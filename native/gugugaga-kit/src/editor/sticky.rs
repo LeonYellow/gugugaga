@@ -1,15 +1,22 @@
 //! Sticky scroll: up to five enclosing scope headers pinned to the top of the editor viewport.
 
+#[cfg(target_os = "macos")]
 use objc2::{
     define_class, msg_send, runtime::NSObjectProtocol, AnyThread, DefinedClass, MainThreadOnly,
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::*;
+#[cfg(target_os = "macos")]
 use objc2_foundation::*;
+#[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
+#[cfg(target_os = "macos")]
 use std::rc::Rc;
 
+#[cfg(target_os = "macos")]
 use super::core::Core;
+#[cfg(target_os = "macos")]
 use super::{font, EditorView, Look, ABOVE, BESIDE};
 
 /// At most this many enclosing headers stay pinned at once.
@@ -38,6 +45,7 @@ pub fn scopes(
     picked
 }
 
+#[cfg(target_os = "macos")]
 pub struct StickyIvars {
     pub core: Rc<Core>,
     pub lines: RefCell<Vec<usize>>,
@@ -46,6 +54,7 @@ pub struct StickyIvars {
     pub hovered: Cell<Option<usize>>,
 }
 
+#[cfg(target_os = "macos")]
 define_class!(
     /// Pinned header lines above the scrolling text.
     // SAFETY: NSView has no subclassing requirements, and this adds no Drop.
@@ -131,6 +140,7 @@ define_class!(
     }
 );
 
+#[cfg(target_os = "macos")]
 impl Sticky {
     /// Updates active sticky headers for the current scroll position and returns the height needed.
     pub fn update(&self, top_y: f64, scroll_x: f64, numbers_width: f64) -> f64 {
@@ -256,6 +266,7 @@ impl Sticky {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn num_attrs(look: &Look) -> objc2::rc::Retained<super::core::Attributes> {
     let f = font(&look.font, (look.size * 0.92).max(9.0), 400);
     // SAFETY: font and color match AppKit attribute key types.
@@ -267,6 +278,7 @@ fn num_attrs(look: &Look) -> objc2::rc::Retained<super::core::Attributes> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn default_attrs(
     f: &NSFont,
     color: crate::theme::Rgba,

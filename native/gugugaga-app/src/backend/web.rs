@@ -88,24 +88,28 @@ impl<'a> Request<'a> {
         } else {
             "=http,https"
         };
-        let mut curl = command("/usr/bin/curl")
-            .args(most)
-            .args([
-                "--silent",
-                "--show-error",
-                "--location",
-                "--compressed",
-                "--include",
-                // Brackets in an address are letters like others, not a thousand addresses.
-                "--globoff",
-            ])
-            .arg("--suppress-connect-headers")
-            .args(["--proto", ways, "--max-time", &seconds, "--config", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| error.to_string())?;
+        let mut curl = command(if cfg!(windows) {
+            "curl"
+        } else {
+            "/usr/bin/curl"
+        })
+        .args(most)
+        .args([
+            "--silent",
+            "--show-error",
+            "--location",
+            "--compressed",
+            "--include",
+            // Brackets in an address are letters like others, not a thousand addresses.
+            "--globoff",
+        ])
+        .arg("--suppress-connect-headers")
+        .args(["--proto", ways, "--max-time", &seconds, "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
         if let Some(mut input) = curl.stdin.take() {
             input
                 .write_all(settings.as_bytes())

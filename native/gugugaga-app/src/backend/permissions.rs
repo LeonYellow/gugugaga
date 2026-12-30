@@ -1,20 +1,26 @@
-//! What macOS lets this app do, as the settings list it. Looking never asks the user for anything.
+//! System privacy permissions as listed in settings. Looking never prompts the user.
 
+#[cfg(target_os = "macos")]
 use objc2::msg_send;
+#[cfg(target_os = "macos")]
 use objc2::runtime::AnyClass;
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSString;
 use serde_json::{json, Value};
 
 use super::{shell, Call, Reply};
 
+#[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn CGPreflightScreenCaptureAccess() -> bool;
 }
+#[cfg(target_os = "macos")]
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {}
 
+#[cfg(target_os = "macos")]
 fn capture(kind: &str) -> &'static str {
     let Some(device) = AnyClass::get(c"AVCaptureDevice") else {
         return "unknown";
@@ -28,6 +34,7 @@ fn capture(kind: &str) -> &'static str {
         .unwrap_or("unknown")
 }
 
+#[cfg(target_os = "macos")]
 fn all() -> Value {
     let given = |yes: bool| if yes { "granted" } else { "not-determined" };
     // SAFETY: both take nothing and only report.
@@ -48,6 +55,21 @@ fn all() -> Value {
     ])
 }
 
+#[cfg(not(target_os = "macos"))]
+fn all() -> Value {
+    json!([
+        { "id": "microphone", "status": "granted" },
+        { "id": "camera", "status": "granted" },
+        { "id": "screen", "status": "granted" },
+        { "id": "accessibility", "status": "granted" },
+        { "id": "full-disk-access", "status": "granted" },
+        { "id": "automation", "status": "ready" },
+        { "id": "local-network", "status": "ready" },
+        { "id": "usb", "status": "ready" },
+        { "id": "bluetooth", "status": "ready" },
+    ])
+}
+
 pub fn answer(call: &Call) -> Option<Reply> {
     match call.channel.as_str() {
         "developerPermissions:getStatus" => Reply::later(|| Ok(all())),
@@ -57,17 +79,30 @@ pub fn answer(call: &Call) -> Option<Reply> {
                 .as_str()
                 .or_else(|| call.arg(0)["id"].as_str())
                 .unwrap_or_default();
-            let page = match id {
-                "microphone" => "Privacy_Microphone",
-                "camera" => "Privacy_Camera",
-                "screen" => "Privacy_ScreenCapture",
-                "accessibility" => "Privacy_Accessibility",
-                "full-disk-access" => "Privacy_AllFiles",
-                "automation" => "Privacy_Automation",
-                "local-network" => "Privacy_LocalNetwork",
-                _ => "Privacy",
+            #[cfg(target_os = "macos")]
+            let address = {
+                let page = match id {
+                    "microphone" => "Privacy_Microphone",
+                    "camera" => "Privacy_Camera",
+                    "screen" => "Privacy_ScreenCapture",
+                    "accessibility" => "Privacy_Accessibility",
+                    "full-disk-access" => "Privacy_AllFiles",
+                    "automation" => "Privacy_Automation",
+                    "local-network" => "Privacy_LocalNetwork",
+                    _ => "Privacy",
+                };
+                format!("x-apple.systempreferences:com.apple.preference.security?{page}")
             };
-            let address = format!("x-apple.systempreferences:com.apple.preference.security?{page}");
+            #[cfg(not(target_os = "macos"))]
+            let address = match id {
+                "microphone" => "ms-settings:privacy-microphone",
+                "camera" => "ms-settings:privacy-webcam",
+                "accessibility" => "ms-settings:easeofaccess",
+                "local-network" => "ms-settings:network",
+                "bluetooth" => "ms-settings:bluetooth",
+                _ => "ms-settings:privacy",
+            }
+            .to_owned();
             Reply::later(move || {
                 shell::open(&[&address])?;
                 Ok(json!({ "id": "", "status": "unknown", "openedSystemSettings": true }))

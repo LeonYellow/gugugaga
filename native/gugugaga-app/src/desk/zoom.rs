@@ -82,7 +82,11 @@ impl Desk {
 
     /// The room the window's own buttons take.
     pub(super) fn lights(&self) -> f64 {
-        LIGHTS / self.zoom.by()
+        if cfg!(windows) {
+            0.0
+        } else {
+            LIGHTS / self.zoom.by()
+        }
     }
 
     /// The size of the letters in files.

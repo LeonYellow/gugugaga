@@ -2,9 +2,9 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-**GuguGaga (咕咕嘎嘎)** is a lightweight, native macOS AI development environment built in **pure Rust + AppKit** — no Electron, no bundled Chromium, fast cold start, and low memory usage.
+**GuguGaga (咕咕嘎嘎)** is a lightweight, native AI development environment built in **pure Rust** (native macOS AppKit & Windows WebView2 surface) — no Electron, no bundled Chromium, fast cold start, and low memory usage.
 
-It brings multi-vendor AI coding agents, Git worktree workspaces, a pure Rust TextKit 1 code editor, offline document viewers, local Git workflows, and a standalone PTY terminal host into one native macOS app.
+It brings multi-vendor AI coding agents, Git worktree workspaces, a pure Rust code editor, offline document viewers, local Git workflows, and a standalone PTY/ConPTY terminal host into one native desktop app for **macOS and Windows**.
 
 ![GuguGaga Workspace](./docs/images/workspace.png)
 
@@ -12,7 +12,7 @@ It brings multi-vendor AI coding agents, Git worktree workspaces, a pure Rust Te
 
 ## Highlights
 
-- **Pure Rust & Native AppKit**: Built directly on macOS AppKit, CoreText, TextKit 1, and Metal-backed rendering via `objc2` — roughly ~31 MB app bundle and low memory footprint.
+- **Pure Rust & Native UI**: Built directly on macOS AppKit/CoreText/TextKit 1 (and native Windows WebView2 surface + ConPTY) — zero Electron, ~33 MB app bundle, and low memory footprint.
 - **Multi-Vendor AI Chat (`⌘N`)**:
   - Works with **Claude Code**, **Codex**, **OpenCode**, and **Antigravity** using your local CLI installations.
   - Global standalone chat (`⌘N`) with on-demand project/folder context binding, on-demand Git worktree isolation, plus workspace-scoped chats.
@@ -32,19 +32,19 @@ It brings multi-vendor AI coding agents, Git worktree workspaces, a pure Rust Te
 
 ## Architecture
 
-| Path                    | Role                                                                                                         |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `native/gugugaga-core/` | Pure-Rust `#![forbid(unsafe_code)]` core: document buffer, LSP codec, symbol indexer, pricing, wire helpers  |
-| `native/gugugaga-kit/`  | Declarative AppKit UI kit, TextKit 1 editor core, terminal view, TextMate grammar engine, PDF/thumb helpers  |
-| `native/gugugaga-app/`  | Main macOS binary: native UI (`src/desk/`, `#![deny(unsafe_code)]`), backend (`src/backend/`), PTY host, CLI |
-| `gugugaga/host/`        | Minimal asset builder for offline viewer pages (`render.html` Mermaid/KaTeX, `pdf.html`, `media.html`)       |
-| `resources/plugins/`    | Bundled data-only VS Code Default & GitHub theme plugins                                                     |
-| `gugugaga/`             | Unified CLI runner (`gugugaga.mjs`), build/pack scripts, hidden screenshot & smoke test harness              |
+| Path                    | Role                                                                                                                                   |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `native/gugugaga-core/` | Pure-Rust `#![forbid(unsafe_code)]` core: document buffer, LSP codec, symbol indexer, pricing, wire helpers                            |
+| `native/gugugaga-kit/`  | Declarative native UI kit (macOS AppKit/TextKit 1 & Windows WebView2 surface), terminal view, TextMate engine                          |
+| `native/gugugaga-app/`  | Main desktop binary: native UI (`src/desk/`, `#![deny(unsafe_code)]`), backend (`src/backend/`), PTY/ConPTY host, CLI                  |
+| `gugugaga/host/`        | Asset builder for Windows WebView2 surface (`surface.html`/`surface.js`) and offline viewers (`render.html`, `pdf.html`, `media.html`) |
+| `resources/plugins/`    | Bundled data-only VS Code Default & GitHub theme plugins                                                                               |
+| `gugugaga/`             | Unified CLI runner (`gugugaga.mjs`), build/pack scripts, hidden screenshot & smoke test harness                                        |
 
 ## Requirements
 
-- **macOS 13+** (Apple Silicon recommended; Intel supported)
-- **Xcode Command Line Tools** (`xcode-select --install`)
+- **macOS 13.4+** (Apple Silicon recommended; Intel supported) **or Windows 10/11 x64** (with Edge WebView2 Runtime)
+- **macOS**: Xcode Command Line Tools (`xcode-select --install`); **Windows**: Visual Studio Build Tools (MSVC C++ workload)
 - **Rust** stable toolchain (`rustup`, with `rustfmt` and `clippy`)
 - **Node.js** (used solely for `node gugugaga/gugugaga.mjs`; pinned Node/pnpm toolchains are installed locally inside `.git/gugugaga-tools`)
 
@@ -57,10 +57,10 @@ cd gugugaga
 # Install pinned local Node/pnpm tooling and viewer assets
 node gugugaga/gugugaga.mjs setup
 
-# Build offline viewer assets and native Rust binary
+# Build surface/offline viewer assets and native Rust binary
 node gugugaga/gugugaga.mjs build
 
-# Package dist/咕咕嘎嘎.app and run hidden startup verification
+# Package dist/咕咕嘎嘎.app (macOS) or dist/GuguGaga-win64.zip (Windows)
 node gugugaga/gugugaga.mjs pack
 ```
 

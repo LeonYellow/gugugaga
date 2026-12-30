@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::super::Backend;
 use crate::host::lock;
 
+#[cfg(target_os = "macos")]
 extern "C" {
     /// Gives freed memory back to the system, which it otherwise only gets when it is short of it.
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
@@ -40,8 +41,11 @@ pub fn start(backend: &Backend) {
                 last_rest = std::time::Instant::now();
                 let limit = limit(&own);
                 if all.iter().filter(|chat| chat.rest(limit)).count() > 0 {
+                    #[cfg(target_os = "macos")]
                     // SAFETY: no zone stands for all of them, and no goal for as much as there is.
-                    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+                    unsafe {
+                        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+                    }
                 }
             }
         }

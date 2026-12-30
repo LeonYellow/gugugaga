@@ -524,8 +524,11 @@ pub fn companion_file_diff(args: &Value) -> Answer {
         .unwrap_or_default()
         .trim_start_matches("./");
     if file_path.is_empty()
-        || file_path.starts_with('/')
-        || file_path.split('/').any(|s| s == ".." || s == ".git")
+        || Path::new(file_path).is_absolute()
+        || file_path.starts_with(['/', '\\'])
+        || file_path
+            .split(['/', '\\'])
+            .any(|s| s == ".." || s == ".git")
     {
         return Err("Invalid file path".into());
     }

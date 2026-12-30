@@ -68,13 +68,10 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use gugugaga_kit::element::{row, stack, Cursor, Drag};
 use gugugaga_kit::list::Place;
 use gugugaga_kit::native::Native;
+use gugugaga_kit::platform::{autorelease, MainThread, Size, Window};
 use gugugaga_kit::theme::Theme;
 use gugugaga_kit::tree::Tree;
 use gugugaga_kit::views::Pane;
-use objc2::rc::{autoreleasepool, Retained};
-use objc2::MainThreadMarker;
-use objc2_app_kit::NSWindow;
-use objc2_foundation::NSSize;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -126,16 +123,16 @@ pub enum Mode {
 }
 
 pub struct Desk {
-    main: MainThreadMarker,
+    main: MainThread,
     backend: Backend,
     client: Client,
     /// How far the answers have come to what is asked for again and again.
     orders: HashMap<String, client::Order>,
     proxy: EventLoopProxy<UserEvent>,
-    window: Retained<NSWindow>,
+    window: Window,
     tree: Tree,
     /// How much room there is, in the units everything is laid out in.
-    size: NSSize,
+    size: Size,
     zoom: zoom::Zoom,
     /// Something changed since the desk was last shown.
     stale: bool,
@@ -307,7 +304,7 @@ pub fn enter(work: impl FnOnce(&mut Desk) + 'static) {
                 TURNS.with_borrow_mut(VecDeque::clear);
                 return None;
             };
-            autoreleasepool(|_| desk.take_turns());
+            autorelease(|| desk.take_turns());
             Some((
                 std::mem::take(&mut desk.outside),
                 std::mem::take(&mut desk.reclaim),
@@ -339,6 +336,43 @@ pub fn enter(work: impl FnOnce(&mut Desk) + 'static) {
     }
 }
 
+/// Handles a menu edit action (`copy`, `cut`, `paste`, `selectAll`, `undo`, `redo`) directly on
+/// the main thread when the file tree or code editor owns focus. Returns `true` if handled.
+pub fn menu_edit(action: &str) -> bool {
+    let mut taken = false;
+    let (outside, reclaim) = DESK
+        .with(|desk| {
+            let mut desk = desk.try_borrow_mut().ok()?;
+            let desk = desk.as_mut()?;
+            if desk.acts_in_tree(action) || desk.edits(action) {
+                taken = true;
+                desk.stale = true;
+                autorelease(|| desk.take_turns());
+                Some((
+                    std::mem::take(&mut desk.outside),
+                    std::mem::take(&mut desk.reclaim),
+                ))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    if reclaim {
+        gugugaga_kit::memory::release();
+    }
+    for work in outside {
+        work();
+    }
+    taken
+}
+
+/// Sends an editing action directly to the desk window's first responder as a fallback when
+/// `NSApplication::sendAction` has no key window.
+pub fn perform_edit_in_window(action: &str) -> bool {
+    let window = look(|desk| desk.window.clone());
+    window.is_some_and(|w| gugugaga_kit::views::perform_edit(&w, action))
+}
+
 /// Looks at the desk, unless something is being done with it.
 fn look<T>(at: impl FnOnce(&Desk) -> T) -> Option<T> {
     DESK.with(|desk| desk.try_borrow().ok()?.as_ref().map(at))
@@ -346,11 +380,11 @@ fn look<T>(at: impl FnOnce(&Desk) -> T) -> Option<T> {
 
 /// Puts the interface into a window that was just made.
 pub fn open(
-    main: MainThreadMarker,
+    main: MainThread,
     backend: &Backend,
     proxy: &EventLoopProxy<UserEvent>,
-    pane: Retained<Pane>,
-    window: Retained<NSWindow>,
+    pane: &Pane,
+    window: Window,
 ) {
     if backend.background {
         gugugaga_kit::clipboard::keep_to_ourselves();
@@ -370,7 +404,7 @@ pub fn open(
             desk.hear(&channel, &arguments);
         })));
     });
-    let size = pane.frame().size;
+    let size = pane.size();
     pane.on_resize(|_| enter(Desk::fit_window));
     // Shortcuts come before whatever has the keyboard.
     gugugaga_kit::chrome::watch_keys(&window, |code, typed, flags| {
@@ -383,7 +417,7 @@ pub fn open(
         orders: HashMap::new(),
         proxy: proxy.clone(),
         backend: backend.clone(),
-        tree: Tree::new(main, Retained::into_super(pane)),
+        tree: Tree::new(main, pane.view()),
         window,
         size,
         zoom: zoom::Zoom::default(),
@@ -546,11 +580,7 @@ pub fn picture() -> Value {
     let take = |desk: &RefCell<Option<Desk>>| {
         let desk = desk.try_borrow().ok()?;
         let desk = desk.as_ref()?;
-        let bitmap = gugugaga_kit::picture::of(
-            &*desk.window.contentView()?,
-            &desk.theme.background.color(),
-        )?;
-        gugugaga_kit::picture::png(&bitmap)
+        desk.window.snapshot_png(desk.theme.background)
     };
     let shown = caught(|| DESK.with(take)).unwrap_or_default();
     shown.map_or(Value::Null, |it| json!(STANDARD.encode(it)))
@@ -741,9 +771,7 @@ impl Desk {
 
     /// Nothing in the window has the keyboard.
     fn keyboard_is_free(&self) -> bool {
-        let window: *const NSWindow = &*self.window;
-        let holder = self.window.firstResponder();
-        holder.is_none_or(|it| Retained::as_ptr(&it).cast() == window)
+        self.window.keyboard_is_free()
     }
 
     /// Gives the keyboard to the pane that should have it, once it is there. When what had it is
@@ -752,7 +780,7 @@ impl Desk {
         let is_free = self.keyboard_is_free();
         if self.asks_only() && !is_free {
             // Nothing typed now is meant for what lies below.
-            self.window.makeFirstResponder(None);
+            self.window.clear_focus();
             return;
         }
         if self.side.has_keys && !is_free {
@@ -790,7 +818,7 @@ impl Desk {
             return;
         }
         if let Some(terminal) = self.terminals.get(&leaf) {
-            if terminal.view().window().is_some() {
+            if terminal.view().is_mounted() {
                 self.focus_wanted = None;
                 terminal.focus();
             }
@@ -999,7 +1027,7 @@ impl Desk {
             "worktrees:gitStatusMetadataChanged" => self.hear_git(arguments),
             "ui:toggleRightSidebar" => self.toggle_side(),
             "ui:appMenuPaste" => {
-                if !self.acts_in_tree("paste") {
+                if !self.acts_in_tree("paste") && !self.edits("paste") {
                     self.backend
                         .tell_shell(json!({ "op": "app.action", "name": "paste" }));
                 }

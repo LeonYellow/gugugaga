@@ -35,6 +35,7 @@ pub struct Catalog {
     saved: Document,
     inflight: Mutex<HashMap<String, InflightSignal>>,
     failed_at: Mutex<HashMap<String, u64>>,
+    last_error: Mutex<HashMap<String, String>>,
 }
 
 impl Catalog {
@@ -44,6 +45,7 @@ impl Catalog {
             saved: Document::open(state, "chat-models", || json!({})),
             inflight: Mutex::default(),
             failed_at: Mutex::default(),
+            last_error: Mutex::default(),
         }
     }
 
@@ -57,7 +59,7 @@ impl Catalog {
     }
 
     /// Stores models observed during a live chat session.
-    pub fn record_live(&self, agent: &str, models: Vec<Value>) {
+    pub fn record_live(&self, backend: &Backend, agent: &str, models: Vec<Value>) {
         if models.is_empty() {
             return;
         }
@@ -65,16 +67,18 @@ impl Catalog {
             "origin": "live-session",
             "models": models,
             "fetchedAt": now(),
-            "basis": basis_of(agent),
+            "basis": basis_of(backend, agent),
         });
         self.saved.change(|all| all[agent] = offered);
         lock(&self.failed_at).remove(agent);
+        lock(&self.last_error).remove(agent);
     }
 
     /// Drops every cached listing so the next read (or refresh) probes live CLIs again.
     pub fn clear_all(&self) {
         self.saved.change(|all| *all = json!({}));
         lock(&self.failed_at).clear();
+        lock(&self.last_error).clear();
     }
 
     fn clear_agent(&self, agent: &str) {
@@ -84,9 +88,10 @@ impl Catalog {
             }
         });
         lock(&self.failed_at).remove(agent);
+        lock(&self.last_error).remove(agent);
     }
 
-    fn fresh_entry(&self, agent: &str) -> Option<Value> {
+    fn fresh_entry(&self, backend: &Backend, agent: &str) -> Option<Value> {
         let entry = self.saved.read()[agent].clone();
         let has_models = entry["models"].as_array().is_some_and(|it| !it.is_empty());
         if !entry.is_object() || !has_models {
@@ -95,7 +100,7 @@ impl Catalog {
         let fetched = entry["fetchedAt"].as_u64().unwrap_or(0);
         // A program that was updated, or a provider that serves more, has other models.
         let is_behind = agent == "codex" && served::codex_is_behind();
-        let holds = !is_behind && entry["basis"].as_str() == Some(&basis_of(agent));
+        let holds = !is_behind && entry["basis"].as_str() == Some(&basis_of(backend, agent));
         (holds && now().saturating_sub(fetched) < CACHE_TTL_MS).then_some(entry)
     }
 
@@ -103,6 +108,20 @@ impl Catalog {
         lock(&self.failed_at)
             .get(agent)
             .is_some_and(|at| now().saturating_sub(*at) < FAIL_BACKOFF_MS)
+    }
+
+    fn error_of(&self, agent: &str) -> Option<String> {
+        lock(&self.last_error).get(agent).cloned()
+    }
+
+    fn with_error(&self, agent: &str, mut value: Value) -> Value {
+        let empty = value["models"].as_array().is_none_or(Vec::is_empty);
+        if empty {
+            if let Some(err) = self.error_of(agent) {
+                value["error"] = json!(err);
+            }
+        }
+        value
     }
 
     /// Answers `agentSession.modelCatalog`. Supports `savedOnly`, `waitForListing`, and `relist`.
@@ -137,16 +156,17 @@ impl Catalog {
             if agent == "codex" {
                 served::ask_again();
             }
-        } else if let Some(entry) = self.fresh_entry(agent) {
+        } else if let Some(entry) = self.fresh_entry(backend, agent) {
             return entry;
         }
-        if !can_probe(agent) || (!relist && self.recently_failed(agent)) {
+        if !can_probe(backend, agent) || (!relist && self.recently_failed(agent)) {
             let saved = self.peek(agent);
-            return if saved.is_object() {
+            let base = if saved.is_object() {
                 saved
             } else {
                 json!({ "origin": "unknown" })
             };
+            return self.with_error(agent, base);
         }
 
         let gate = self.start_probe(backend, agent);
@@ -161,18 +181,19 @@ impl Catalog {
         }
 
         let timed_out = wait_gate(&gate, WAIT_TIMEOUT);
-        if let Some(entry) = self.fresh_entry(agent) {
+        if let Some(entry) = self.fresh_entry(backend, agent) {
             return entry;
         }
         if timed_out {
             return json!({ "origin": "unknown", "listingInProgress": true, "waitExpired": true });
         }
         let saved = self.peek(agent);
-        if saved.is_object() {
+        let base = if saved.is_object() {
             saved
         } else {
             json!({ "origin": "unknown" })
-        }
+        };
+        self.with_error(agent, base)
     }
 
     /// Synchronous probe helper for `git:discoverCommitMessageModels` and CLI-only pickers.
@@ -219,12 +240,16 @@ impl Catalog {
         std::thread::spawn(move || {
             let probed = own.chats.models.in_turn(|| probe_agent(&own, &name));
             match probed {
-                Some(entry) => {
+                Ok(entry) => {
                     own.chats.models.saved.change(|all| all[&name] = entry);
                     lock(&own.chats.models.failed_at).remove(&name);
+                    lock(&own.chats.models.last_error).remove(&name);
                 }
-                None => {
+                Err(error) => {
                     lock(&own.chats.models.failed_at).insert(name.clone(), now());
+                    if !error.trim().is_empty() {
+                        lock(&own.chats.models.last_error).insert(name.clone(), error);
+                    }
                 }
             }
             lock(&own.chats.models.inflight).remove(&name);
@@ -252,38 +277,51 @@ fn wait_gate(gate: &Arc<(Mutex<bool>, Condvar)>, limit: Duration) -> bool {
     false
 }
 
-/// Where the program of an agent is, if it is on this computer.
-fn program_of(agent: &str) -> Option<PathBuf> {
-    programs::find(match agent {
-        "claude" | "codex" | "opencode" | "kilo" | "mimo" => agent,
-        "antigravity" => "agy",
-        other => acp::command_of(other)?,
-    })
+/// Where the program of an agent is, if it is on this computer (honoring `agentCmdOverrides`).
+fn program_of(backend: &Backend, agent: &str) -> Option<PathBuf> {
+    let fallback = match agent {
+        "claude" | "codex" | "opencode" | "opencode2" | "kilo" => Some(agent),
+        "mimo-code" | "mimo" => Some("mimo"),
+        "antigravity" => Some("agy"),
+        other => acp::command_of(other),
+    };
+    super::super::installed::program_path(backend, agent, fallback)
 }
 
-fn can_probe(agent: &str) -> bool {
-    program_of(agent).is_some()
+fn can_probe(backend: &Backend, agent: &str) -> bool {
+    program_of(backend, agent).is_some()
 }
 
-/// Stands for all the models of an agent depend on: its program, which may have been updated since,
-/// and for Codex what its provider serves.
-fn basis_of(agent: &str) -> String {
-    let about = program_of(agent).and_then(|it| it.metadata().ok());
+/// Stands for all the models of an agent depend on: its program (and any command/env override),
+/// which may have been updated since, and for Codex what its provider serves.
+fn basis_of(backend: &Backend, agent: &str) -> String {
+    let about = program_of(backend, agent).and_then(|it| it.metadata().ok());
     let changed = about.as_ref().and_then(|it| it.modified().ok());
     let changed = changed.and_then(|it| it.duration_since(std::time::UNIX_EPOCH).ok());
     let program = (
         about.map_or(0, |it| it.len()),
         changed.map_or(0, |it| it.as_secs()),
     );
+    let own = super::super::installed::own(backend, agent);
+    let custom_sig = if own.command.is_empty() && own.env.is_empty() {
+        String::new()
+    } else {
+        let raw = json!({ "cmd": own.command, "env": own.env }).to_string();
+        super::session_digest(&raw)[..12].to_owned()
+    };
     let more = match agent {
         "codex" => served::codex_basis(),
-        "opencode" => {
+        "opencode" | "opencode2" => {
             let env = programs::environment();
             let config = env
                 .get("XDG_CONFIG_HOME")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| env.get("HOME").map(|h| Path::new(h).join(".config")))
+                .or_else(|| {
+                    env.get("HOME")
+                        .or_else(|| env.get("USERPROFILE"))
+                        .map(|h| Path::new(h).join(".config"))
+                })
                 .map(|dir| dir.join("opencode/opencode.json"));
             let meta = config.and_then(|p| p.metadata().ok());
             let secs = meta
@@ -295,25 +333,27 @@ fn basis_of(agent: &str) -> String {
         }
         _ => String::new(),
     };
-    format!("{} {} {more}", program.0, program.1)
+    format!("{} {} {custom_sig} {more}", program.0, program.1)
 }
 
-fn probe_agent(backend: &Backend, agent: &str) -> Option<Value> {
+fn probe_agent(backend: &Backend, agent: &str) -> Result<Value, String> {
     let (models, names_configured) = match agent {
-        "claude" => (probe_claude()?, false),
-        "codex" => (probe_codex()?, true),
-        "opencode" | "kilo" | "mimo" => (probe_opencode(agent)?, false),
+        "claude" => (probe_claude(backend)?, false),
+        "codex" => (probe_codex(backend)?, true),
+        "opencode" | "opencode2" | "kilo" | "mimo-code" | "mimo" => {
+            (probe_opencode(backend, agent)?, false)
+        }
         "antigravity" => (probe_antigravity(backend)?, false),
         other => (probe_acp_generic(backend, other)?, false),
     };
     if models.is_empty() {
-        return None;
+        return Err("No models returned by CLI".into());
     }
-    Some(json!({
+    Ok(json!({
         "origin": "probe",
         "models": models,
         "fetchedAt": now(),
-        "basis": basis_of(agent),
+        "basis": basis_of(backend, agent),
         "listingNamesConfiguredModel": names_configured,
     }))
 }
@@ -324,7 +364,7 @@ fn run_with_timeout(
     mut command: Command,
     stdin_bytes: Option<&[u8]>,
     limit: Duration,
-) -> Option<String> {
+) -> Result<(String, String), String> {
     command
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
@@ -332,8 +372,8 @@ fn run_with_timeout(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
     if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
         let payload = bytes.to_owned();
         std::thread::spawn(move || {
@@ -342,9 +382,14 @@ fn run_with_timeout(
     }
     let start = Instant::now();
     let late = |_: &finish::Ended| start.elapsed() >= limit;
-    let ended = finish::wait(child, usize::MAX, late).ok()?;
-    ended.status?;
-    Some(String::from_utf8_lossy(&ended.stdout).into_owned())
+    let ended = finish::wait(child, usize::MAX, late).map_err(|e| e.to_string())?;
+    if ended.status.is_none() {
+        return Err("Timed out querying models".into());
+    }
+    Ok((
+        String::from_utf8_lossy(&ended.stdout).into_owned(),
+        String::from_utf8_lossy(&ended.stderr).into_owned(),
+    ))
 }
 
 fn kill_child(child: &mut Child) {
@@ -412,8 +457,34 @@ fn strip_ansi_prefix(text: &str) -> &str {
 
 // ---- provider probes & parsers ----
 
-fn probe_claude() -> Option<Vec<Value>> {
-    let mut cmd = programs::command("claude");
+fn first_error_line(stdout: &str, stderr: &str) -> String {
+    for line in stdout.lines() {
+        let trimmed = strip_ansi_prefix(line.trim());
+        if trimmed.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(err) = v["errors"][0]
+                    .as_str()
+                    .or_else(|| v["error"]["message"].as_str())
+                    .or_else(|| v["result"].as_str().filter(|_| v["is_error"] == true))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return err.chars().take(180).collect();
+                }
+            }
+        }
+    }
+    stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('{'))
+        .map(|s| s.chars().take(180).collect())
+        .unwrap_or_else(|| "Model discovery returned no models".into())
+}
+
+fn probe_claude(backend: &Backend) -> Result<Vec<Value>, String> {
+    let mut cmd = super::super::installed::command_for(backend, "claude", "claude");
     cmd.args([
         "-p",
         "--input-format",
@@ -431,9 +502,13 @@ fn probe_claude() -> Option<Vec<Value>> {
         "request": { "subtype": "list_models" },
     });
     let stdin = format!("{req}\n");
-    let stdout = run_with_timeout(cmd, Some(stdin.as_bytes()), PROBE_TIMEOUT)?;
+    let (stdout, stderr) = run_with_timeout(cmd, Some(stdin.as_bytes()), PROBE_TIMEOUT)?;
     let models = parse_claude_models(&stdout);
-    (!models.is_empty()).then_some(models)
+    if models.is_empty() {
+        Err(first_error_line(&stdout, &stderr))
+    } else {
+        Ok(models)
+    }
 }
 
 pub fn parse_claude_models(stdout: &str) -> Vec<Value> {
@@ -567,8 +642,8 @@ fn strip_claude_vendor(label: &str) -> String {
     label.to_owned()
 }
 
-fn probe_codex() -> Option<Vec<Value>> {
-    let mut cmd = programs::command("codex");
+fn probe_codex(backend: &Backend) -> Result<Vec<Value>, String> {
+    let mut cmd = super::super::installed::command_for(backend, "codex", "codex");
     cmd.args(["app-server", "-c", "project_root_markers=[]"]);
     // With these it also lists what its provider serves and it was not told of.
     cmd.args(served::codex_arguments(None));
@@ -580,9 +655,17 @@ fn probe_codex() -> Option<Vec<Value>> {
         json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": { "includeHidden": false } }),
     ];
-    let response = run_jsonrpc_until(cmd, &requests, 2, Duration::from_secs(12))?;
+    let response = run_jsonrpc_until(cmd, &requests, 2, Duration::from_secs(12))
+        .ok_or_else(|| "Codex app-server did not return a model list".to_owned())?;
+    if let Some(err) = response["error"]["message"].as_str() {
+        return Err(err.to_owned());
+    }
     let models = parse_codex_models(&response["result"]);
-    (!models.is_empty()).then_some(models)
+    if models.is_empty() {
+        Err("Codex returned no models".into())
+    } else {
+        Ok(models)
+    }
 }
 
 pub fn parse_codex_models(result: &Value) -> Vec<Value> {
@@ -630,17 +713,22 @@ pub fn parse_codex_models(result: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn probe_opencode(agent: &str) -> Option<Vec<Value>> {
+fn probe_opencode(backend: &Backend, agent: &str) -> Result<Vec<Value>, String> {
     let bin = match agent {
+        "opencode2" => "opencode2",
         "kilo" => "kilo",
-        "mimo" => "mimo",
+        "mimo-code" | "mimo" => "mimo",
         _ => "opencode",
     };
-    let mut cmd = programs::command(bin);
+    let mut cmd = super::super::installed::command_for(backend, agent, bin);
     cmd.args(["models", "--verbose"]);
-    let stdout = run_with_timeout(cmd, None, Duration::from_secs(12))?;
+    let (stdout, stderr) = run_with_timeout(cmd, None, Duration::from_secs(12))?;
     let models = parse_opencode_models(&stdout);
-    (!models.is_empty()).then_some(models)
+    if models.is_empty() {
+        Err(first_error_line(&stdout, &stderr))
+    } else {
+        Ok(models)
+    }
 }
 
 pub fn parse_opencode_models(stdout: &str) -> Vec<Value> {
@@ -719,16 +807,26 @@ pub fn parse_opencode_models(stdout: &str) -> Vec<Value> {
 }
 
 /// Probes `agy acp` in a disposable `--gemini-dir` copy so the user's conversation store is untouched.
-fn probe_antigravity(backend: &Backend) -> Option<Vec<Value>> {
-    let dir = TempDir::create(&backend.data.join("agy-discovery"))?;
+fn probe_antigravity(backend: &Backend) -> Result<Vec<Value>, String> {
+    let dir = TempDir::create(&backend.data.join("agy-discovery"))
+        .ok_or_else(|| "Could not create temp discovery directory".to_owned())?;
     let agy_home = dir.path.join("agy-home");
     let target = agy_home.join("antigravity-cli");
-    std::fs::create_dir_all(&target).ok()?;
-    std::fs::create_dir_all(agy_home.join("config")).ok()?;
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(agy_home.join("config")).map_err(|e| e.to_string())?;
 
     let src_gemini = backend.home.join(".gemini");
-    let src_app = src_gemini.join("antigravity-cli");
-    for name in ["settings.json", "installation_id"] {
+    let src_app = if src_gemini.join("antigravity-cli").is_dir() {
+        src_gemini.join("antigravity-cli")
+    } else {
+        src_gemini.join("antigravity")
+    };
+    for name in [
+        "settings.json",
+        "installation_id",
+        "jetski_state.pbtxt",
+        "accounts.json",
+    ] {
         let from = src_app.join(name);
         if from.is_file() {
             let _ = std::fs::copy(&from, target.join(name));
@@ -759,7 +857,7 @@ fn probe_antigravity(backend: &Backend) -> Option<Vec<Value>> {
         );
     }
 
-    let mut cmd = programs::command("agy");
+    let mut cmd = super::super::installed::command_for(backend, "antigravity", "agy");
     cmd.args(["acp", "--gemini-dir"])
         .arg(&agy_home)
         .args(["--app-data-dir", "antigravity-cli"])
@@ -767,23 +865,41 @@ fn probe_antigravity(backend: &Backend) -> Option<Vec<Value>> {
         .current_dir(&dir.path);
 
     let requests = acp_probe_requests(&dir.path);
-    let response = run_jsonrpc_until(cmd, &requests, 2, PROBE_TIMEOUT)?;
+    let response = run_jsonrpc_until(cmd, &requests, 2, PROBE_TIMEOUT)
+        .ok_or_else(|| "Antigravity ACP did not return a model list".to_owned())?;
+    if let Some(err) = response["error"]["message"].as_str() {
+        return Err(err.to_owned());
+    }
     let models = parse_acp_session_models(&response["result"]);
-    (!models.is_empty()).then_some(models)
+    if models.is_empty() {
+        Err("Antigravity returned no models".into())
+    } else {
+        Ok(models)
+    }
 }
 
-fn probe_acp_generic(backend: &Backend, agent: &str) -> Option<Vec<Value>> {
-    let (line, extra_env) = acp::launch_spec(agent)?;
-    let dir = TempDir::create(&backend.data.join("acp-discovery"))?;
-    let mut cmd = programs::command(line[0]);
+fn probe_acp_generic(backend: &Backend, agent: &str) -> Result<Vec<Value>, String> {
+    let (line, extra_env) = acp::launch_spec(agent)
+        .ok_or_else(|| format!("{agent} does not support ACP model discovery"))?;
+    let dir = TempDir::create(&backend.data.join("acp-discovery"))
+        .ok_or_else(|| "Could not create temp discovery directory".to_owned())?;
+    let mut cmd = super::super::installed::command_for(backend, agent, line[0]);
     cmd.args(&line[1..]).current_dir(&dir.path);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
     let requests = acp_probe_requests(&dir.path);
-    let response = run_jsonrpc_until(cmd, &requests, 2, Duration::from_secs(12))?;
+    let response = run_jsonrpc_until(cmd, &requests, 2, Duration::from_secs(12))
+        .ok_or_else(|| format!("{agent} ACP did not return a model list"))?;
+    if let Some(err) = response["error"]["message"].as_str() {
+        return Err(err.to_owned());
+    }
     let models = parse_acp_session_models(&response["result"]);
-    (!models.is_empty()).then_some(models)
+    if models.is_empty() {
+        Err(format!("{agent} returned no models"))
+    } else {
+        Ok(models)
+    }
 }
 
 fn acp_probe_requests(cwd: &Path) -> [Value; 2] {
@@ -804,6 +920,45 @@ fn acp_probe_requests(cwd: &Path) -> [Value; 2] {
 }
 
 pub fn parse_acp_session_models(opened: &Value) -> Vec<Value> {
+    // Read thought_level configOptions when present (e.g. Antigravity `low`/`medium`/`high`/`xhigh`).
+    let mut global_efforts: Vec<(String, Value)> = Vec::new();
+    let mut default_effort: Option<String> = None;
+    for option in opened["configOptions"].as_array().into_iter().flatten() {
+        if option["category"] != "thought_level" {
+            continue;
+        }
+        default_effort = option["currentValue"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let choices = option["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|it| {
+                it["options"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_else(|| vec![it.clone()])
+            });
+        for it in choices {
+            if let Some(val) = it["value"].as_str().filter(|s| !s.is_empty()) {
+                let label = it["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| effort_label(val));
+                global_efforts.push((val.to_owned(), json!({ "value": val, "label": label })));
+            }
+        }
+    }
+    let available_ids: HashSet<String> = opened["models"]["availableModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|it| it["modelId"].as_str().map(ToOwned::to_owned))
+        .collect();
+
     let mut models = Vec::new();
     for option in opened["configOptions"].as_array().into_iter().flatten() {
         if option["category"] != "model" {
@@ -823,12 +978,32 @@ pub fn parse_acp_session_models(opened: &Value) -> Vec<Value> {
         for it in choices {
             if let Some(id) = it["value"].as_str().filter(|s| !s.is_empty()) {
                 let label = it["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+                let efforts: Vec<Value> = if global_efforts.is_empty() {
+                    Vec::new()
+                } else if !available_ids.is_empty() {
+                    // Match per-model supported thought levels (e.g. `gemini-4-neon-high`).
+                    global_efforts
+                        .iter()
+                        .filter(|(val, _)| available_ids.contains(&format!("{id}-{val}")))
+                        .map(|(_, obj)| obj.clone())
+                        .collect()
+                } else {
+                    global_efforts.iter().map(|(_, obj)| obj.clone()).collect()
+                };
                 let mut row = json!({
                     "id": id,
                     "label": label,
                     "isDefault": current.as_str() == Some(id),
-                    "efforts": [],
+                    "efforts": efforts,
                 });
+                if let Some(def) = default_effort.as_deref() {
+                    if row["efforts"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|e| e["value"] == def))
+                    {
+                        row["defaultEffort"] = json!(def);
+                    }
+                }
                 if let Some(desc) = it["description"].as_str().filter(|s| !s.is_empty()) {
                     row["description"] = json!(desc);
                 }
@@ -948,10 +1123,52 @@ mod tests {
         let agy = parse_acp_session_models(&json!({
             "models": {
                 "currentModelId": "gemini-4-neon-high",
-                "availableModels": [{ "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" }]
-            }
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)" },
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" },
+                    { "modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)" },
+                    { "modelId": "gemini-4-carbon-low", "name": "Gemini Carbon (Low)" },
+                    { "modelId": "gemini-4-carbon-high", "name": "Gemini Carbon (High)" },
+                    { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                        { "value": "gemini-4-carbon", "name": "Gemini Carbon" },
+                        { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                    ]
+                }
+            ]
         }));
-        assert_eq!(agy.len(), 1);
+        assert_eq!(agy.len(), 3);
+        assert_eq!(agy[0]["id"], "gemini-4-neon");
         assert_eq!(agy[0]["isDefault"], true);
+        assert_eq!(agy[0]["defaultEffort"], "high");
+        assert_eq!(agy[0]["efforts"].as_array().unwrap().len(), 3);
+        assert_eq!(agy[1]["efforts"].as_array().unwrap().len(), 2);
+        assert_eq!(agy[2]["efforts"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            first_error_line(
+                r#"{"type":"result","is_error":true,"errors":["HTTP 421 org settings"]}"#,
+                ""
+            ),
+            "HTTP 421 org settings"
+        );
     }
 }

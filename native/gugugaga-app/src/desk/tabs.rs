@@ -414,11 +414,7 @@ impl Desk {
     }
 
     pub(super) fn terminal_has_keyboard(&self) -> bool {
-        let holder = self.window.firstResponder();
-        holder.is_some_and(|it| {
-            it.downcast_ref::<gugugaga_kit::terminal::TerminalView>()
-                .is_some()
-        })
+        self.window.terminal_has_keyboard()
     }
 
     pub(super) fn open_terminal_menu(&mut self, leaf: &str, x: f64, y: f64) {

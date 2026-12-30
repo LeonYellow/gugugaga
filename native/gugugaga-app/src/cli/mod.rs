@@ -9,9 +9,9 @@ mod print;
 
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+use crate::platform::{default_data_dir, home_dir, LocalStream};
 use crate::report;
 use crate::terminals::link::socket_in;
 use commands::Command;
@@ -76,19 +76,29 @@ fn perform(arguments: &[String]) -> Result<(&'static Command, Value), String> {
     let mut params = read_flags(command, rest)?;
     place(command, &mut params);
     if command.path == "open" {
-        // This program is inside the app it opens.
         let own = std::env::current_exe().unwrap_or_default();
-        let app = own
-            .ancestors()
-            .find(|it| it.extension().is_some_and(|it| it == "app"));
-        let app = app.ok_or("This is not an installed GuguGaga")?;
-        let opened = std::process::Command::new("/usr/bin/open")
-            .arg(app)
-            .status();
-        return match opened {
-            Ok(status) if status.success() => Ok((command, json!({ "opened": true }))),
-            _ => Err("GuguGaga could not be opened".into()),
-        };
+        #[cfg(target_os = "macos")]
+        {
+            let app = own
+                .ancestors()
+                .find(|it| it.extension().is_some_and(|it| it == "app"));
+            let app = app.ok_or("This is not an installed GuguGaga")?;
+            let opened = std::process::Command::new("/usr/bin/open")
+                .arg(app)
+                .status();
+            return match opened {
+                Ok(status) if status.success() => Ok((command, json!({ "opened": true }))),
+                _ => Err("GuguGaga could not be opened".into()),
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let opened = std::process::Command::new(&own).spawn();
+            return match opened {
+                Ok(_) => Ok((command, json!({ "opened": true }))),
+                _ => Err("GuguGaga could not be opened".into()),
+            };
+        }
     }
     Ok((command, ask(command.method, &params)?))
 }
@@ -135,7 +145,7 @@ fn read_flags(command: &Command, rest: &[String]) -> Result<Value, String> {
                 std::io::stdin()
                     .read_to_string(&mut text)
                     .map_err(|error| error.to_string())?;
-                json!(text.strip_suffix('\n').unwrap_or(&text))
+                json!(text.trim_end_matches(&['\r', '\n'][..]))
             }
             (_, "") => json!(true),
             _ => typed(name, kind, &value("a value")?)?,
@@ -246,18 +256,14 @@ fn socket() -> PathBuf {
     if let Some(data) = std::env::var_os("GUGUGAGA_DEV_USER_DATA_PATH") {
         return socket_in(data.as_ref(), "app.sock");
     }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    socket_in(
-        &home.join("Library/Application Support/GuguGaga"),
-        "app.sock",
-    )
+    socket_in(&default_data_dir(&home_dir()), "app.sock")
 }
 
 fn ask(method: &str, params: &Value) -> Result<Value, String> {
     let gone = |_| {
         "runtime_unavailable: GuguGaga is not running. Start it with `gugugaga open`.".to_owned()
     };
-    let mut stream = UnixStream::connect(socket()).map_err(gone)?;
+    let mut stream = LocalStream::connect(socket()).map_err(gone)?;
     let message = json!({ "op": "call", "method": method, "params": params });
     writeln!(stream, "{message}").map_err(gone)?;
     let mut line = String::new();

@@ -2,14 +2,21 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use super::{finish, now, Answer, Backend, Call, Reply};
+#[cfg(unix)]
+use super::finish;
+use super::{now, Answer, Backend, Call, Reply};
 
+#[cfg(unix)]
 const PS_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const PS_CAP: usize = 4 << 20;
 
 /// Known agent CLI binary names / tokens used to group active agent subprocesses.
@@ -87,6 +94,7 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
     }
 }
 
+#[cfg(unix)]
 fn read_ps_output() -> Result<String, String> {
     let mut cmd = Command::new("/bin/ps");
     cmd.args(["-axo", "pid=,ppid=,pcpu=,rss=,args="])
@@ -110,6 +118,7 @@ fn read_ps_output() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&ended.stdout).into_owned())
 }
 
+#[cfg(any(unix, test))]
 fn parse_ps_output(text: &str) -> Vec<ProcRow> {
     let mut rows = Vec::new();
     for raw in text.lines() {
@@ -157,6 +166,7 @@ fn parse_ps_output(text: &str) -> Vec<ProcRow> {
     rows
 }
 
+#[cfg(any(unix, test))]
 fn split_token(text: &str) -> Option<(&str, &str)> {
     let trimmed = text.trim_start();
     if trimmed.is_empty() {
@@ -345,12 +355,198 @@ fn snapshot_from_entries(entries: &[ProcEntry]) -> Value {
     })
 }
 
+#[cfg(windows)]
+fn read_windows_rows(app_pid: u32) -> Result<Vec<ProcRow>, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut u8,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    fn query_cmdline(handle: HANDLE) -> Option<String> {
+        const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+        let mut needed: u32 = 0;
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: `buf` is a writable buffer of `buf.len()` bytes for `NtQueryInformationProcess`.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &raw mut needed,
+            )
+        };
+        let status = if status != 0 && (needed as usize) > buf.len() && needed <= 65_536 {
+            buf.resize(needed as usize, 0);
+            // SAFETY: `buf` has been resized to `needed` bytes.
+            unsafe {
+                NtQueryInformationProcess(
+                    handle,
+                    PROCESS_COMMAND_LINE_INFORMATION,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &raw mut needed,
+                )
+            }
+        } else {
+            status
+        };
+        if status != 0 || buf.len() < std::mem::size_of::<UnicodeString>() {
+            return None;
+        }
+        // SAFETY: `NtQueryInformationProcess` populates a `UNICODE_STRING` at the start of `buf`.
+        let us = unsafe { &*(buf.as_ptr().cast::<UnicodeString>()) };
+        if us.buffer.is_null() || us.length == 0 {
+            return None;
+        }
+        let words = (us.length / 2) as usize;
+        // SAFETY: `us.buffer` points inside `buf` with `words` UTF-16 code units.
+        let slice = unsafe { std::slice::from_raw_parts(us.buffer, words) };
+        Some(String::from_utf16_lossy(slice))
+    }
+
+    // SAFETY: `CreateToolhelp32Snapshot` returns a snapshot handle or `INVALID_HANDLE_VALUE`.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return Err("CreateToolhelp32Snapshot failed".into());
+    }
+
+    let mut raw: Vec<(u32, u32, String)> = Vec::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `entry.dwSize` is initialized and `snap` is valid.
+    let mut ok = unsafe { Process32FirstW(snap, &raw mut entry) };
+    while ok != 0 {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        raw.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+        // SAFETY: iterating valid snapshot handle.
+        ok = unsafe { Process32NextW(snap, &raw mut entry) };
+    }
+    // SAFETY: closing valid snapshot handle.
+    unsafe {
+        CloseHandle(snap);
+    }
+
+    let own_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, ppid, _) in &raw {
+        if pid != ppid {
+            children_map.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut relevant: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    queue.push_back(app_pid);
+    relevant.insert(app_pid);
+    for &(pid, _, ref name) in &raw {
+        if !own_exe.is_empty() && name.eq_ignore_ascii_case(&own_exe) && relevant.insert(pid) {
+            queue.push_back(pid);
+        }
+    }
+    while let Some(pid) = queue.pop_front() {
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                if relevant.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+
+    let mut rows = Vec::with_capacity(relevant.len());
+    for (pid, ppid, exe_name) in raw {
+        if !relevant.contains(&pid) {
+            continue;
+        }
+        let mut rss_kb = 0u64;
+        let mut args = exe_name;
+        // SAFETY: opening process handle for limited read-only queries and closing it immediately.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if !handle.is_null() {
+            let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            // SAFETY: `handle` is valid and `counters.cb` is set.
+            if unsafe { K32GetProcessMemoryInfo(handle, &raw mut counters, counters.cb) } != 0 {
+                rss_kb = (counters.WorkingSetSize as u64) / 1024;
+            }
+            if let Some(cmdline) = query_cmdline(handle).filter(|s| !s.trim().is_empty()) {
+                args = cmdline;
+            } else {
+                let mut img = [0u16; 1024];
+                let mut len = img.len() as u32;
+                // SAFETY: `img` buffer holds `len` UTF-16 code units.
+                if unsafe { QueryFullProcessImageNameW(handle, 0, img.as_mut_ptr(), &raw mut len) }
+                    != 0
+                    && len > 0
+                {
+                    args = String::from_utf16_lossy(&img[..len as usize]);
+                }
+            }
+            // SAFETY: closing valid process handle.
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+        rows.push(ProcRow {
+            pid,
+            ppid,
+            cpu: 0.0,
+            rss_kb,
+            args,
+        });
+    }
+    Ok(rows)
+}
+
 fn current_entries(backend: &Backend) -> Result<Vec<ProcEntry>, String> {
-    let raw = read_ps_output()?;
-    let rows = parse_ps_output(&raw);
+    let app_pid = std::process::id();
+    #[cfg(unix)]
+    let rows = {
+        let raw = read_ps_output()?;
+        parse_ps_output(&raw)
+    };
+    #[cfg(windows)]
+    let rows = read_windows_rows(app_pid)?;
+    #[cfg(not(any(unix, windows)))]
+    let rows = Vec::new();
     let socket = crate::terminals::link::socket_path(&backend.data);
     let socket_str = socket.to_string_lossy();
-    Ok(build_tree(&rows, std::process::id(), &socket_str))
+    Ok(build_tree(&rows, app_pid, &socket_str))
 }
 
 fn snapshot(backend: &Backend) -> Answer {
@@ -377,13 +573,20 @@ fn validate_killable(entries: &[ProcEntry], pid: u32) -> Result<(), String> {
 fn kill_child(backend: &Backend, pid: u32) -> Answer {
     let entries = current_entries(backend)?;
     validate_killable(&entries, pid)?;
-    // SAFETY: `pid` is verified to be a positive child PID belonging to GuguGaga's process tree.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ESRCH) {
-            return Err(format!("failed to terminate PID {pid}: {err}"));
+    #[cfg(unix)]
+    {
+        // SAFETY: `pid` is verified to be a positive child PID belonging to GuguGaga's process tree.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("failed to terminate PID {pid}: {err}"));
+            }
         }
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::kill_tree(pid, false);
     }
     Ok(json!({ "ok": true, "pid": pid }))
 }

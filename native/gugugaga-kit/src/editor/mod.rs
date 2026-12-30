@@ -2,56 +2,83 @@
 //! gives lines their numbers, colours and height, and knows a few more keys. Colours are only looked up
 //! for what is drawn, so a large file takes little more than its text.
 
-mod between;
-mod carets;
+pub(crate) mod between;
+pub(crate) mod carets;
+#[cfg(target_os = "macos")]
 mod core;
-mod folds;
+pub(crate) mod folds;
+#[cfg(target_os = "macos")]
 mod minimap;
+#[cfg(target_os = "macos")]
 mod numbers;
-mod pair;
+pub(crate) mod pair;
 pub mod scan;
-mod sticky;
+pub(crate) mod sticky;
+#[cfg(target_os = "macos")]
 mod text;
-mod vim;
-mod zones;
+pub(crate) mod vim;
+pub(crate) mod zones;
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{
-    define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
-};
+#[cfg(target_os = "macos")]
+use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly, Message};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::*;
+#[cfg(target_os = "macos")]
 use objc2_foundation::*;
+#[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 use std::rc::Rc;
 
 pub use self::between::{Between, Tint};
+#[cfg(target_os = "macos")]
 use self::carets::{Caret, Carets};
+#[cfg(target_os = "macos")]
 use self::core::{range, Attributes, Core, Layout, Painter, ENDLESS};
+#[cfg(target_os = "macos")]
 use self::folds::Folds;
+#[cfg(target_os = "macos")]
 use self::minimap::{Minimap, MinimapIvars};
+#[cfg(target_os = "macos")]
 use self::numbers::{Numbers, NumbersIvars};
 pub use self::pair::Run;
+#[cfg(target_os = "macos")]
 use self::sticky::{Sticky, StickyIvars};
+#[cfg(target_os = "macos")]
 use self::text::CodeText;
 pub use self::vim::{Mode as VimMode, State as VimState};
 pub use self::zones::{shown, Height, Zone};
+#[cfg(target_os = "macos")]
 use crate::code::Reader;
-use crate::ink::{Ink, Shade};
+use crate::ink::Ink;
+#[cfg(target_os = "macos")]
+use crate::ink::Shade;
+#[cfg(target_os = "macos")]
 use crate::native::Native;
+#[cfg(target_os = "macos")]
+use crate::platform::{MainThread, View};
 use crate::theme::Rgba;
+#[cfg(target_os = "macos")]
 use crate::tree::Tree;
+#[cfg(target_os = "macos")]
 use crate::typing;
 
+#[cfg(target_os = "windows")]
+pub use crate::win::editor::Editor;
+
 /// Room beside the numbers, and before the text.
-const BESIDE: f64 = 14.0;
-const BEFORE: f64 = 10.0;
+pub(crate) const BESIDE: f64 = 14.0;
+pub(crate) const BEFORE: f64 = 10.0;
 /// Room for fold chevrons beside line numbers.
-pub(super) const FOLD_W: f64 = 14.0;
+pub(crate) const FOLD_W: f64 = 14.0;
 /// Room above the first line and below the last.
-const ABOVE: f64 = 6.0;
+pub(crate) const ABOVE: f64 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -120,8 +147,8 @@ pub struct Spot {
 /// Where somebody was in a text, to come back to it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stay {
-    selected: (usize, usize),
-    top: f64,
+    pub(crate) selected: (usize, usize),
+    pub(crate) top: f64,
 }
 
 type SpotFn = Rc<dyn Fn(usize, f64, f64)>;
@@ -160,6 +187,7 @@ pub struct Listener {
     pub close: Option<Rc<dyn Fn()>>,
 }
 
+#[cfg(target_os = "macos")]
 fn ns_weight(weight: u16) -> NSFontWeight {
     // SAFETY: constant weights defined by AppKit.
     unsafe {
@@ -178,6 +206,7 @@ fn ns_weight(weight: u16) -> NSFontWeight {
 }
 
 /// A font by its name, or the system's own for code.
+#[cfg(target_os = "macos")]
 fn font(name: &str, size: f64, weight: u16) -> Retained<NSFont> {
     let named =
         (!name.is_empty()).then(|| NSFont::fontWithName_size(&NSString::from_str(name), size));
@@ -187,6 +216,7 @@ fn font(name: &str, size: f64, weight: u16) -> Retained<NSFont> {
 }
 
 /// Only what changes nothing about how much room letters take.
+#[cfg(target_os = "macos")]
 #[allow(
     deprecated,
     reason = "slanted letters are only gone from the other kind of text view"
@@ -217,6 +247,7 @@ fn attributes(shade: Shade) -> Retained<Attributes> {
     NSDictionary::from_retained_objects(&names, &values)
 }
 
+#[cfg(target_os = "macos")]
 struct Parts {
     text: Retained<CodeText>,
     scroll: Retained<NSScrollView>,
@@ -228,6 +259,7 @@ struct Parts {
     observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
+#[cfg(target_os = "macos")]
 pub struct EditorIvars {
     core: Rc<Core>,
     parts: std::cell::OnceCell<Parts>,
@@ -242,12 +274,14 @@ pub struct EditorIvars {
     turning: Cell<bool>,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 enum Wanted {
     Spot(Spot),
     Stay(Stay),
 }
 
+#[cfg(target_os = "macos")]
 define_class!(
     /// The numbers, and the text beside them.
     // SAFETY: NSView has no subclassing requirements, and this adds no Drop.
@@ -299,6 +333,7 @@ define_class!(
     }
 );
 
+#[cfg(target_os = "macos")]
 impl EditorView {
     pub(super) fn redraw_all(&self) {
         if let Some(parts) = self.ivars().parts.get() {
@@ -568,6 +603,7 @@ impl EditorView {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for EditorIvars {
     fn drop(&mut self) {
         if let Some(parts) = self.parts.get() {
@@ -579,10 +615,13 @@ impl Drop for EditorIvars {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub struct Editor(Retained<EditorView>);
 
+#[cfg(target_os = "macos")]
 impl Editor {
-    pub fn new(main: MainThreadMarker, look: Look, listener: Listener) -> Rc<Self> {
+    pub fn new(main: MainThread, look: Look, listener: Listener) -> Rc<Self> {
+        let main = main.marker();
         let storage = NSTextStorage::new();
         let layout = Layout::new();
         layout.setAllowsNonContiguousLayout(true);
@@ -1470,7 +1509,8 @@ impl Editor {
 }
 
 /// What has to be replaced to make one text of another: from where, how much, and by what.
-fn difference(before: &str, after: &str) -> Option<(usize, usize, String)> {
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn difference(before: &str, after: &str) -> Option<(usize, usize, String)> {
     if before == after {
         return None;
     }
@@ -1495,10 +1535,11 @@ fn difference(before: &str, after: &str) -> Option<(usize, usize, String)> {
     ))
 }
 
+#[cfg(target_os = "macos")]
 impl Native for Editor {
-    fn view(&self) -> Retained<NSView> {
+    fn view(&self) -> View {
         let view: &NSView = &self.0;
-        view.retain()
+        View::from_ns(view.retain())
     }
 
     /// The lines in sight, and where the caret is.

@@ -3,7 +3,6 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,8 +47,7 @@ impl TextGen {
             })
         };
         if let Some(Some(pid)) = pid {
-            // SAFETY: `cmd` leads its own process group (`process_group(0)`), so `-pid` signals the script and its children.
-            unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+            crate::platform::kill_tree(pid, false);
         }
     }
 
@@ -68,8 +66,7 @@ impl TextGen {
         if let Some(prev) = previous {
             prev.canceled.store(true, Ordering::SeqCst);
             if let Some(pid) = prev.pid {
-                // SAFETY: `prev` led its own process group.
-                unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+                crate::platform::kill_tree(pid, false);
             }
         }
         (id, canceled)
@@ -354,7 +351,7 @@ pub fn run_agent_once(
         let more = super::super::chat::Chats::codex_arguments(&cwd_str);
         args.splice(1..1, more);
     }
-    let bin_path = if bin.contains('/') {
+    let bin_path = if bin.contains(['/', '\\']) {
         PathBuf::from(&bin)
     } else {
         match find(&bin) {
@@ -380,8 +377,8 @@ pub fn run_agent_once(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    crate::platform::own_group(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {

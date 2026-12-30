@@ -381,10 +381,10 @@ impl Acp {
             .get_or_init(|| unreachable!("a driver without its program"))
     }
 
-    /// Reads which models and modes a session has to choose from.
+    /// Reads which models, thought levels, and modes a session has to choose from.
     fn offers(&self, opened: &Value, initial: bool) {
-        let mut models = Vec::new();
         let mut current = None;
+        let mut effort_value = None;
         let mut mode_value = None;
         for option in opened["configOptions"].as_array().into_iter().flatten() {
             let id = option["id"].as_str().unwrap_or_default().to_owned();
@@ -395,29 +395,11 @@ impl Acp {
                 _ => continue,
             };
             lock(&self.state).selectors.insert(kind, id);
-            if kind == "mode" {
-                mode_value = option["currentValue"].as_str().map(ToOwned::to_owned);
-            } else if kind == "model" {
-                current = option["currentValue"].as_str().map(ToOwned::to_owned);
-                // Choices may come in groups.
-                let choices = option["options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|it| {
-                        it["options"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_else(|| vec![it.clone()])
-                    });
-                models.extend(choices.map(|it| {
-                    model(
-                        &it["value"],
-                        &it["name"],
-                        &it["description"],
-                        &option["currentValue"],
-                    )
-                }));
+            match kind {
+                "mode" => mode_value = option["currentValue"].as_str().map(ToOwned::to_owned),
+                "model" => current = option["currentValue"].as_str().map(ToOwned::to_owned),
+                "effort" => effort_value = option["currentValue"].as_str().map(ToOwned::to_owned),
+                _ => {}
             }
         }
         if mode_value.is_none() {
@@ -425,24 +407,20 @@ impl Acp {
                 .as_str()
                 .map(ToOwned::to_owned);
         }
-        if models.is_empty() {
-            let older = &opened["models"];
-            current = older["currentModelId"].as_str().map(ToOwned::to_owned);
-            let all = older["availableModels"].as_array().into_iter().flatten();
-            models.extend(all.map(|it| {
-                model(
-                    &it["modelId"],
-                    &it["name"],
-                    &it["description"],
-                    &older["currentModelId"],
-                )
-            }));
+        if current.is_none() {
+            current = opened["models"]["currentModelId"]
+                .as_str()
+                .map(ToOwned::to_owned);
         }
-        if !models.is_empty() {
+        let models = super::models::parse_acp_session_models(opened);
+        if !models.is_empty() && (initial || opened["models"]["availableModels"].is_array()) {
             (self.hear)(Said::Models(models));
         }
         if let Some(current) = current {
             (self.hear)(Said::Model(current));
+        }
+        if let Some(effort) = effort_value {
+            (self.hear)(Said::Effort(effort));
         }
         if let Some(mode) = mode_value {
             self.observe_mode(&mode, initial);
@@ -1332,14 +1310,6 @@ fn plan_activity(update: &Value) -> Option<Value> {
     (!text.is_empty()).then(|| super::activity::text(text))
 }
 
-fn model(id: &Value, name: &Value, about: &Value, current: &Value) -> Value {
-    let mut model = json!({ "id": id, "label": name, "isDefault": id == current, "efforts": [] });
-    if about.is_string() {
-        model["description"] = about.clone();
-    }
-    model
-}
-
 fn read(params: &Value) -> std::io::Result<String> {
     let text = std::fs::read_to_string(params["path"].as_str().unwrap_or_default())?;
     let (first, count) = (params["line"].as_u64(), params["limit"].as_u64());
@@ -1582,7 +1552,7 @@ impl Driver for Acp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::driver::Own;
     use super::*;

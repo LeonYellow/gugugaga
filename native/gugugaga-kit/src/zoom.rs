@@ -1,7 +1,9 @@
 //! How large everything is shown. Views are laid out in units of their own, of which more or fewer fit
-//! into the window, and AppKit draws them anew at that size.
+//! into the window, and the host draws them anew at that size.
 
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSView;
+#[cfg(target_os = "macos")]
 use objc2_foundation::NSSize;
 use std::cell::Cell;
 
@@ -11,6 +13,7 @@ thread_local! {
 }
 
 /// Shows what is in a view `by` times as large, and says how much room it has then.
+#[cfg(target_os = "macos")]
 pub fn show(view: &NSView, by: f64) -> NSSize {
     let whole = view.frame().size;
     let room = NSSize::new(whole.width / by, whole.height / by);
@@ -20,6 +23,11 @@ pub fn show(view: &NSView, by: f64) -> NSSize {
     }
     DOTS.set(by * view.window().map_or(2.0, |it| it.backingScaleFactor()));
     room
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_dots(dots: f64) {
+    DOTS.set(dots.max(0.5));
 }
 
 /// How large a dot is, or none while whole units fall on whole dots anyway.

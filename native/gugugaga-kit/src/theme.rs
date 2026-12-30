@@ -1,8 +1,12 @@
 //! Colours as the interface names them, light and dark.
 
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSColor;
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::CGColor;
 
 use crate::ink::Ink;
@@ -24,9 +28,14 @@ impl Rgb {
         (part(self.0), part(self.1), part(self.2))
     }
 
+    #[cfg(target_os = "macos")]
     pub fn color(self) -> Retained<NSColor> {
         let (red, green, blue) = self.parts();
         NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, 1.0)
+    }
+
+    pub fn css(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.0, self.1, self.2)
     }
 
     /// Halfway to `other`, for dimmed text.
@@ -109,14 +118,25 @@ impl Rgba {
         self.rgb.mixed(below, f64::from(self.alpha))
     }
 
+    #[cfg(target_os = "macos")]
     pub fn color(self) -> Retained<NSColor> {
         let (red, green, blue) = self.rgb.parts();
         NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, f64::from(self.alpha))
     }
 
+    #[cfg(target_os = "macos")]
     pub fn layer_color(self) -> CFRetained<CGColor> {
         let (red, green, blue) = self.rgb.parts();
         CGColor::new_srgb(red, green, blue, f64::from(self.alpha))
+    }
+
+    pub fn css(self) -> String {
+        let Rgb(r, g, b) = self.rgb;
+        if self.alpha >= 0.999 {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("rgba({r},{g},{b},{:.3})", self.alpha.clamp(0.0, 1.0))
+        }
     }
 }
 

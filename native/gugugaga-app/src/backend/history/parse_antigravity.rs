@@ -7,16 +7,23 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
+#[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
 use super::super::finish;
 use super::model::{normalize_line, CachedSession, DailyUsage, TITLE_MAX_CHARS};
 use super::time::local_day_string;
 
+#[cfg(not(windows))]
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(windows))]
 const DB_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(windows))]
 const SUMMARY_MAX_BYTES: usize = 32 << 20;
+#[cfg(not(windows))]
 const DB_MAX_BYTES: usize = 128 << 20;
 
 #[derive(Clone, Debug, Default)]
@@ -26,6 +33,7 @@ pub struct AgySummary {
     pub non_top_level: bool,
 }
 
+#[cfg(not(windows))]
 fn sqlite_uri_path(db_path: &Path) -> String {
     let raw = db_path.to_string_lossy();
     let mut encoded = String::with_capacity(raw.len() + 24);
@@ -43,12 +51,14 @@ fn sqlite_uri_path(db_path: &Path) -> String {
     encoded
 }
 
+#[cfg(not(windows))]
 fn has_nonempty_wal(db_path: &Path) -> bool {
     let mut wal = db_path.as_os_str().to_os_string();
     wal.push("-wal");
     std::fs::metadata(wal).is_ok_and(|m| m.len() > 0)
 }
 
+#[cfg(not(windows))]
 fn run_sqlite_with(
     target: &std::ffi::OsStr,
     readonly_flag: bool,
@@ -78,6 +88,7 @@ fn run_sqlite_with(
     Some(ended.stdout)
 }
 
+#[cfg(not(windows))]
 fn run_sqlite(
     db_path: &Path,
     sql: &str,
@@ -103,6 +114,76 @@ fn run_sqlite(
     run_sqlite_with(uri.as_ref(), false, sql, timeout, max_bytes, json_mode)
 }
 
+#[cfg(windows)]
+const SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(windows)]
+const DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(windows)]
+const SUMMARY_MAX_BYTES: usize = 32 << 20;
+#[cfg(windows)]
+const DB_MAX_BYTES: usize = 128 << 20;
+
+#[cfg(windows)]
+fn run_sqlite(
+    db_path: &Path,
+    sql: &str,
+    _timeout: std::time::Duration,
+    _max_bytes: usize,
+    json_mode: bool,
+) -> Option<Vec<u8>> {
+    use rusqlite::{types::ValueRef, Connection, OpenFlags};
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut stmt = conn.prepare(sql).ok()?;
+    let col_names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    if json_mode {
+        let rows = stmt
+            .query_map([], |row| {
+                let mut obj = serde_json::Map::with_capacity(col_names.len());
+                for (idx, name) in col_names.iter().enumerate() {
+                    let val = match row.get_ref(idx)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(i) => serde_json::json!(i),
+                        ValueRef::Real(f) => serde_json::json!(f),
+                        ValueRef::Text(t) => serde_json::json!(String::from_utf8_lossy(t)),
+                        ValueRef::Blob(b) => serde_json::json!(b),
+                    };
+                    obj.insert(name.clone(), val);
+                }
+                Ok(Value::Object(obj))
+            })
+            .ok()?;
+        let collected: Vec<Value> = rows.filter_map(Result::ok).collect();
+        serde_json::to_vec(&collected).ok()
+    } else {
+        let rows = stmt
+            .query_map([], |row| {
+                let mut parts = Vec::with_capacity(col_names.len());
+                for idx in 0..col_names.len() {
+                    let s = match row.get_ref(idx)? {
+                        ValueRef::Null => String::new(),
+                        ValueRef::Integer(i) => i.to_string(),
+                        ValueRef::Real(f) => f.to_string(),
+                        ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                        ValueRef::Blob(b) => b.iter().map(|x| format!("{x:02X}")).collect(),
+                    };
+                    parts.push(s);
+                }
+                Ok(parts.join("\t"))
+            })
+            .ok()?;
+        let mut out = String::new();
+        for line in rows.filter_map(Result::ok) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        Some(out.into_bytes())
+    }
+}
+
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     let s = hex.trim();
     if s.is_empty() || !s.len().is_multiple_of(2) {
@@ -118,7 +199,7 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((val(pair[0])? << 4) | val(pair[1])?);
     }
     Some(out)
@@ -669,13 +750,21 @@ mod tests {
             to_hex(&step_meta),
             to_hex(&gm)
         );
-        let ok = Command::new("/usr/bin/sqlite3")
-            .arg(&db)
-            .arg(sql)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
+        #[cfg(windows)]
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(&sql).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            let ok = Command::new("/usr/bin/sqlite3")
+                .arg(&db)
+                .arg(sql)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
 
         let summary = AgySummary {
             title: Some("Demo".into()),

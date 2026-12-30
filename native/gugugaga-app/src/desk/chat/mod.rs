@@ -542,6 +542,7 @@ impl Desk {
         let request = json!({ "sessionId": id });
         self.client
             .call("agentSession.options", request, move |desk, options| {
+                let mut missing_agent = None;
                 if let (Some(chat), Ok(options)) = (desk.chats.get_mut(&own), options) {
                     if let Some(agent) = options["agent"].as_str().filter(|s| !s.is_empty()) {
                         chat.agent = agent.to_owned();
@@ -558,7 +559,15 @@ impl Desk {
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned);
                     }
+                    if options["modelsKnown"] != true
+                        && options["models"].as_array().is_none_or(Vec::is_empty)
+                    {
+                        missing_agent = Some(chat.agent.clone());
+                    }
                     chat.options = options;
+                }
+                if let Some(agent) = missing_agent {
+                    desk.need_models(&agent);
                 }
             });
     }

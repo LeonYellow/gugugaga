@@ -1,7 +1,7 @@
 //! Combinations of keys, as the user's file writes them (`Mod+Shift+BracketRight`), as macOS shows
 //! them (`⇧⌘]`), and as they come from the keyboard.
 
-use objc2_app_kit::NSEventModifierFlags;
+use gugugaga_kit::platform::Modifiers;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Chord {
@@ -24,9 +24,16 @@ impl Chord {
         } else {
             code.to_owned()
         };
+        #[cfg(target_os = "windows")]
+        let (command, control) = (
+            value["control"] == true || value["meta"] == true,
+            value["control"] == true,
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (command, control) = (value["meta"] == true, value["control"] == true);
         Some(Self {
-            command: value["meta"] == true,
-            control: value["control"] == true,
+            command,
+            control,
             option: value["alt"] == true,
             shift: value["shift"] == true,
             key,
@@ -195,7 +202,7 @@ impl Chord {
     }
 
     /// What was pressed: the key's number, and what it types without Command, Control and Option.
-    pub fn pressed(code: u16, typed: &str, flags: NSEventModifierFlags) -> Self {
+    pub fn pressed(code: u16, typed: &str, flags: Modifiers) -> Self {
         let has = |flag| flags.contains(flag);
         let special = NAMED
             .iter()
@@ -223,10 +230,10 @@ impl Chord {
             .or_else(place)
             .unwrap_or_default();
         Self {
-            command: has(NSEventModifierFlags::Command),
-            control: has(NSEventModifierFlags::Control),
-            option: has(NSEventModifierFlags::Option),
-            shift: has(NSEventModifierFlags::Shift),
+            command: has(Modifiers::COMMAND),
+            control: has(Modifiers::CONTROL),
+            option: has(Modifiers::OPTION),
+            shift: has(Modifiers::SHIFT),
             key,
         }
     }
@@ -277,11 +284,12 @@ impl Chord {
     /// As the menu bar takes it.
     pub fn accelerator(&self) -> String {
         let mut all = String::new();
+        let mod_name = if cfg!(windows) { "Ctrl+" } else { "Cmd+" };
         for (on, name) in [
-            (self.control, "Ctrl+"),
+            (self.control && !(cfg!(windows) && self.command), "Ctrl+"),
             (self.option, "Alt+"),
             (self.shift, "Shift+"),
-            (self.command, "Cmd+"),
+            (self.command, mod_name),
         ] {
             if on {
                 all.push_str(name);
@@ -323,11 +331,7 @@ mod tests {
 
     #[test]
     fn knows_what_was_pressed() {
-        let (command, shift, option) = (
-            NSEventModifierFlags::Command,
-            NSEventModifierFlags::Shift,
-            NSEventModifierFlags::Option,
-        );
+        let (command, shift, option) = (Modifiers::COMMAND, Modifiers::SHIFT, Modifiers::OPTION);
         let is = |code, typed: &str, flags, text: &str| {
             assert_eq!(
                 Some(Chord::pressed(code, typed, flags)),

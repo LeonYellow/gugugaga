@@ -3,6 +3,7 @@
 
 use serde_json::{json, Value};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -48,10 +49,10 @@ impl Secrets {
         let part = self.path.with_extension("tmp");
         let _ = std::fs::remove_file(&part);
         let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
         options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
             .open(&part)
             .and_then(|mut file| file.write_all(text.as_bytes()))
             .and_then(|()| std::fs::rename(&part, &self.path))
@@ -62,6 +63,7 @@ impl Secrets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -74,13 +76,16 @@ mod tests {
         secrets.set("b", Value::Null).unwrap();
         assert_eq!(Secrets::at(&folder).get("a")["token"], "x");
         assert!(Secrets::at(&folder).get("b").is_null());
-        let mode = folder
-            .join("secrets.json")
-            .metadata()
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = folder
+                .join("secrets.json")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

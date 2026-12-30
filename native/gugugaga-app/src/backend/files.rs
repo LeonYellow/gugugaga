@@ -1,9 +1,11 @@
 //! Files and folders as the explorer and the editor use them.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSFileManager, NSString, NSURL};
 use serde_json::{json, Value};
 use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -56,9 +58,10 @@ fn is_binary(bytes: &[u8]) -> bool {
 pub fn decode_text(bytes: &[u8]) -> String {
     let wide = |rest: &[u8], big: bool| {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| {
-                let pair = [pair[0], pair[1]];
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
                 if big {
                     u16::from_be_bytes(pair)
                 } else {
@@ -161,10 +164,13 @@ fn save(path: &Path, content: &[u8]) -> Result<(), String> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let failed = |error: Error| explain(&error, path);
     let about = target.metadata().ok();
-    if about
+    #[cfg(unix)]
+    let direct = about
         .as_ref()
-        .is_some_and(|it| it.nlink() > 1 || !it.is_file())
-    {
+        .is_some_and(|it| it.nlink() > 1 || !it.is_file());
+    #[cfg(not(unix))]
+    let direct = about.as_ref().is_some_and(|it| !it.is_file());
+    if direct {
         return std::fs::write(&target, content).map_err(failed);
     }
     write_whole(&target, content).map_err(failed)?;
@@ -197,14 +203,29 @@ fn copy(from: &Path, to: &Path) -> Result<(), Error> {
     copy_without(from, to, &mut None)
 }
 
+#[cfg(unix)]
+type DirTag = (u64, u64);
+#[cfg(not(unix))]
+type DirTag = PathBuf;
+
 /// A folder can be copied into itself. `new` is what is made there, which has no part in it.
-fn copy_without(from: &Path, to: &Path, new: &mut Option<(u64, u64)>) -> Result<(), Error> {
+fn copy_without(from: &Path, to: &Path, new: &mut Option<DirTag>) -> Result<(), Error> {
     let about = from.symlink_metadata()?;
+    #[cfg(unix)]
     if *new == Some((about.dev(), about.ino())) {
         return Ok(());
     }
+    #[cfg(not(unix))]
+    if new.as_ref().is_some_and(|created| {
+        std::fs::canonicalize(from)
+            .ok()
+            .as_ref()
+            .is_some_and(|cur| cur == created)
+    }) {
+        return Ok(());
+    }
     if about.is_symlink() {
-        return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+        return crate::platform::symlink(&std::fs::read_link(from)?, to);
     }
     if !about.is_dir() {
         // On APFS this shares the content instead of writing it again.
@@ -212,8 +233,15 @@ fn copy_without(from: &Path, to: &Path, new: &mut Option<(u64, u64)>) -> Result<
     }
     std::fs::create_dir(to)?;
     if new.is_none() {
-        let own = to.metadata()?;
-        *new = Some((own.dev(), own.ino()));
+        #[cfg(unix)]
+        {
+            let own = to.metadata()?;
+            *new = Some((own.dev(), own.ino()));
+        }
+        #[cfg(not(unix))]
+        {
+            *new = Some(std::fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf()));
+        }
     }
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -223,6 +251,7 @@ fn copy_without(from: &Path, to: &Path, new: &mut Option<(u64, u64)>) -> Result<
 }
 
 /// Moves something to the Trash, and says where it is there, if the system does.
+#[cfg(target_os = "macos")]
 fn throw_away(path: &Path) -> Result<Option<String>, String> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let mut there = None;
@@ -230,6 +259,46 @@ fn throw_away(path: &Path) -> Result<Option<String>, String> {
         .trashItemAtURL_resultingItemURL_error(&url, Some(&mut there))
         .map_err(|error| error.localizedDescription().to_string())?;
     Ok(there.and_then(|it| Some(it.path()?.to_string())))
+}
+
+/// Moves a file or folder to the Windows Recycle Bin using `SHFileOperationW`.
+#[cfg(windows)]
+fn throw_away(path: &Path) -> Result<Option<String>, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(stripped).encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: wide.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    // SAFETY: `wide` is double-NUL-terminated UTF-16 and lives across `SHFileOperationW`.
+    let code = unsafe { SHFileOperationW(&raw mut op) };
+    if code == 0 {
+        Ok(None)
+    } else {
+        Err(format!(
+            "Failed to move '{}' to Recycle Bin (error {code})",
+            path.display()
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn throw_away(path: &Path) -> Result<Option<String>, String> {
+    Err(format!("Trash is not supported for '{}'", path.display()))
 }
 
 fn put_away(path: &Path, trash: &Path) -> Result<Option<String>, String> {
@@ -299,12 +368,33 @@ fn import(args: &Value) -> Answer {
 
 fn about(path: &Path) -> Answer {
     let about = path.metadata().map_err(|error| explain(&error, path))?;
+    #[cfg(unix)]
+    let (mtime, mode, identity) = (
+        about.mtime() * 1000 + about.mtime_nsec() / 1_000_000,
+        about.permissions().mode() & 0o777,
+        format!("{}:{}", about.dev(), about.ino()),
+    );
+    #[cfg(not(unix))]
+    let (mtime, mode, identity) = {
+        let mtime = about
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0i64, |d| d.as_millis() as i64);
+        let mode = if about.permissions().readonly() {
+            0o444u32
+        } else {
+            0o644u32
+        };
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        (mtime, mode, canon.to_string_lossy().to_lowercase())
+    };
     Ok(json!({
         "size": about.len(),
         "isDirectory": about.is_dir(),
-        "mtime": about.mtime() * 1000 + about.mtime_nsec() / 1_000_000,
-        "mode": about.permissions().mode() & 0o777,
-        "fileIdentity": format!("{}:{}", about.dev(), about.ino()),
+        "mtime": mtime,
+        "mode": mode,
+        "fileIdentity": identity,
     }))
 }
 
@@ -509,6 +599,7 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn keeps_links_and_permissions() {
         let folder = folder();

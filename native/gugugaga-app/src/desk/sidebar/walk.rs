@@ -65,7 +65,7 @@ impl Desk {
         self.walk.has_keys = true;
         self.focus_wanted = None;
         self.revealed += 1;
-        self.window.makeFirstResponder(None);
+        self.window.clear_focus();
     }
 
     /// Whether the list still has the keyboard. It has not once somebody clicked elsewhere.
@@ -132,7 +132,7 @@ impl Desk {
             desk.walk.has_keys = true;
             desk.walk.marked = None;
             desk.focus_wanted = None;
-            desk.window.makeFirstResponder(None);
+            desk.window.clear_focus();
         });
     }
 

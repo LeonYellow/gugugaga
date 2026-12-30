@@ -298,9 +298,13 @@ fn write_copy(own: &[Value], served: &[Value], copy: &Path) -> Vec<String> {
 fn settings_file() -> PathBuf {
     let environment = programs::environment();
     let set = |name: &str| environment.get(name).filter(|it| !it.is_empty());
-    let home = set("CODEX_HOME").map(PathBuf::from);
-    let home = home.or_else(|| Some(Path::new(set("HOME")?).join(".codex")));
-    home.unwrap_or_default().join("config.toml")
+    let home = set("CODEX_HOME").map(PathBuf::from).or_else(|| {
+        set("HOME")
+            .or_else(|| set("USERPROFILE"))
+            .map(|h| Path::new(h).join(".codex"))
+    });
+    home.unwrap_or_else(|| crate::platform::home_dir().join(".codex"))
+        .join("config.toml")
 }
 
 fn known() -> Option<Basis> {

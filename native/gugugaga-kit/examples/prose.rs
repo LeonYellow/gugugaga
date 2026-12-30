@@ -96,7 +96,10 @@ fn main() {
     // As many answers as a long conversation has.
     let blocks: Vec<Block> = (0..100).flat_map(|_| pieces(parse(SAMPLE))).collect();
     let blocks = Rc::new(blocks);
-    let tree = Rc::new(RefCell::new(Tree::new(main, Retained::into_super(host))));
+    let tree = Rc::new(RefCell::new(Tree::new(
+        gugugaga_kit::platform::MainThread::from_marker(main),
+        gugugaga_kit::platform::View::from_ns(Retained::into_super(host)),
+    )));
     let show = {
         let (tree, blocks) = (Rc::clone(&tree), Rc::clone(&blocks));
         let theme = theme.clone();

@@ -11,42 +11,64 @@ use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{
     Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb as AnsiRgb,
 };
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
-use objc2::{
-    define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
-};
+#[cfg(target_os = "macos")]
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly, Message};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSBezierPath, NSCursor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSResponder,
     NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSViewLayerContentsRedrawPolicy, NSWindow,
 };
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::{CGAffineTransform, CGPoint, CGRect, CGSize};
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{CGColor, CGContext, CGGlyph};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSPoint, NSRange,
     NSRangePointer, NSRect, NSSize, NSString, NSTimer, NSUInteger,
 };
+#[cfg(target_os = "macos")]
 use objc2_quartz_core::kCAContentsFormatRGBA8Uint;
+#[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
+use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
+#[cfg(target_os = "macos")]
 use crate::boxes;
+#[cfg(target_os = "macos")]
 use crate::glyphs::{Glyphs, Weight};
+#[cfg(target_os = "macos")]
 use crate::keys::{self, Held, Mouse};
+#[cfg(target_os = "macos")]
 use crate::knob::{self, Knob, BAR};
-use crate::theme::{Palette, Rgb, Rgba};
+#[cfg(target_os = "macos")]
+use crate::platform::{MainThread, Size as ViewSize, View, Window};
+#[cfg(target_os = "macos")]
+use crate::theme::Rgba;
+use crate::theme::{Palette, Rgb};
+#[cfg(target_os = "macos")]
 use crate::zoom;
 
+#[cfg(target_os = "windows")]
+pub use crate::win::terminal::TerminalView;
+
 /// Space around the grid, in points.
-const MARGIN: f64 = 8.0;
+pub(crate) const MARGIN: f64 = 8.0;
 /// Places of a text beyond these are not counted.
 const MOST_FOUND: usize = 9999;
 /// How long the scroll bar stays after somebody scrolled.
+#[cfg(target_os = "macos")]
 const LINGERS: Duration = Duration::from_millis(1100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +247,7 @@ struct State {
     /// Rows changed since the view last asked, or all of them.
     dirty: HashSet<usize>,
     all: bool,
+    #[cfg_attr(windows, allow(dead_code))]
     cursor: usize,
 }
 
@@ -705,6 +728,166 @@ impl Emulator {
         let rows: Vec<_> = rows.iter().map(|it| it.trim_end()).collect();
         rows.join("\n").trim_end().to_owned()
     }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn snapshot_for_win(
+        &self,
+        palette: &Palette,
+        habits: &Habits,
+        focused: bool,
+        dark_cursor: bool,
+        hover_cells: &HashSet<(usize, usize)>,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let mut state = self.state();
+        state.all = false;
+        state.dirty.clear();
+        let grid_rows = state.term.grid().screen_lines();
+        let grid_cols = state.term.grid().columns();
+        let history = state.term.grid().history_size();
+        let display_offset = state.term.grid().display_offset();
+        let content = state.term.renderable_content();
+        let offset = content.display_offset as i32;
+        let bold_bright = habits.bold_bright;
+        let resolve = |color: Color, bold: bool| match color {
+            Color::Spec(it) => Rgb(it.r, it.g, it.b),
+            Color::Indexed(index) => palette.indexed(index),
+            Color::Named(NamedColor::Background) => palette.background,
+            Color::Named(name) if (name as usize) < 8 && bold && bold_bright => {
+                palette.ansi[name as usize + 8]
+            }
+            Color::Named(name) if (name as usize) < 16 => palette.ansi[name as usize],
+            Color::Named(NamedColor::DimForeground) => {
+                palette.foreground.towards(palette.background)
+            }
+            Color::Named(_) => palette.foreground,
+        };
+        let mut contrast_cache: std::collections::HashMap<(Rgb, Rgb, bool), Rgb> =
+            std::collections::HashMap::new();
+        let places_ref = state.search.as_ref();
+        let current_match = places_ref.map_or(0, |it| it.at);
+        let mut places = places_ref
+            .map(|it| it.places.iter().enumerate())
+            .into_iter()
+            .flatten()
+            .skip_while(|it| it.1.end().line.0 + offset < 0)
+            .peekable();
+
+        let mut rows: Vec<Vec<serde_json::Value>> = vec![Vec::new(); grid_rows];
+        for cell in content.display_iter {
+            let row_i = cell.point.line.0 + offset;
+            if row_i < 0 || row_i as usize >= grid_rows {
+                continue;
+            }
+            let row = row_i as usize;
+            let col = cell.point.column.0;
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let bold = cell.flags.contains(Flags::BOLD);
+            let mut front = resolve(cell.fg, bold);
+            let mut back = resolve(cell.bg, false);
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut front, &mut back);
+            }
+            let dim = cell.flags.contains(Flags::DIM);
+            if dim {
+                front = front.towards(back);
+            }
+            if habits.min_contrast > 1.0 && !is_graphic_glyph(cell.c) {
+                let wanted = if dim {
+                    (habits.min_contrast * 0.5).max(1.0)
+                } else {
+                    habits.min_contrast
+                };
+                front = *contrast_cache
+                    .entry((back, front, dim))
+                    .or_insert_with(|| adjust_contrast(back, front, wanted));
+            }
+            while places.peek().is_some_and(|it| *it.1.end() < cell.point) {
+                places.next();
+            }
+            if let Some((at, _)) = places.peek().filter(|it| it.1.contains(&cell.point)) {
+                (front, back) = palette.found(*at == current_match);
+            }
+            if content.selection.is_some_and(|it| it.contains(cell.point)) {
+                back = palette.selection;
+            }
+            let hidden = cell.flags.contains(Flags::HIDDEN);
+            let hovered = hover_cells.contains(&(row, col));
+            let underline = cell.flags.intersects(Flags::ALL_UNDERLINES) || hovered;
+            let italic = cell.flags.contains(Flags::ITALIC);
+            let strike = cell.flags.contains(Flags::STRIKEOUT);
+            let wide = cell.flags.contains(Flags::WIDE_CHAR) || is_wide(cell.c);
+            let ch = if hidden { ' ' } else { cell.c };
+            let bg_non_default = back != palette.background;
+            if ch == ' ' && !bg_non_default && !underline && !strike {
+                continue;
+            }
+            let mut bits: u8 = 0;
+            if bold {
+                bits |= 1;
+            }
+            if italic {
+                bits |= 2;
+            }
+            if underline {
+                bits |= 4;
+            }
+            if strike {
+                bits |= 8;
+            }
+            if wide {
+                bits |= 16;
+            }
+            let bg_str = if bg_non_default {
+                serde_json::Value::String(back.css())
+            } else {
+                serde_json::Value::Null
+            };
+            rows[row].push(json!([col, ch.to_string(), front.css(), bg_str, bits]));
+        }
+
+        let cur = content.cursor;
+        let cur_row = cur.point.line.0 + offset;
+        let cur_shape = match cur.shape {
+            CursorShape::Hidden => "hidden",
+            CursorShape::Beam => "beam",
+            CursorShape::Underline => "underline",
+            CursorShape::HollowBlock => "hollow",
+            CursorShape::Block => {
+                if !focused {
+                    "hollow"
+                } else {
+                    match habits.cursor {
+                        Cursor::Block => "block",
+                        Cursor::Beam => "beam",
+                        Cursor::Underline => "underline",
+                    }
+                }
+            }
+        };
+        let show_cursor = cur_shape != "hidden"
+            && cur_row >= 0
+            && (cur_row as usize) < grid_rows
+            && (!dark_cursor || !focused);
+        json!({
+            "cols": grid_cols,
+            "rows": grid_rows,
+            "bg": palette.background.css(),
+            "fg": palette.foreground.css(),
+            "curColor": palette.cursor.css(),
+            "cursor": if show_cursor {
+                json!({ "c": cur.point.column.0, "r": cur_row, "s": cur_shape })
+            } else {
+                serde_json::Value::Null
+            },
+            "hist": history,
+            "off": display_offset,
+            "pad": [habits.padding.0, habits.padding.1],
+            "grid": rows,
+        })
+    }
 }
 
 fn config(history: usize, cursor: Cursor, word_separators: &str) -> Config {
@@ -775,6 +958,7 @@ fn address_at(letters: &[char], column: usize) -> Option<String> {
 
 impl State {
     /// Lines have moved since the last search, and new ones may have the text too.
+    #[cfg_attr(windows, allow(dead_code))]
     fn look_again(&mut self) {
         if let Some(search) = &mut self.search {
             search.look(&self.term);
@@ -905,6 +1089,7 @@ pub enum Input {
 }
 
 /// The scroll bar, which is there only while it is of use.
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct Bar {
     until: Cell<Option<Instant>>,
@@ -916,6 +1101,7 @@ struct Bar {
     grabbed: Cell<Option<f64>>,
 }
 
+#[cfg(target_os = "macos")]
 impl Bar {
     fn is_shown(&self) -> bool {
         let lingers = self.until.get().is_some_and(|it| it > Instant::now());
@@ -923,6 +1109,7 @@ impl Bar {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub struct Ivars {
     emulator: Emulator,
     bar: Bar,
@@ -947,6 +1134,7 @@ pub struct Ivars {
     owner: Box<dyn Fn(Input)>,
 }
 
+#[cfg(target_os = "macos")]
 define_class!(
     /// Shows an [`Emulator`].
     // SAFETY: NSView has no subclassing requirements, and this adds no Drop.
@@ -1227,6 +1415,7 @@ define_class!(
 );
 
 /// Input methods hand over plain or attributed strings.
+#[cfg(target_os = "macos")]
 fn plain(text: &AnyObject) -> String {
     text.downcast_ref::<NSString>()
         .map(NSString::to_string)
@@ -1241,6 +1430,7 @@ fn plain(text: &AnyObject) -> String {
 }
 
 /// Neighbouring characters of one row that look the same.
+#[cfg(target_os = "macos")]
 struct Run {
     font: usize,
     color: Rgb,
@@ -1248,16 +1438,17 @@ struct Run {
     points: Vec<CGPoint>,
 }
 
+#[cfg(target_os = "macos")]
 impl TerminalView {
     pub fn new(
-        main: MainThreadMarker,
-        frame: NSRect,
+        main: MainThread,
         emulator: Emulator,
         palette: Palette,
         glyphs: Glyphs,
         owner: impl Fn(Input) + 'static,
     ) -> Retained<Self> {
-        let this = Self::alloc(main).set_ivars(Ivars {
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+        let this = Self::alloc(main.marker()).set_ivars(Ivars {
             emulator,
             bar: Bar::default(),
             glyphs: RefCell::new(glyphs),
@@ -1393,8 +1584,21 @@ impl TerminalView {
     }
 
     /// The size of a cell in points.
-    pub fn cell(&self) -> CGSize {
-        self.ivars().glyphs.borrow().cell
+    pub fn cell(&self) -> ViewSize {
+        ViewSize::from(self.ivars().glyphs.borrow().cell)
+    }
+
+    pub fn view(&self) -> View {
+        let view: &NSView = self;
+        View::from_ns(view.retain())
+    }
+
+    pub fn has_keyboard(&self, window: &Window) -> bool {
+        let view: *const Self = self;
+        window
+            .ns()
+            .firstResponder()
+            .is_some_and(|it| Retained::as_ptr(&it).cast() == view)
     }
 
     /// Types text as if it had been pasted.
@@ -2096,6 +2300,7 @@ impl TerminalView {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn held(flags: NSEventModifierFlags) -> Held {
     Held {
         shift: flags.contains(NSEventModifierFlags::Shift),
@@ -2106,10 +2311,11 @@ fn held(flags: NSEventModifierFlags) -> Held {
 }
 
 /// Whether a letter takes two cells.
-fn is_wide(letter: char) -> bool {
+pub(crate) fn is_wide(letter: char) -> bool {
     letter.width() == Some(2)
 }
 
+#[cfg(target_os = "macos")]
 fn ink(context: &CGContext, color: Rgb) {
     let (red, green, blue) = color.parts();
     // Colours of the screen's own space would double the depth of what macOS keeps of the view.
@@ -2117,12 +2323,14 @@ fn ink(context: &CGContext, color: Rgb) {
     CGContext::set_fill_color_with_color(Some(context), Some(&color));
 }
 
+#[cfg(target_os = "macos")]
 fn fill(context: &CGContext, color: Rgb, rect: CGRect) {
     ink(context, color);
     CGContext::fill_rect(Some(context), rect);
 }
 
 /// A cell with its edges on dots of the screen, so that nothing shines through between two of them.
+#[cfg(target_os = "macos")]
 fn cell_at(x: f64, y: f64, size: CGSize) -> CGRect {
     let (left, top) = (zoom::pixel(x), zoom::pixel(y));
     let (right, bottom) = (zoom::pixel(x + size.width), zoom::pixel(y + size.height));
@@ -2132,11 +2340,12 @@ fn cell_at(x: f64, y: f64, size: CGSize) -> CGRect {
     )
 }
 
+#[cfg(target_os = "macos")]
 fn line(context: &CGContext, color: Rgb, x: f64, y: f64, width: f64) {
     fill(context, color, cell_at(x, y, CGSize::new(width, 1.0)));
 }
 
-fn is_graphic_glyph(ch: char) -> bool {
+pub(crate) fn is_graphic_glyph(ch: char) -> bool {
     matches!(ch, '\u{2500}'..='\u{259F}' | '\u{E0A4}'..='\u{E0D6}')
 }
 

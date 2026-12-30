@@ -1556,7 +1556,7 @@ impl Desk {
                 let ranges = found["ranges"].as_array().into_iter().flatten();
                 let ranges: Vec<u64> = ranges.filter_map(Value::as_u64).collect();
                 let commit = line.and_then(|line| {
-                    let mut ranges = ranges.chunks_exact(3);
+                    let mut ranges = ranges.as_chunks::<3>().0.iter();
                     let range = ranges.find(|it| (it[0]..it[0] + it[1]).contains(&line))?;
                     found["commits"].get(range[2] as usize)
                 });
@@ -1760,7 +1760,7 @@ impl Desk {
         };
         match &document.content {
             Content::Editor(editor) if !self.is_read(document) => {
-                let is_there = editor.view().window().is_some();
+                let is_there = editor.view().is_mounted();
                 if is_there {
                     editor.focus();
                 }

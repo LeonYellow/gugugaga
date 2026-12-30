@@ -4,7 +4,6 @@
 use ignore::overrides::OverrideBuilder;
 use serde_json::{json, Value};
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -52,10 +51,8 @@ fn format(
     text: &str,
 ) -> Result<String, String> {
     let mut program = programs::command(&words[0]);
-    program
-        .args(&words[1..])
-        .current_dir(folder)
-        .process_group(0);
+    program.args(&words[1..]).current_dir(folder);
+    crate::platform::own_group(&mut program);
     let pipes = program.stdin(Stdio::piped()).stdout(Stdio::piped());
     let child = pipes.stderr(Stdio::piped()).spawn();
     let mut child = child.map_err(|error| format!("{}: {error}", words[0]))?;
@@ -116,7 +113,7 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         }
         let mut words = words(command, file, inside)?;
         let host = args["connectionId"].as_str().filter(|it| !it.is_empty());
-        if host.is_none() && words[0].contains('/') {
+        if host.is_none() && words[0].contains(['/', '\\']) {
             // It is one of the workspace, or a whole path.
             let program = Path::new(folder).join(expand(&words[0], &home));
             words[0] = program.to_string_lossy().into_owned();
@@ -148,6 +145,7 @@ mod tests {
         assert!(words("prettier --write ${file}").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn takes_only_a_whole_text() {
         let run = |line: &str| {

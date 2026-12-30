@@ -11,6 +11,9 @@ use super::tree::{self, MOST_BYTES, MOST_FILES};
 
 const PATIENCE: Duration = Duration::from_secs(120);
 const SETTINGS: [&str; 16] = [
+    #[cfg(windows)]
+    "core.hooksPath=NUL",
+    #[cfg(not(windows))]
     "core.hooksPath=/dev/null",
     // Not even a redirect or a rewritten address may reach anything but a server.
     "protocol.allow=never",
@@ -412,6 +415,7 @@ impl Commit {
 
     /// Writes a folder of the repository to disk.
     pub fn write(&self, below: &str, target: &Path) -> Result<(), String> {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let entries = self.list(below, None)?;
         let mut objects: Vec<&str> = entries.iter().map(|it| it.object.as_str()).collect();
@@ -427,8 +431,13 @@ impl Commit {
                 std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
             }
             std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-            let mode = if entry.runs { 0o755 } else { 0o644 };
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+            #[cfg(unix)]
+            {
+                let mode = if entry.runs { 0o755 } else { 0o644 };
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+            }
+            #[cfg(not(unix))]
+            let _ = entry.runs;
         }
         Ok(())
     }

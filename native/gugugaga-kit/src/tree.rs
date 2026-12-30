@@ -17,6 +17,7 @@ use taffy::{compute_leaf_layout, LayoutInput, LayoutOutput};
 use crate::element::*;
 use crate::list::ListState;
 use crate::native::Native;
+use crate::platform::{MainThread, Size as ViewSize, View};
 use crate::rich::RichView;
 use crate::scroller::Scroller;
 use crate::text;
@@ -125,10 +126,10 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub fn new(main: MainThreadMarker, host: Retained<NSView>) -> Self {
+    pub fn new(main: MainThread, host: View) -> Self {
         Self {
-            main,
-            host,
+            main: main.marker(),
+            host: host.into_ns(),
             layout: TaffyTree::new(),
             root: None,
             room: None,
@@ -213,14 +214,22 @@ impl Tree {
     }
 
     /// The view of the part with this name, or else the first that says exactly this.
-    pub fn find(&self, name: &str) -> Option<Retained<NSView>> {
+    pub fn find(&self, name: &str) -> Option<View> {
+        self.find_ns(name).map(View::from_ns)
+    }
+
+    /// The last part with this name, where there are several.
+    pub fn find_last(&self, name: &str) -> Option<View> {
+        self.find_last_ns(name).map(View::from_ns)
+    }
+
+    fn find_ns(&self, name: &str) -> Option<Retained<NSView>> {
         let root = self.root.as_ref()?;
         root.find(&|node| node.name.as_deref() == Some(name))
             .or_else(|| root.find(&|node| node.mounted.says(name)))
     }
 
-    /// The last part with this name, where there are several.
-    pub fn find_last(&self, name: &str) -> Option<Retained<NSView>> {
+    fn find_last_ns(&self, name: &str) -> Option<Retained<NSView>> {
         let mut all = Vec::new();
         let named = |node: &Node| node.name.as_deref() == Some(name);
         self.root.as_ref()?.gather(&named, false, &mut all);
@@ -229,7 +238,7 @@ impl Tree {
 
     /// Gives the keyboard to the field of this name. False when it is not there.
     pub fn focus(&self, name: &str) -> bool {
-        let Some(view) = self.find(name) else {
+        let Some(view) = self.find_ns(name) else {
             return false;
         };
         let view = match view.clone().downcast::<NSScrollView>() {
@@ -244,7 +253,7 @@ impl Tree {
     /// `change` gets what is selected, and says what stands there then and how many UTF-16 units of that
     /// come after the caret.
     pub fn rewrite(&self, name: &str, change: impl FnOnce(&str) -> (String, usize)) -> bool {
-        let area = self.find(name).and_then(|it| it.downcast::<Area>().ok());
+        let area = self.find_ns(name).and_then(|it| it.downcast::<Area>().ok());
         let Some(area) = area else {
             return false;
         };
@@ -265,8 +274,8 @@ impl Tree {
     }
 
     /// Shows everything `by` times as large, and says how much room there is then.
-    pub fn zoom(&self, by: f64) -> NSSize {
-        zoom::show(&self.host, by)
+    pub fn zoom(&self, by: f64) -> ViewSize {
+        ViewSize::from(zoom::show(&self.host, by))
     }
 
     /// Whether what has the keyboard is in the part of this key.
@@ -281,7 +290,7 @@ impl Tree {
 
     /// What the part of this name does when it is clicked, or opens as its menu.
     pub fn acts(&self, name: &str) -> Option<Acts> {
-        let view = self.find(name)?;
+        let view = self.find_ns(name)?;
         let mut at = Some(view);
         while let Some(view) = at {
             if let Ok(pane) = view.clone().downcast::<Pane>() {
@@ -448,7 +457,7 @@ impl Tree {
                 (Mounted::List { view, state }, None)
             }
             Content::Native(native) => {
-                let view = native.view();
+                let view = native.view().into_ns();
                 native.shown(true);
                 (Mounted::Native { native, view }, None)
             }
@@ -807,7 +816,7 @@ fn fits(node: &Node, element: &Element) -> bool {
                 !new.multiline && field.secret == new.secret
             }
             (Mounted::Area { .. }, Content::Field(new)) => new.multiline,
-            (Mounted::Native { view, .. }, Content::Native(new)) => *view == new.view(),
+            (Mounted::Native { view, .. }, Content::Native(new)) => *view == new.view().into_ns(),
             _ => false,
         }
 }

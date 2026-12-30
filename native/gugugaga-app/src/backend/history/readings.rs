@@ -2,7 +2,6 @@
 //! chat, Antigravity when it is asked. Nobody's login is read for this, and nothing costs anything.
 
 use serde_json::{json, Map, Value};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -163,17 +162,17 @@ fn agy(home: &Path, arguments: &[&str], patience: Duration) -> Option<String> {
     command
         .args(arguments)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        // It can start helpers of its own, which must not stay behind.
-        .process_group(0);
+        .stderr(Stdio::null());
+    // It can start helpers of its own, which must not stay behind.
+    crate::platform::own_group(&mut command);
     let began = Instant::now();
     let child = command.spawn().ok()?;
-    let group = child.id() as i32;
+    let pid = child.id();
     let ended = finish::wait(child, 1 << 20, |_| began.elapsed() > patience);
-    // SAFETY: the group is the one this program was just put in, and nobody else is in it.
-    unsafe { libc::killpg(group, libc::SIGKILL) };
+    crate::platform::kill_tree(pid, true);
     let ended = ended.ok()?;
     ended.status.filter(|it| it.success())?;
     Some(String::from_utf8_lossy(&ended.stdout).into_owned())

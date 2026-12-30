@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use super::{wire, Answer, Backend, Call, Reply, MAIN};
 use crate::host::lock;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.1.1";
 /// Where pasted pictures wait for the program they were pasted into, and where those are kept that a
 /// chat can name for as long as it lives.
 const PASTE_FOLDER: &str = "gugugaga-pastes";
@@ -267,7 +267,19 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         }
         "app:getIdentity" => json!({ "name": "GuguGaga", "isDev": false }),
         "app:getKeyboardInputSourceId" => return Reply::later(|| Ok(input_source())),
-        "app:getLocalHostname" => return Reply::later(|| run("/bin/hostname", &["-s"])),
+        "app:getLocalHostname" => {
+            #[cfg(windows)]
+            return Reply::later(|| {
+                if let Ok(name) = std::env::var("COMPUTERNAME") {
+                    if !name.trim().is_empty() {
+                        return Ok(json!(name.trim()));
+                    }
+                }
+                run("hostname", &[])
+            });
+            #[cfg(not(windows))]
+            return Reply::later(|| run("/bin/hostname", &["-s"]));
+        }
         "app:stage-before-unload-sync" => {
             let capture = call.arg(0);
             for part in capture["sessions"].as_array().into_iter().flatten() {
@@ -386,12 +398,29 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             let target = path(call.arg(0)).to_string_lossy().into_owned();
             let command = call.arg(1).as_str().unwrap_or("code").to_owned();
             return Reply::later(move || {
-                Command::new("/bin/zsh")
-                    .args(["-lc", "exec $0 \"$1\"", &command, &target])
-                    .stdin(Stdio::null())
-                    .spawn()
-                    .map(|_| json!({ "ok": true }))
-                    .map_err(|error| error.to_string())
+                #[cfg(windows)]
+                {
+                    let words = super::projects::split_shell_words(&command);
+                    let program = words.first().map(String::as_str).unwrap_or("code");
+                    let mut cmd = super::programs::command(program);
+                    if words.len() > 1 {
+                        cmd.args(&words[1..]);
+                    }
+                    cmd.arg(&target)
+                        .stdin(Stdio::null())
+                        .spawn()
+                        .map(|_| json!({ "ok": true }))
+                        .map_err(|error| error.to_string())
+                }
+                #[cfg(not(windows))]
+                {
+                    Command::new("/bin/zsh")
+                        .args(["-lc", "exec $0 \"$1\"", &command, &target])
+                        .stdin(Stdio::null())
+                        .spawn()
+                        .map(|_| json!({ "ok": true }))
+                        .map_err(|error| error.to_string())
+                }
             });
         }
         channel if channel.starts_with("shell:pick") => return pick(backend, call),
@@ -406,11 +435,10 @@ fn path(value: &Value) -> PathBuf {
 }
 
 fn run(program: &str, args: &[&str]) -> Answer {
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| error.to_string())?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null());
+    crate::platform::hide_console(&mut cmd);
+    let output = cmd.output().map_err(|error| error.to_string())?;
     if output.status.success() {
         Ok(json!(String::from_utf8_lossy(&output.stdout).trim_end()))
     } else {
@@ -430,7 +458,58 @@ pub fn open(args: &[&str]) -> Answer {
         let _ = file.and_then(|mut it| it.write_all(line.as_bytes()));
         return Ok(json!({ "ok": true }));
     }
-    run("/usr/bin/open", args).map(|_| json!({ "ok": true }))
+    #[cfg(target_os = "macos")]
+    {
+        run("/usr/bin/open", args).map(|_| json!({ "ok": true }))
+    }
+    #[cfg(windows)]
+    {
+        if args.first() == Some(&"-R") {
+            let target = args.get(1).copied().unwrap_or_default();
+            if target.is_empty() {
+                return Ok(json!({ "ok": true }));
+            }
+            use std::os::windows::process::CommandExt;
+            let mut cmd = Command::new("explorer.exe");
+            let arg = format!("/select,\"{}\"", target.replace('/', "\\"));
+            cmd.raw_arg(arg).stdin(Stdio::null());
+            cmd.spawn().map_err(|error| error.to_string())?;
+            return Ok(json!({ "ok": true }));
+        }
+        let target = args.last().copied().unwrap_or_default();
+        if target.is_empty() {
+            return Ok(json!({ "ok": true }));
+        }
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = std::ffi::OsStr::new(target)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `verb` and `file` are NUL-terminated UTF-16 strings valid for the call.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if result > 32 {
+            Ok(json!({ "ok": true }))
+        } else {
+            Err(format!("Failed to open '{target}' (code {result})"))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let target = args.last().copied().unwrap_or_default();
+        run("xdg-open", &[target]).map(|_| json!({ "ok": true }))
+    }
 }
 
 /// Where an unattended run writes down what it would have opened, since nothing may come up on the
@@ -468,44 +547,114 @@ fn locale(tag: &str) -> &'static str {
 }
 
 fn input_source() -> Value {
-    run(
-        "/usr/bin/defaults",
-        &[
-            "read",
-            "com.apple.HIToolbox",
-            "AppleCurrentKeyboardLayoutInputSourceID",
-        ],
-    )
-    .unwrap_or_default()
+    #[cfg(target_os = "macos")]
+    {
+        run(
+            "/usr/bin/defaults",
+            &[
+                "read",
+                "com.apple.HIToolbox",
+                "AppleCurrentKeyboardLayoutInputSourceID",
+            ],
+        )
+        .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Value::Null
+    }
 }
 
 /// The families installed on this computer, for the font settings.
 pub fn fonts() -> Vec<String> {
-    let folders = [
-        "/System/Library/Fonts",
-        "/System/Library/Fonts/Supplemental",
-        "/Library/Fonts",
-    ];
-    let home = std::env::var("HOME").unwrap_or_default() + "/Library/Fonts";
-    let mut names: Vec<String> = folders
-        .into_iter()
-        .chain([home.as_str()])
-        .filter_map(|folder| std::fs::read_dir(folder).ok())
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = Path::new(&entry.file_name())
-                .file_stem()?
-                .to_string_lossy()
-                .into_owned();
-            // Weights and styles are files of the same family.
-            let family = name.split(['-', '_']).next()?.trim().to_owned();
-            (!family.is_empty() && !family.starts_with('.')).then_some(family)
-        })
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
+    #[cfg(target_os = "macos")]
+    {
+        let folders = [
+            "/System/Library/Fonts",
+            "/System/Library/Fonts/Supplemental",
+            "/Library/Fonts",
+        ];
+        let home = std::env::var("HOME").unwrap_or_default() + "/Library/Fonts";
+        let mut names: Vec<String> = folders
+            .into_iter()
+            .chain([home.as_str()])
+            .filter_map(|folder| std::fs::read_dir(folder).ok())
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = Path::new(&entry.file_name())
+                    .file_stem()?
+                    .to_string_lossy()
+                    .into_owned();
+                // Weights and styles are files of the same family.
+                let family = name.split(['-', '_']).next()?.trim().to_owned();
+                (!family.is_empty() && !family.starts_with('.')).then_some(family)
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+            KEY_READ,
+        };
+        let mut names = Vec::new();
+        let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\0"
+            .encode_utf16()
+            .collect();
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            let mut key: HKEY = std::ptr::null_mut();
+            // SAFETY: valid registry root and NUL-terminated subkey.
+            let opened = unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &raw mut key) };
+            if opened != 0 || key.is_null() {
+                continue;
+            }
+            let mut index = 0u32;
+            let mut name_buf = [0u16; 512];
+            loop {
+                let mut name_len = name_buf.len() as u32;
+                // SAFETY: `key` is an open HKEY and `name_buf` has `name_len` elements.
+                let res = unsafe {
+                    RegEnumValueW(
+                        key,
+                        index,
+                        name_buf.as_mut_ptr(),
+                        &raw mut name_len,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if res != 0 {
+                    break;
+                }
+                index += 1;
+                let raw = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let base = raw.split(" (").next().unwrap_or(&raw);
+                for part in base.split(" & ") {
+                    let family = part.trim();
+                    if !family.is_empty() {
+                        names.push(family.to_owned());
+                    }
+                }
+            }
+            // SAFETY: closing the successfully opened registry key.
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
 }
 
 fn pick(backend: &Backend, call: &Call) -> Option<Reply> {
@@ -684,6 +833,7 @@ fn choose(backend: &Backend, item: &str) {
     match item.split_once(' ').unwrap_or((item, "")) {
         ("quit", _) => quit(backend),
         ("desk", command) => backend.emit(MAIN, "desk:command", &json!([command])),
+        ("emit", channel) => backend.emit(MAIN, channel, &json!([])),
         ("edit", action) => backend.emit(MAIN, "ui:appMenuSelectionAction", &json!([action])),
         _ => {}
     }

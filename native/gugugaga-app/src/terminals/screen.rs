@@ -1337,7 +1337,12 @@ impl Perform for Core {
                 }
             }
             b"4" => {
-                for pair in params[1..].chunks_exact(2).filter(|pair| pair[1] == b"?") {
+                for pair in params[1..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .filter(|pair| pair[1] == b"?")
+                {
                     let index = String::from_utf8_lossy(pair[0]).parse().ok();
                     if let Some(index) = index.filter(|it: &usize| *it < FOREGROUND) {
                         self.ask(Ask::Color(format!("4;{index}"), index));
@@ -1433,7 +1438,15 @@ fn file_url(url: &str) -> Option<String> {
         bytes.push(code.unwrap_or(*first));
         left = if code.is_some() { &rest[2..] } else { rest };
     }
-    String::from_utf8(bytes).ok()
+    let decoded = String::from_utf8(bytes).ok()?;
+    #[cfg(windows)]
+    {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            return Some(decoded[1..].to_owned());
+        }
+    }
+    Some(decoded)
 }
 
 #[cfg(test)]

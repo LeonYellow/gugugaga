@@ -3,14 +3,11 @@
 
 use gugugaga_kit::glyphs::Glyphs;
 use gugugaga_kit::native::Native;
+use gugugaga_kit::platform::{MainThread, View};
 use gugugaga_kit::terminal::{
     Cursor, Emulator, Found, Habits, Input, Meta, Said, Size, TerminalView,
 };
 use gugugaga_kit::theme::{Palette, Rgb};
-use objc2::rc::Retained;
-use objc2::MainThreadMarker;
-use objc2_app_kit::NSView;
-use objc2_foundation::{NSPoint, NSRect, NSSize};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -249,7 +246,10 @@ enum Stage {
 
 /// A pane's terminal view.
 pub struct Terminal {
-    view: Retained<TerminalView>,
+    #[cfg(target_os = "macos")]
+    view: objc2::rc::Retained<TerminalView>,
+    #[cfg(not(target_os = "macos"))]
+    view: TerminalView,
     emulator: Emulator,
     pub workspace: String,
     pub tab: String,
@@ -265,8 +265,8 @@ pub struct Terminal {
 }
 
 impl Native for Terminal {
-    fn view(&self) -> Retained<NSView> {
-        Retained::into_super(self.view.clone())
+    fn view(&self) -> View {
+        self.view.view()
     }
 
     fn describe(&self) -> String {
@@ -341,7 +341,7 @@ pub struct RecentImage {
 type Shared = Arc<Mutex<Name>>;
 
 pub struct Terminals {
-    main: MainThreadMarker,
+    main: MainThread,
     feeds: Feeds,
     all: HashMap<String, (Rc<Terminal>, Shared)>,
     pub palette: Palette,
@@ -370,13 +370,21 @@ pub struct Terminals {
 }
 
 impl Terminals {
-    pub fn new(main: MainThreadMarker, feeds: Feeds) -> Self {
+    pub fn new(main: MainThread, feeds: Feeds) -> Self {
         Self {
             main,
             feeds,
             all: HashMap::new(),
             palette: Palette::dark(),
-            font: ("Menlo".into(), 13.0, 1.0),
+            font: (
+                if cfg!(windows) {
+                    "Cascadia Mono".into()
+                } else {
+                    "Menlo".into()
+                },
+                13.0,
+                1.0,
+            ),
             habits: Habits::default(),
             copies: Arc::new(AtomicBool::new(true)),
             history: 5000,
@@ -447,11 +455,9 @@ impl Terminals {
             Said::Copied(_) => {}
         });
         let (feeds, typed, own) = (self.feeds.clone(), Arc::clone(&name), leaf.to_owned());
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
         let glyphs = self.glyphs(leaf);
         let view = TerminalView::new(
             self.main,
-            frame,
             emulator.clone(),
             self.palette.clone(),
             glyphs,
@@ -1066,22 +1072,19 @@ impl Desk {
         };
         if let Some((link, cells)) = self.terminal_link_at(leaf, col, row, false) {
             terminal.view.set_hover_link(Some(cells));
-            let win_pt = terminal
-                .view
-                .convertPoint_toView(NSPoint::new(vx, vy), self.window.contentView().as_deref());
+            let (wx, wy) = terminal.view.view().convert_to_window(vx, vy, &self.window);
             let target = match link {
                 super::links::ResolvedLink::Web(url) => {
-                    Some((super::link_peek::LinkTarget::Web(url), (win_pt.x, win_pt.y)))
+                    Some((super::link_peek::LinkTarget::Web(url), (wx, wy)))
                 }
                 super::links::ResolvedLink::File {
                     path,
                     remote_host: None,
                     is_dir: false,
                     ..
-                } if super::viewer::is_picture(&path) => Some((
-                    super::link_peek::LinkTarget::Image(path),
-                    (win_pt.x, win_pt.y),
-                )),
+                } if super::viewer::is_picture(&path) => {
+                    Some((super::link_peek::LinkTarget::Image(path), (wx, wy)))
+                }
                 _ => None,
             };
             self.hover_link_target(target);
@@ -1167,16 +1170,10 @@ impl Desk {
     }
 
     fn beat(&mut self) {
-        let wanted = self.settings["terminalCursorBlink"] != false && self.window.isKeyWindow();
-        let holder = self.window.firstResponder();
+        let wanted = self.settings["terminalCursorBlink"] != false && self.window.is_key();
         let mut views = self.terminals.all.values().map(|it| &it.0.view);
-        let holds = |it: &&Retained<TerminalView>| {
-            let view: *const TerminalView = &***it;
-            holder
-                .as_ref()
-                .is_some_and(|it| Retained::as_ptr(it).cast() == view)
-        };
-        match views.find(holds) {
+        let window = &self.window;
+        match views.find(|view| view.has_keyboard(window)) {
             Some(view) if wanted => view.blink(),
             view => {
                 self.terminals.beats = false;

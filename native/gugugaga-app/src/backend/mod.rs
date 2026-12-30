@@ -164,11 +164,9 @@ impl Backend {
     pub fn start(proxy: EventLoopProxy<UserEvent>, background: bool) -> Self {
         // Git and the agents wait for what the user's shell says, so it is asked first of all.
         std::thread::spawn(programs::environment);
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let data = std::env::var_os("GUGUGAGA_DEV_USER_DATA_PATH").map_or_else(
-            || home.join("Library/Application Support/GuguGaga"),
-            PathBuf::from,
-        );
+        let home = crate::platform::home_dir();
+        let data = std::env::var_os("GUGUGAGA_DEV_USER_DATA_PATH")
+            .map_or_else(|| crate::platform::default_data_dir(&home), PathBuf::from);
         let state = data.join("state");
         if background {
             shell::only_note(&data);
@@ -470,13 +468,8 @@ pub fn now() -> u64 {
 
 /// A random (version 4) UUID.
 pub fn new_id() -> String {
-    use std::io::Read;
     let mut bytes = [0_u8; 16];
-    let read = std::fs::File::open("/dev/urandom").and_then(|mut it| it.read_exact(&mut bytes));
-    if read.is_err() {
-        // Without random numbers nothing here could be told apart.
-        std::process::abort();
-    }
+    crate::platform::fill_random(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();

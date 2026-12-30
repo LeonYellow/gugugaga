@@ -208,11 +208,8 @@ impl Desk {
     /// Everything shown, one part to a line.
     fn describe(&self) -> String {
         let mut all = String::new();
-        if let Some(first) = self.window.firstResponder() {
-            all.push_str(&format!(
-                "keyboard: {}\n",
-                first.class().name().to_string_lossy()
-            ));
+        if let Some(first) = self.window.focused_class() {
+            all.push_str(&format!("keyboard: {first}\n"));
         }
         for part in self.tree.see() {
             let (x, y, width, height) = part.frame;

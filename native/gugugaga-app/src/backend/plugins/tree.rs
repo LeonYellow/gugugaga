@@ -5,39 +5,24 @@ use std::path::{Path, PathBuf};
 pub const MOST_FILES: usize = 2_000;
 pub const MOST_BYTES: u64 = 50 << 20;
 
-extern "C" {
-    fn CC_SHA256_Init(context: *mut [u32; 26]) -> i32;
-    fn CC_SHA256_Update(context: *mut [u32; 26], data: *const u8, length: u32) -> i32;
-    fn CC_SHA256_Final(digest: *mut u8, context: *mut [u32; 26]) -> i32;
-}
-
-pub struct Sha256([u32; 26]);
+pub struct Sha256(crate::platform::Sha256);
 
 impl Sha256 {
     pub fn new() -> Self {
-        let mut context = [0; 26];
-        // SAFETY: the context is as large as the system's own `CC_SHA256_CTX`.
-        unsafe { CC_SHA256_Init(&mut context) };
-        Self(context)
+        Self(crate::platform::Sha256::new())
     }
 
     pub fn add(mut self, bytes: &[u8]) -> Self {
-        for part in bytes.chunks(1 << 30) {
-            // SAFETY: the part is as long as said, and the context was initialised above.
-            unsafe { CC_SHA256_Update(&mut self.0, part.as_ptr(), part.len() as u32) };
-        }
+        self.0.update(bytes);
         self
     }
 
-    pub fn bytes(mut self) -> [u8; 32] {
-        let mut digest = [0; 32];
-        // SAFETY: the digest has room for the 32 bytes that are written.
-        unsafe { CC_SHA256_Final(digest.as_mut_ptr(), &mut self.0) };
-        digest
+    pub fn bytes(self) -> [u8; 32] {
+        self.0.finalize()
     }
 
     pub fn hex(self) -> String {
-        self.bytes().iter().map(|it| format!("{it:02x}")).collect()
+        self.0.finalize_hex()
     }
 }
 
@@ -195,9 +180,10 @@ mod tests {
         }
         let root = std::env::temp_dir().join(format!("gugugaga-test-{}", crate::backend::new_id()));
         std::fs::create_dir_all(&root).unwrap();
-        std::os::unix::fs::symlink("/etc/hosts", root.join("link")).unwrap();
-        assert!(files(&root).is_err());
-        assert!(inside(&root, "link").is_none());
+        if crate::platform::symlink(Path::new("/etc/hosts"), &root.join("link")).is_ok() {
+            assert!(files(&root).is_err());
+            assert!(inside(&root, "link").is_none());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

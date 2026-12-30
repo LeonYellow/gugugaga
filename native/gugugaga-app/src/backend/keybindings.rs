@@ -74,16 +74,18 @@ impl Keybindings {
                 file[section] = Value::Object(Map::new());
             }
         }
-        if !file["platforms"]["darwin"].is_object() {
-            file["platforms"]["darwin"] = Value::Object(Map::new());
+        let plat = crate::platform::PLATFORM;
+        if !file["platforms"][plat].is_object() {
+            file["platforms"][plat] = Value::Object(Map::new());
         }
         if bindings.is_null() {
-            for section in ["/platforms/darwin", "/keybindings"] {
+            let plat_ptr = format!("/platforms/{plat}");
+            for section in [plat_ptr.as_str(), "/keybindings"] {
                 let section = file.pointer_mut(section).and_then(Value::as_object_mut);
                 let _ = section.and_then(|it| it.shift_remove(action));
             }
         } else {
-            file["platforms"]["darwin"][action] = bindings.clone();
+            file["platforms"][plat][action] = bindings.clone();
         }
         self.write(&file)
     }
@@ -96,9 +98,10 @@ impl Keybindings {
         let file = read.unwrap_or_default();
         let part = |value: &Value| value.as_object().cloned().unwrap_or_default();
         let platform = |name: &str| part(&file["platforms"][name]);
+        let plat = crate::platform::PLATFORM;
         let common = part(&file["keybindings"]);
         let mut overrides = common.clone();
-        overrides.extend(platform("darwin"));
+        overrides.extend(platform(plat));
         // One shortcut may be written without its list.
         for bindings in overrides.values_mut() {
             if bindings.is_string() {
@@ -107,7 +110,7 @@ impl Keybindings {
         }
         json!({
             "path": self.path,
-            "platform": "darwin",
+            "platform": plat,
             "exists": self.path.exists(),
             "floatingWorkspaceShortcutsActive": floating,
             "overrides": overrides,
@@ -182,14 +185,16 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         "keybindings:openFile" | "keybindings:revealFile" => {
             let made = own.ensure().map(|()| publish(backend));
             let path = own.path.to_string_lossy().into_owned();
-            let how = if call.channel == "keybindings:revealFile" {
-                "-R"
-            } else {
-                "-t"
-            };
+            let reveal = call.channel == "keybindings:revealFile";
             Reply::Later(Box::new(move || {
                 let snapshot = made?;
-                shell::open(&[how, &path])?;
+                if reveal {
+                    shell::open(&["-R", &path])?;
+                } else if cfg!(windows) {
+                    shell::open(&[&path])?;
+                } else {
+                    shell::open(&["-t", &path])?;
+                }
                 Ok(snapshot)
             }))
         }

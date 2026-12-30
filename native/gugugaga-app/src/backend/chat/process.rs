@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -17,7 +16,7 @@ const LAST_WORDS: usize = 4000;
 #[derive(Clone)]
 pub struct Process {
     lines: Sender<String>,
-    id: i32,
+    id: u32,
     complaints: Arc<Mutex<String>>,
     exited: Arc<AtomicBool>,
 }
@@ -28,13 +27,14 @@ impl Process {
         mut command: Command,
         hear: impl Fn(Option<Value>) + Send + 'static,
     ) -> Result<Self, String> {
-        let mut child = command
+        command
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Its own group, so ending it ends what it started.
-            .process_group(0)
+            .stderr(Stdio::piped());
+        // Its own group, so ending it ends what it started.
+        crate::platform::own_group(&mut command);
+        let mut child = command
             .spawn()
             .map_err(|error| format!("{}: {error}", command.get_program().to_string_lossy()))?;
         let (Some(mut input), Some(output), Some(mut errors)) =
@@ -42,7 +42,7 @@ impl Process {
         else {
             return Err("The program has no input or output".into());
         };
-        let id = child.id() as i32;
+        let id = child.id();
         let (lines, waiting) = channel::<String>();
         std::thread::spawn(move || {
             for line in waiting {
@@ -106,9 +106,8 @@ impl Process {
         if self.exited.load(Ordering::Acquire) {
             return;
         }
-        let group = -self.id;
-        // SAFETY: the calls take two numbers. The group is this child's own.
-        unsafe { libc::kill(group, libc::SIGTERM) };
+        let pid = self.id;
+        crate::platform::kill_tree(pid, false);
         let exited = Arc::clone(&self.exited);
         std::thread::spawn(move || {
             for _ in 0..30 {
@@ -117,8 +116,7 @@ impl Process {
                     return;
                 }
             }
-            // SAFETY: `exited` is still false, so `child.wait()` has not reaped this PID yet.
-            unsafe { libc::kill(group, libc::SIGKILL) };
+            crate::platform::kill_tree(pid, true);
         });
     }
 }
@@ -127,7 +125,7 @@ fn reap(mut child: Child) {
     let _ = child.wait();
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;

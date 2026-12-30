@@ -4,7 +4,7 @@
 use gugugaga_kit::element::*;
 use gugugaga_kit::menu::Item;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -38,14 +38,15 @@ pub struct AgentsState {
     open: Option<String>,
     /// The models each one has, as far as it was asked, and when that was.
     models: HashMap<String, Vec<Value>>,
+    /// Last model-discovery failure message per agent, cleared on success.
+    model_errors: HashMap<String, String>,
+    /// Agents currently being probed after an explicit refresh.
+    relisting: HashSet<String>,
     asked: HashMap<String, Instant>,
 }
 
 /// After this long an agent is asked again which models it has: there may be new ones.
 const AGAIN: Duration = Duration::from_secs(5 * 60);
-
-/// Agents that tell which models they have.
-const LISTS_MODELS: [&str; 6] = ["claude", "codex", "antigravity", "opencode", "kilo", "mimo"];
 
 const WAYS: [(&str, Said); 4] = [
     ("ask", ("每次都问", "Ask First")),
@@ -112,6 +113,18 @@ impl Desk {
         &self.settings_view.agents.models
     }
 
+    pub(in crate::desk) fn model_error(&self, agent: &str) -> Option<&str> {
+        self.settings_view
+            .agents
+            .model_errors
+            .get(agent)
+            .map(String::as_str)
+    }
+
+    pub(in crate::desk) fn clear_model_error(&mut self, agent: &str) {
+        self.settings_view.agents.model_errors.remove(agent);
+    }
+
     pub(super) fn load_all_agents(&mut self) {
         self.settings_view.agents.looking = true;
         let request = json!({ "enabledOnly": false });
@@ -124,6 +137,8 @@ impl Desk {
     /// The same after the user installed one, which can change where programs are looked for.
     fn load_all_agents_again(&mut self) {
         self.settings_view.agents.looking = true;
+        self.settings_view.agents.asked.clear();
+        self.settings_view.agents.model_errors.clear();
         let request = json!({ "enabledOnly": false });
         self.client
             .ask("preflight:refreshAgents", vec![request], |desk, found| {
@@ -134,9 +149,13 @@ impl Desk {
 
     fn all_agents_found(&mut self, found: &Value) {
         let found = found.as_array().into_iter().flatten();
+        let list: Vec<String> = found.map(written).collect();
         let own = &mut self.settings_view.agents;
-        own.found = found.map(written).collect();
+        own.found.clone_from(&list);
         (own.known, own.looking) = (true, false);
+        for agent in list {
+            self.need_models(&agent);
+        }
     }
 
     /// Sets or takes away what one agent has of its own in a setting of all.
@@ -150,7 +169,8 @@ impl Desk {
     }
 
     pub(in crate::desk) fn has_models(&self, agent: &str) -> bool {
-        LISTS_MODELS.contains(&agent)
+        matches!(agent, "claude" | "codex")
+            || crate::backend::chat::acp::command_of(agent).is_some()
     }
 
     /// Learns which models an agent has, unless that was found out a moment ago.
@@ -163,12 +183,28 @@ impl Desk {
 
     /// Asks an agent which models it has. It can take some seconds until it answers.
     fn load_models(&mut self, agent: &str) {
+        self.fetch_models(agent, false);
+    }
+
+    /// Forces a fresh live probe of an agent's models, bypassing cached listings.
+    pub(in crate::desk) fn reload_models(&mut self, agent: &str) {
+        self.fetch_models(agent, true);
+    }
+
+    fn fetch_models(&mut self, agent: &str, relist: bool) {
         let own = agent.to_owned();
-        let asked = &mut self.settings_view.agents.asked;
-        asked.insert(own.clone(), Instant::now());
-        let request = json!({ "agent": agent, "waitForListing": true });
+        self.settings_view
+            .agents
+            .asked
+            .insert(own.clone(), Instant::now());
+        if relist {
+            self.settings_view.agents.relisting.insert(own.clone());
+            self.settings_view.agents.model_errors.remove(&own);
+        }
+        let request = json!({ "agent": agent, "waitForListing": true, "relist": relist });
         let list = "agentSession.modelCatalog";
         self.client.call(list, request, move |desk, told| {
+            desk.settings_view.agents.relisting.remove(&own);
             desk.models_told(&own, &told.unwrap_or_default());
         });
     }
@@ -176,9 +212,15 @@ impl Desk {
     /// An agent told which models it has. Without an answer the ones known before stay.
     pub(in crate::desk) fn models_told(&mut self, agent: &str, told: &Value) {
         let models = told["models"].as_array().cloned().unwrap_or_default();
-        let known = &mut self.settings_view.agents.models;
-        if !models.is_empty() || !known.contains_key(agent) {
-            known.insert(agent.to_owned(), models);
+        let own = &mut self.settings_view.agents;
+        if !models.is_empty() {
+            own.models.insert(agent.to_owned(), models);
+            own.model_errors.remove(agent);
+        } else {
+            own.models.entry(agent.to_owned()).or_default();
+            if let Some(err) = told["error"].as_str().filter(|s| !s.trim().is_empty()) {
+                own.model_errors.insert(agent.to_owned(), err.to_owned());
+            }
         }
     }
 
@@ -206,13 +248,42 @@ impl Desk {
     }
 
     fn model_choices(&self, kind: &str) -> Element {
+        let theme = &self.theme;
         let own = &self.settings["agentLaunchChoices"][kind];
         let text = |it: &Value| it.as_str().map(ToOwned::to_owned);
         let now = (text(&own["model"]), text(&own["options"]["effort"]));
         let agent = kind.to_owned();
         let change: Rc<ChangeModel> =
             Rc::new(move |desk, name, value| desk.start_with(&agent, name, value));
-        row(self.model_choosers(kind, now, Offer::Usual, &change)).gap(8.0)
+        let mut controls = self.model_choosers(kind, now, Offer::Usual, &change);
+        let relisting = self.settings_view.agents.relisting.contains(kind);
+        let refresh = if relisting {
+            row([spinner(12.0)]).size(26.0, 26.0).justify(Align::Center)
+        } else {
+            let ag = kind.to_owned();
+            symbol(
+                theme,
+                "arrow.clockwise",
+                self.say("重新获取模型列表", "Refresh model list"),
+                on(move |desk: &mut Self| desk.reload_models(&ag)),
+            )
+            .size(26.0, 26.0)
+        };
+        controls.push(refresh);
+        let top = row(controls).gap(8.0);
+        if self.known_models(kind).is_empty() {
+            if let Some(err) = self.model_error(kind) {
+                let note = if self.chinese {
+                    format!("获取模型失败：{err}")
+                } else {
+                    format!("Failed to list models: {err}")
+                };
+                return column([top, words(note, 11.0, theme.muted_foreground).lines(2)])
+                    .gap(4.0)
+                    .grow();
+            }
+        }
+        top
     }
 
     /// Choosers for the model of an agent and for how hard it thinks, with what is chosen now.
@@ -323,11 +394,21 @@ impl Desk {
         let some = (!text.is_empty()).then(|| json!(text));
         match key.split_once(':') {
             Some(("project", key)) => self.finish_project_text(key, &text),
-            Some(("command", agent)) => self.set_of_agent("agentCmdOverrides", agent, some),
+            Some(("command", agent)) => {
+                self.set_of_agent("agentCmdOverrides", agent, some);
+                self.load_all_agents();
+                self.look_for_agents();
+                if self.has_models(agent) {
+                    self.reload_models(agent);
+                }
+            }
             Some(("arguments", agent)) => self.set_of_agent("agentDefaultArgs", agent, some),
             Some(("variables", agent)) => {
                 let env = Some(read_env(&text)).filter(|it| !it.is_empty());
                 self.set_of_agent("agentDefaultEnv", agent, env.map(Value::Object));
+                if self.has_models(agent) {
+                    self.reload_models(agent);
+                }
             }
             Some(("writer", part)) => {
                 let key = format!("sourceControlAi.{part}");
@@ -698,5 +779,23 @@ mod tests {
     fn writers_are_agents() {
         let all = everyone();
         assert!(WRITERS.iter().all(|it| all.iter().any(|own| own == it)));
+    }
+
+    #[test]
+    fn acp_agents_support_dynamic_model_discovery() {
+        for id in [
+            "antigravity",
+            "opencode",
+            "kimi",
+            "cursor",
+            "copilot",
+            "mimo-code",
+            "qwen-code",
+        ] {
+            assert!(
+                crate::backend::chat::acp::command_of(id).is_some(),
+                "{id} should be discoverable"
+            );
+        }
     }
 }

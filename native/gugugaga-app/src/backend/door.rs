@@ -3,12 +3,13 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::Backend;
+use crate::platform::{LocalListener, LocalStream};
 use crate::terminals::link::socket_in;
 
 pub struct Door {
@@ -24,15 +25,18 @@ impl Door {
 
     /// Opens it. False when another copy of the app already answers there; that one comes forward.
     pub fn open(&self, backend: &Backend) -> bool {
-        if let Ok(mut other) = UnixStream::connect(&self.socket) {
+        if let Ok(mut other) = LocalStream::connect(&self.socket) {
             let _ = other.set_write_timeout(Some(Duration::from_secs(1)));
             let _ = other.write_all(b"{\"op\":\"activate\"}\n");
             return false;
         }
-        let _ = std::fs::create_dir_all(self.socket.parent().unwrap_or(Path::new("/")));
+        if let Some(parent) = self.socket.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let _ = std::fs::remove_file(&self.socket);
-        let listener = UnixListener::bind(&self.socket).and_then(|listener| {
+        let listener = LocalListener::bind(&self.socket).and_then(|listener| {
             // Only this user may knock, which is all the proof a caller needs.
+            #[cfg(unix)]
             std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600))?;
             Ok(listener)
         });
@@ -52,7 +56,7 @@ impl Door {
     }
 }
 
-fn serve(backend: &Backend, stream: &UnixStream) {
+fn serve(backend: &Backend, stream: &LocalStream) {
     let mut writer = stream;
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };

@@ -36,10 +36,25 @@ const NAMED: usize = 5;
 
 /// Other workspaces of the repository whose folders are within this one. They would go with it.
 pub fn nested(folder: &Path) -> Vec<PathBuf> {
+    let canon_folder = crate::platform::strip_unc(
+        folder
+            .canonicalize()
+            .unwrap_or_else(|_| folder.to_path_buf()),
+    );
     let all = checkouts(folder).unwrap_or_default().into_iter();
-    let all = all.map(|it| PathBuf::from(it.path));
-    all.filter(|it| it != folder && it.starts_with(folder) && it.exists())
-        .collect()
+    all.filter_map(|it| {
+        let raw = PathBuf::from(it.path);
+        if !raw.exists() {
+            return None;
+        }
+        let canon = crate::platform::strip_unc(raw.canonicalize().unwrap_or(raw));
+        if canon == canon_folder {
+            return None;
+        }
+        let rel = canon.strip_prefix(&canon_folder).ok()?;
+        Some(folder.join(rel))
+    })
+    .collect()
 }
 
 /// Whether a file is the same in both places.
@@ -205,7 +220,7 @@ mod tests {
         fn new() -> Self {
             let folder = std::env::temp_dir().join(format!("gugugaga-test-{}", new_id()));
             std::fs::create_dir_all(folder.join("main")).unwrap();
-            let repo = Self(folder.canonicalize().unwrap());
+            let repo = Self(crate::platform::strip_unc(folder.canonicalize().unwrap()));
             repo.git("main", &["init", "-q", "-b", "main"]);
             repo.git("main", &["config", "user.name", "t"]);
             repo.git("main", &["config", "user.email", "t@t"]);
