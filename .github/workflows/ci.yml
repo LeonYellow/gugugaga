@@ -33,7 +33,7 @@ jobs:
         run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings
 
       - name: Unit tests (workspace)
-        run: cargo test --manifest-path native/Cargo.toml --workspace
+        run: cargo test --manifest-path native/Cargo.toml --workspace --lib --bins --tests
 
       - name: Build GuguGaga (macOS)
         run: node gugugaga/gugugaga.mjs build
@@ -59,7 +59,7 @@ jobs:
         run: cargo clippy --manifest-path native/Cargo.toml --workspace --lib --bins --tests -- -D warnings
 
       - name: Unit tests (workspace)
-        run: cargo test --manifest-path native/Cargo.toml --workspace
+        run: cargo test --manifest-path native/Cargo.toml --workspace --lib --bins --tests
 
       - name: Build GuguGaga (Windows x64)
         run: node gugugaga/gugugaga.mjs build
