@@ -61,11 +61,11 @@ fn permission(options: &Options) -> (&'static str, &'static str) {
 pub fn start(start: &Start) -> Result<Arc<dyn Driver>, String> {
     let mut command = start.program("codex");
     command.arg("app-server").current_dir(start.folder);
-    // When Codex is bound to a custom provider from Settings -> Models, apply its `-c` config
-    // directly without mutating `~/.codex/config.toml`; otherwise keep custom-provider discovery.
-    if !start.own.codex_extra_args.is_empty() {
-        command.args(&start.own.codex_extra_args);
-    } else if !start.own.env.contains_key("CODEX_HOME") {
+    // When Codex is bound to a custom provider from Settings -> Models, provider routing and auth
+    // are injected via JSON-RPC `thread/start` / `thread/resume` `config` (avoiding Windows `.cmd`
+    // quote mangling and stale `~/.codex/config.toml` conflicts). Only fall back to `served`
+    // discovery when no custom provider is configured.
+    if start.own.codex_thread_config.is_none() && !start.own.env.contains_key("CODEX_HOME") {
         command.args(served::codex_arguments_for(
             Some(start.folder),
             Some(start.own),
@@ -104,9 +104,28 @@ fn begin(codex: &Arc<Codex>, rpc: &Rpc, start: &Start) -> Result<(), String> {
         "cwd": start.folder, "approvalPolicy": approvals, "sandbox": sandbox,
         "model": start.options.get("model"),
     });
+    let mut config_map = serde_json::Map::new();
+    if let Some(bound_cfg) = start
+        .own
+        .codex_thread_config
+        .as_ref()
+        .and_then(Value::as_object)
+    {
+        for (k, v) in bound_cfg {
+            config_map.insert(k.clone(), v.clone());
+        }
+        params["modelProvider"] = json!("gugugaga_bound");
+    }
     if !start.servers.is_empty() {
-        params["config"] = servers::codex(start.servers);
+        if let Some(srv_cfg) = servers::codex(start.servers).as_object() {
+            for (k, v) in srv_cfg {
+                config_map.insert(k.clone(), v.clone());
+            }
+        }
         lock(&codex.state).servers = servers::names(start.servers);
+    }
+    if !config_map.is_empty() {
+        params["config"] = Value::Object(config_map);
     }
     let opened = match start.resume {
         Some(thread) => {

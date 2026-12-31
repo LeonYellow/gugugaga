@@ -117,6 +117,8 @@ struct Inner {
     /// Counts the starts of the program, so what an old one says late is not taken for the new one's.
     fence: u64,
     driver: Option<Arc<dyn Driver>>,
+    /// Custom model provider id active on `driver` (if launched against a configured provider).
+    active_provider_id: Option<String>,
     starting: bool,
     ready: bool,
     /// The program was given a message.
@@ -495,6 +497,7 @@ impl Chat {
             news: Vec::new(),
             fence: 1,
             driver: None,
+            active_provider_id: None,
             starting: false,
             ready: false,
             used: false,
@@ -569,6 +572,39 @@ impl Chat {
 
     pub fn agent(&self) -> String {
         lock(&self.inner).agent.clone()
+    }
+
+    pub fn active_provider_id(&self) -> Option<String> {
+        lock(&self.inner).active_provider_id.clone()
+    }
+
+    /// Resets any idle/warmed driver and clears stale persisted thread handles after a model
+    /// provider binding or credential change, preserving conversation history via catch-up bridge.
+    pub fn reset_provider_driver(&self) {
+        let mut inner = lock(&self.inner);
+        let agent = inner.agent.clone();
+        inner.session = None;
+        inner.sessions.remove(&agent);
+        inner.active_provider_id = None;
+        if inner.working() {
+            self.save(&inner);
+            return;
+        }
+        let had_driver = inner.driver.is_some() || inner.starting;
+        if had_driver {
+            self.stop_locked(&mut inner);
+        }
+        let has_messages = inner
+            .journal
+            .items()
+            .iter()
+            .any(|it| it.body["kind"] == "message");
+        if has_messages {
+            inner.needs_catchup = true;
+            inner.catchup_since = Some(0);
+        }
+        self.save(&inner);
+        self.publish(&mut inner, &[]);
     }
 
     pub fn fence(&self) -> u64 {
@@ -1456,7 +1492,9 @@ impl Chat {
         };
         let instructions: Option<String> = None;
         let servers: Vec<Value> = Vec::new();
-        let program = super::super::installed::own(&self.backend, &agent);
+        let program =
+            super::super::installed::own_for_model(&self.backend, &agent, options.get("model"));
+        let active_provider_id = program.provider_id.clone();
         let own = self.own.clone();
         let hear: Hear = Arc::new(move |said: Said| {
             if let Some(chat) = own.upgrade() {
@@ -1508,10 +1546,12 @@ impl Chat {
                     inner.journal.put(&id, note, None, None);
                 }
                 inner.driver = Some(driver);
+                inner.active_provider_id = active_provider_id;
                 self.go_on(&mut inner);
                 self.publish(&mut inner, &[]);
             }
             Err(error) => {
+                inner.active_provider_id = None;
                 inner.outbox.clear();
                 self.end_turn(&mut inner, "failure", Some(&error), None);
             }
@@ -1689,14 +1729,31 @@ impl Chat {
             } else {
                 inner.options.0.insert(name.into(), json!(value));
             }
+            let mut provider_changed = false;
             if name == "model" {
-                inner.model = Some(value.into());
+                inner.model = (!value.is_empty()).then(|| value.into());
+                let resolved_pid = self
+                    .backend
+                    .model_providers
+                    .resolve_for(
+                        &self.backend,
+                        &inner.agent,
+                        (!value.is_empty()).then_some(value),
+                    )
+                    .map(|b| b.id);
+                if (inner.driver.is_some() || inner.starting)
+                    && inner.active_provider_id != resolved_pid
+                {
+                    provider_changed = true;
+                }
             }
             self.save(&inner);
             let (driver, options) = (inner.driver.clone(), inner.options.clone());
             self.tell_status(&mut inner);
             drop(inner);
-            if driver.is_some_and(|it| !it.set(name, &options)) && name == "model" {
+            if provider_changed {
+                self.reset_provider_driver();
+            } else if driver.is_some_and(|it| !it.set(name, &options)) && name == "model" {
                 // Only a program that was started later knows this model, and so does the next one.
                 self.rest(Some(Duration::ZERO));
             }
@@ -2115,6 +2172,7 @@ impl Chat {
         if let Some(driver) = inner.driver.take() {
             driver.stop();
         }
+        inner.active_provider_id = None;
         inner.end_helpers();
         if inner.turn.is_some() {
             self.end_turn(inner, "cancellation", None, None);
@@ -2191,10 +2249,18 @@ impl Chat {
             }
             Said::Models(models) => {
                 let agent = inner.agent.clone();
-                self.backend
-                    .chats
-                    .models
-                    .record_live(&self.backend, &agent, models);
+                // Do not let Codex/CLI default `model/list` overwrite a bound custom provider's catalog.
+                if self
+                    .backend
+                    .model_providers
+                    .catalog_models_for(&self.backend, &agent)
+                    .is_none()
+                {
+                    self.backend
+                        .chats
+                        .models
+                        .record_live(&self.backend, &agent, models);
+                }
             }
             Said::Account(account) => {
                 if inner.agent == "claude" {

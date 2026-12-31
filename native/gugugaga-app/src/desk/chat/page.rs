@@ -2261,22 +2261,28 @@ impl Page {
         .gap(8.0)
     }
 
-    /// How to go on when nobody is signed in to the agent.
+    /// How to go on when nobody is signed in to the agent (or a custom model provider needs auth/binding).
     fn sign_in(&self) -> Element {
         let theme = &self.theme;
         let name = crate::desk::agents::name(&self.agent);
         let hint = if self.chinese {
-            format!("看起来 {name} 还没有登录。在终端里打开它，按提示登录，再回来重新发送。")
+            format!("看起来 {name} 还没有登录或接口鉴权失败。可以在终端里登录，或前往「设置 → 模型」检查 API Key 与智能体绑定。")
         } else {
-            format!("Nobody seems to be signed in to {name}. Open it in a terminal, sign in there, and send this again.")
+            format!("{name} does not seem to be signed in or API authentication failed. Sign in from a terminal, or check your API key and agent binding in Settings → Models.")
         };
         let agent = self.agent.clone();
         let open = on(move |desk| desk.start_agent(&agent, Start::default()));
         let title = self.say("在终端里登录", "Sign In in a Terminal");
         let open = button(theme, title, Kind::Secondary, open);
+        let check_models = button(
+            theme,
+            self.say("检查模型接口", "Check Model Providers"),
+            Kind::Quiet,
+            on(|desk| desk.open_settings(crate::desk::settings::Page::Models)),
+        );
         column([
             words(hint, SMALL, theme.muted_foreground).lines(3),
-            row([open]),
+            row([open, check_models]).gap(8.0),
         ])
         .gap(8.0)
     }

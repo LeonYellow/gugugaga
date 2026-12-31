@@ -198,7 +198,17 @@ impl Desk {
     }
 
     pub(in crate::desk) fn hear_model_providers_changed(&mut self, snap: &Value) {
+        let previous: Vec<String> = self.settings_view.models.bindings.keys().cloned().collect();
         self.settings_view.models.apply_snapshot(snap);
+        let mut affected: HashSet<String> = previous.into_iter().collect();
+        for ag in self.settings_view.models.bindings.keys() {
+            affected.insert(ag.clone());
+        }
+        for ag in affected {
+            if self.has_models(&ag) {
+                self.reload_models(&ag);
+            }
+        }
     }
 
     pub(in crate::desk) fn bind_agent_to_provider(
@@ -1205,9 +1215,29 @@ impl Desk {
                     })),
             );
         }
+        let any_bound = BINDABLE_AGENTS
+            .iter()
+            .any(|ag| own.bindings.get(*ag).map(String::as_str) == Some(pid.as_str()));
+        let agents_body = if any_bound {
+            row(agent_chips).gap(5.0).wrap().grow()
+        } else {
+            column([
+                row(agent_chips).gap(5.0).wrap(),
+                words(
+                    self.say(
+                        "点选上方智能体即可绑定启用，高亮显示「在用」后对新旧会话立即生效",
+                        "Click any agent above to activate; once highlighted Active it applies to chats immediately",
+                    ),
+                    11.0,
+                    theme.muted_foreground,
+                ),
+            ])
+            .gap(5.0)
+            .grow()
+        };
         let agents_row = row([
             words(self.say("智能体", "Agents"), 12.0, theme.muted_foreground).width(46.0),
-            row(agent_chips).gap(5.0).wrap().grow(),
+            agents_body,
         ])
         .gap(10.0);
 

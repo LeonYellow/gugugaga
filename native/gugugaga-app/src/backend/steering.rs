@@ -402,10 +402,31 @@ fn plan(
     let settings = backend.preferences.settings();
     let prompt = prompt.unwrap_or_default();
     let mut launched = recipe::launch(&settings, agent, &setup, prompt);
-    for (k, v) in backend.model_providers.env_for_agent(backend, agent) {
+    for (k, v) in backend
+        .model_providers
+        .env_for_agent_model(backend, agent, model)
+    {
         launched.env.entry(k).or_insert(json!(v));
     }
     Ok(launched)
+}
+
+fn quote_shell_arg(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '+')
+        });
+    if plain {
+        return arg.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
 }
 
 /// Codex on this computer, as the user starts it usually, is told of the models its provider has
@@ -422,10 +443,7 @@ fn with_models(backend: &Backend, workspace: &str, command: &str) -> String {
         let folder = backend.workspace_folder(workspace).unwrap_or_default();
         Chats::codex_arguments(&folder)
     };
-    let words: Vec<String> = more
-        .iter()
-        .map(|it| format!("'{}'", it.replace('\'', r"'\''")))
-        .collect();
+    let words: Vec<String> = more.iter().map(|it| quote_shell_arg(it)).collect();
     if words.is_empty() {
         return command.to_owned();
     }

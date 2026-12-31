@@ -229,11 +229,7 @@ fn printed(mut command: Command) -> Option<Vec<u8>> {
 
 fn remember_own(own: Option<&Own>) {
     if let Some(own) = own {
-        *lock(&CUSTOM) = Some(Own {
-            command: own.command.clone(),
-            env: own.env.clone(),
-            codex_extra_args: own.codex_extra_args.clone(),
-        });
+        *lock(&CUSTOM) = Some(own.clone());
     }
 }
 

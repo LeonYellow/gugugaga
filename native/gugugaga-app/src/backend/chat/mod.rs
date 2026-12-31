@@ -79,6 +79,20 @@ impl Chats {
         }
     }
 
+    /// Stops idle/warmed chat drivers and clears stale provider threads when a custom model
+    /// provider is saved, edited, deleted, scanned, or bound/unbound, so the very next turn
+    /// launches cleanly against the updated provider configuration.
+    pub fn reset_agent_drivers(&self, agents: &[String], provider_id: Option<&str>) {
+        let open_chats: Vec<Arc<Chat>> = lock(&self.open).values().cloned().collect();
+        for chat in open_chats {
+            let matches_agent = agents.iter().any(|ag| ag == &chat.agent());
+            let matches_provider =
+                provider_id.is_some_and(|pid| chat.active_provider_id().as_deref() == Some(pid));
+            if matches_agent || matches_provider {
+                chat.reset_provider_driver();
+            }
+        }
+    }
     /// Ends the agents of a workspace that goes to sleep, and names their chats.
     pub fn sleep(&self, workspace: &str) -> Vec<String> {
         let all: Vec<_> = lock(&self.open)

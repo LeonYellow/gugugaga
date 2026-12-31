@@ -676,7 +676,9 @@ fn probe_codex(backend: &Backend) -> Result<Vec<Value>, String> {
     let mut cmd = super::super::installed::command_for(backend, "codex", "codex");
     cmd.args(["app-server", "-c", "project_root_markers=[]"]);
     // With these it also lists what its provider serves and it was not told of.
-    if !own.env.contains_key("CODEX_HOME") {
+    if !own.codex_extra_args.is_empty() {
+        cmd.args(&own.codex_extra_args);
+    } else if !own.env.contains_key("CODEX_HOME") {
         cmd.args(served::codex_arguments_for(None, Some(&own)));
     }
     let requests = [

@@ -53,13 +53,17 @@ impl Options {
 }
 
 /// How the user wants an agent's program to be run, wherever it is.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Own {
     /// Their command for it, in words. Empty when it is the usual one.
     pub command: Vec<String>,
     pub env: Map<String, Value>,
-    /// Extra `-c ...` arguments injected when Codex is bound to a custom model provider.
+    /// Resolved custom model provider id (if any) used to launch this driver.
+    pub provider_id: Option<String>,
+    /// Extra `-c ...` arguments injected when Codex CLI runs against a custom model provider.
     pub codex_extra_args: Vec<String>,
+    /// Structured JSON-RPC `config` override for Codex `thread/start` and `thread/resume`.
+    pub codex_thread_config: Option<Value>,
 }
 
 pub struct Start<'a> {

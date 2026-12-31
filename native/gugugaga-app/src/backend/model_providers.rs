@@ -6,14 +6,22 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::document::write_whole;
 use super::web::Request;
-use super::{new_id, now, Answer, Backend, Call, Document, Reply};
+use super::{finish, new_id, now, programs, Answer, Backend, Call, Document, Reply};
+use crate::host::lock;
 
 const PROBE_TIMEOUT_SECS: u32 = 20;
 const MAX_RESPONSE_BYTES: u64 = 16 << 20;
 const SECRETS_KEY: &str = "modelProviderKeys";
+/// Non-`GUGUGAGA_*` env var name so `terminals.rs` never strips it when launching Codex in a PTY.
+pub const CODEX_ENV_KEY: &str = "CODEX_BOUND_API_KEY";
+
+static BUNDLED_CODEX_MODELS: OnceLock<Mutex<Option<Vec<Value>>>> = OnceLock::new();
 
 /// Agents shown as binding chips on each provider card (matching the 1:1 reference UI).
 pub const BINDABLE_AGENTS: [&str; 8] = [
@@ -60,14 +68,8 @@ impl ModelProviders {
         self.doc.flush();
     }
 
-    /// Returns the provider currently bound to `agent`, if any (along with its API key from secrets).
-    pub fn bound_for(&self, backend: &Backend, agent: &str) -> Option<BoundProvider> {
-        let doc = self.doc.read();
-        let provider_id = doc["bindings"][agent].as_str().filter(|s| !s.is_empty())?;
-        let raw = doc["providers"]
-            .as_array()?
-            .iter()
-            .find(|p| p["id"].as_str() == Some(provider_id))?;
+    fn build_bound(&self, backend: &Backend, raw: &Value) -> Option<BoundProvider> {
+        let provider_id = raw["id"].as_str().filter(|s| !s.is_empty())?;
         let keys = backend.secrets.get(SECRETS_KEY);
         let api_key = keys[provider_id].as_str().unwrap_or_default().to_owned();
         Some(BoundProvider {
@@ -88,18 +90,58 @@ impl ModelProviders {
         })
     }
 
-    /// Environment variables to inject when starting `agent` against its bound model provider.
-    pub fn env_for_agent(&self, backend: &Backend, agent: &str) -> Vec<(String, String)> {
-        let Some(bound) = self.bound_for(backend, agent) else {
-            return Vec::new();
-        };
+    /// Returns the provider currently bound to `agent`, if any (along with its API key from secrets).
+    pub fn bound_for(&self, backend: &Backend, agent: &str) -> Option<BoundProvider> {
+        let doc = self.doc.read();
+        let provider_id = doc["bindings"][agent].as_str().filter(|s| !s.is_empty())?;
+        let raw = doc["providers"]
+            .as_array()?
+            .iter()
+            .find(|p| p["id"].as_str() == Some(provider_id))?;
+        self.build_bound(backend, raw)
+    }
+
+    /// Resolves the active custom provider for `agent`, preferring an explicit agent binding and
+    /// falling back to a compatible configured provider when the user explicitly selected one of
+    /// its custom models (so selecting a custom model never leaks to official endpoints with 401).
+    pub fn resolve_for(
+        &self,
+        backend: &Backend,
+        agent: &str,
+        selected_model: Option<&str>,
+    ) -> Option<BoundProvider> {
+        if let Some(bound) = self.bound_for(backend, agent) {
+            return Some(bound);
+        }
+        let wanted = selected_model.map(str::trim).filter(|s| !s.is_empty())?;
+        let doc = self.doc.read();
+        let providers = doc["providers"].as_array()?;
+        let found = providers.iter().find(|p| {
+            let base = p["baseUrl"].as_str().unwrap_or_default().trim();
+            if base.is_empty() {
+                return false;
+            }
+            let proto = normalize_protocol(p["protocol"].as_str().unwrap_or("openai"));
+            if !protocol_matches_agent(proto, agent) {
+                return false;
+            }
+            provider_owns_model(p, wanted)
+        })?;
+        self.build_bound(backend, found)
+    }
+
+    /// Environment variables to inject for a specific resolved [`BoundProvider`].
+    pub fn env_for_bound(bound: &BoundProvider, agent: &str) -> Vec<(String, String)> {
         if bound.base_url.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
         match agent {
             "claude" => {
-                out.push(("ANTHROPIC_BASE_URL".into(), bound.base_url.clone()));
+                out.push((
+                    "ANTHROPIC_BASE_URL".into(),
+                    anthropic_base_url(&bound.base_url),
+                ));
                 if !bound.api_key.is_empty() {
                     out.push(("ANTHROPIC_AUTH_TOKEN".into(), bound.api_key.clone()));
                     out.push(("ANTHROPIC_API_KEY".into(), bound.api_key.clone()));
@@ -107,12 +149,15 @@ impl ModelProviders {
             }
             "codex" => {
                 if !bound.api_key.is_empty() {
-                    out.push(("GUGUGAGA_MODEL_PROVIDER_KEY".into(), bound.api_key.clone()));
+                    out.push((CODEX_ENV_KEY.into(), bound.api_key.clone()));
                 }
             }
             _ => {
                 if bound.protocol == "anthropic" {
-                    out.push(("ANTHROPIC_BASE_URL".into(), bound.base_url.clone()));
+                    out.push((
+                        "ANTHROPIC_BASE_URL".into(),
+                        anthropic_base_url(&bound.base_url),
+                    ));
                     if !bound.api_key.is_empty() {
                         out.push(("ANTHROPIC_API_KEY".into(), bound.api_key.clone()));
                         out.push(("ANTHROPIC_AUTH_TOKEN".into(), bound.api_key.clone()));
@@ -128,46 +173,92 @@ impl ModelProviders {
         out
     }
 
-    /// Extra `-c ...` CLI arguments for Codex when bound to a custom provider, plus a generated
-    /// `codex-bound-models.json` catalog so Codex immediately recognizes every pinned/scanned model
-    /// without mutating `~/.codex/config.toml`.
+    /// Environment variables to inject when starting `agent`, optionally matching `selected_model`.
+    pub fn env_for_agent_model(
+        &self,
+        backend: &Backend,
+        agent: &str,
+        selected_model: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let Some(bound) = self.resolve_for(backend, agent, selected_model) else {
+            return Vec::new();
+        };
+        Self::env_for_bound(&bound, agent)
+    }
+
+    /// Structured JSON-RPC `config` object passed inside Codex `thread/start` and `thread/resume`.
+    ///
+    /// Delivering provider routing and bearer auth directly over the private JSON-RPC stdin pipe
+    /// avoids Windows `.cmd` argument-quoting corruption and overrides stale `~/.codex/config.toml`
+    /// settings without mutating user files.
+    pub fn codex_thread_config_for_bound(&self, bound: &BoundProvider) -> Option<Value> {
+        if bound.base_url.is_empty() {
+            return None;
+        }
+        let display_name = if bound.name.trim().is_empty() {
+            "gugugaga_bound"
+        } else {
+            bound.name.trim()
+        };
+        let mut provider = json!({
+            "name": display_name,
+            "base_url": bound.base_url,
+            "wire_api": "responses",
+            "requires_openai_auth": false,
+        });
+        if !bound.api_key.is_empty() {
+            provider["experimental_bearer_token"] = json!(bound.api_key);
+        }
+        Some(json!({
+            "model_provider": "gugugaga_bound",
+            "model_providers": {
+                "gugugaga_bound": provider,
+            },
+        }))
+    }
+
+    /// Extra unquoted `-c ...` CLI arguments for Codex CLI / terminal launches against `bound`.
+    /// Uses plain TOML-safe values (no embedded double quotes) so Windows `cmd.exe` / `.cmd` shims
+    /// never mangle arguments, and only passes `model_catalog_json` when cloned from a valid Codex
+    /// bundled model template.
+    pub fn codex_args_for_bound(&self, backend: &Backend, bound: &BoundProvider) -> Vec<String> {
+        if bound.base_url.is_empty() {
+            return Vec::new();
+        }
+        let safe_name = toml_plain_name(&bound.name);
+        let mut args = vec![
+            "-c".into(),
+            "model_provider=gugugaga_bound".into(),
+            "-c".into(),
+            format!("model_providers.gugugaga_bound.name={safe_name}"),
+            "-c".into(),
+            format!("model_providers.gugugaga_bound.base_url={}", bound.base_url),
+            "-c".into(),
+            "model_providers.gugugaga_bound.wire_api=responses".into(),
+            "-c".into(),
+            "model_providers.gugugaga_bound.requires_openai_auth=false".into(),
+        ];
+        if !bound.api_key.is_empty() {
+            args.push("-c".into());
+            args.push(format!(
+                "model_providers.gugugaga_bound.env_key={CODEX_ENV_KEY}"
+            ));
+        }
+        if let Some(catalog_path) = self.write_codex_catalog(backend, bound) {
+            let clean_path = catalog_path.to_string_lossy().replace('\\', "/");
+            args.push("-c".into());
+            args.push(format!("model_catalog_json={clean_path}"));
+        }
+        args
+    }
+
+    /// Extra `-c ...` CLI arguments for Codex when bound to a custom provider (used for terminals
+    /// and model probing).
     pub fn codex_args_for(&self, backend: &Backend) -> Vec<String> {
         let Some(bound) = self.bound_for(backend, "codex") else {
             return Vec::new();
         };
-        if bound.base_url.is_empty() {
-            return Vec::new();
-        }
-        let mut args = vec![
-            "-c".into(),
-            "model_provider=\"gugugaga_bound\"".into(),
-            "-c".into(),
-            format!(
-                "model_providers.gugugaga_bound.name={}",
-                json!(bound.name.as_str())
-            ),
-            "-c".into(),
-            format!(
-                "model_providers.gugugaga_bound.base_url={}",
-                json!(bound.base_url.as_str())
-            ),
-            "-c".into(),
-            "model_providers.gugugaga_bound.wire_api=\"responses\"".into(),
-        ];
-        if !bound.api_key.is_empty() {
-            args.push("-c".into());
-            args.push(
-                "model_providers.gugugaga_bound.env_key=\"GUGUGAGA_MODEL_PROVIDER_KEY\"".into(),
-            );
-        }
-        if let Some(catalog_path) = self.write_codex_catalog(&bound) {
-            args.push("-c".into());
-            args.push(format!(
-                "model_catalog_json={}",
-                json!(catalog_path.to_string_lossy())
-            ));
-        }
-        args
+        self.codex_args_for_bound(backend, &bound)
     }
 
     /// Returns formatted `AgentSessionModelOption` entries when `agent` is bound to a custom
@@ -221,47 +312,13 @@ impl ModelProviders {
         (!rows.is_empty()).then_some(rows)
     }
 
-    fn write_codex_catalog(&self, bound: &BoundProvider) -> Option<PathBuf> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut models: Vec<Value> = Vec::new();
-        let mut push_model = |id: &str, display: &str, priority: i64| {
-            if id.is_empty() || !seen.insert(id.to_owned()) {
-                return;
-            }
-            models.push(json!({
-                "slug": id,
-                "display_name": display,
-                "description": bound.name,
-                "priority": priority,
-                "visibility": "list",
-                "default_reasoning_level": "medium",
-                "supported_reasoning_levels": [
-                    { "effort": "low", "description": "Fast responses" },
-                    { "effort": "medium", "description": "Balanced reasoning" },
-                    { "effort": "high", "description": "Deep reasoning" }
-                ],
-                "shell_type": "shell_command",
-                "supports_parallel_tool_calls": true,
-            }));
-        };
-        let mut priority = 0i64;
-        for id in &bound.pinned_models {
-            let display = bound
-                .available_models
-                .iter()
-                .find(|m| m["id"].as_str() == Some(id.as_str()))
-                .and_then(|m| m["label"].as_str())
-                .unwrap_or(id);
-            push_model(id, display, priority);
-            priority += 1;
-        }
-        for m in &bound.available_models {
-            if let Some(id) = m["id"].as_str() {
-                let display = m["label"].as_str().unwrap_or(id);
-                push_model(id, display, priority);
-                priority += 1;
-            }
-        }
+    fn write_codex_catalog(&self, backend: &Backend, bound: &BoundProvider) -> Option<PathBuf> {
+        // Codex strictly validates every field of `ModelInfo` (such as `supported_in_api`,
+        // `input_modalities`, `truncation_policy`, etc.). Clone real entries from the installed
+        // Codex binary's bundled catalog; if unavailable, omit `model_catalog_json` cleanly rather
+        // than writing an incomplete file that would abort Codex on startup.
+        let bundled = load_bundled_codex_models(backend)?;
+        let models = build_codex_catalog_entries(bound, &bundled);
         if models.is_empty() {
             return None;
         }
@@ -372,7 +429,7 @@ impl ModelProviders {
             }
             agents_bound_to(doc, &id)
         });
-        invalidate_agents(backend, &affected_agents);
+        invalidate_agents(backend, &affected_agents, Some(&id));
         let snap = self.snapshot(backend);
         backend.emit_all("modelProviders:changed", &json!([snap]));
         Ok(json!({ "id": id, "snapshot": snap }))
@@ -407,7 +464,7 @@ impl ModelProviders {
             }
             bound
         });
-        invalidate_agents(backend, &affected);
+        invalidate_agents(backend, &affected, Some(id));
         let snap = self.snapshot(backend);
         backend.emit_all("modelProviders:changed", &json!([snap]));
         Ok(snap)
@@ -445,7 +502,7 @@ impl ModelProviders {
                 }
             }
         });
-        invalidate_agents(backend, &[agent.to_owned()]);
+        invalidate_agents(backend, &[agent.to_owned()], None);
         let snap = self.snapshot(backend);
         backend.emit_all("modelProviders:changed", &json!([snap]));
         Ok(snap)
@@ -477,7 +534,7 @@ impl ModelProviders {
             }
             agents_bound_to(doc, provider_id)
         });
-        invalidate_agents(backend, &affected);
+        invalidate_agents(backend, &affected, Some(provider_id));
         let snap = self.snapshot(backend);
         backend.emit_all("modelProviders:changed", &json!([snap]));
         Ok(snap)
@@ -488,20 +545,23 @@ impl ModelProviders {
         let fetched = fetch_provider_models(&protocol, &base_url, &api_key);
         let stamp = now();
         let (result, affected) = match fetched {
-            Ok(models) => {
+            Ok((models, effective_base)) => {
                 let count = models.len();
+                let caps = probe_endpoint_capabilities(&protocol, &effective_base, &api_key);
                 let affected = self.doc.change(|doc| {
                     if let Some(p) = doc["providers"].as_array_mut().and_then(|list| {
                         list.iter_mut()
                             .find(|p| p["id"].as_str() == Some(provider_id))
                     }) {
+                        if protocol == "openai" && effective_base != base_url {
+                            p["baseUrl"] = json!(effective_base);
+                        }
                         p["availableModels"] = json!(models);
                         p["scannedAt"] = json!(stamp);
                         p["verifiedAt"] = json!(stamp);
                         p["verifyOk"] = json!(true);
                         p["verifyError"] = Value::Null;
-                        p["capabilities"] =
-                            probe_endpoint_capabilities(&protocol, &base_url, &api_key);
+                        p["capabilities"] = caps;
                         // Pre-pin up to 3 discovered models when the user hasn't pinned any yet.
                         if string_list(&p["pinnedModels"]).is_empty() {
                             let initial: Vec<String> = models
@@ -530,7 +590,7 @@ impl ModelProviders {
                 (Err(err), Vec::new())
             }
         };
-        invalidate_agents(backend, &affected);
+        invalidate_agents(backend, &affected, Some(provider_id));
         let snap = self.snapshot(backend);
         backend.emit_all("modelProviders:changed", &json!([snap]));
         match result {
@@ -543,27 +603,38 @@ impl ModelProviders {
         let (protocol, base_url, api_key) = self.credentials_for(backend, provider_id)?;
         let checked = fetch_provider_models(&protocol, &base_url, &api_key);
         let stamp = now();
-        let (ok, err_msg) = match checked {
-            Ok(models) => {
-                self.doc.change(|doc| {
+        let (ok, err_msg, affected) = match checked {
+            Ok((models, effective_base)) => {
+                let caps = probe_endpoint_capabilities(&protocol, &effective_base, &api_key);
+                let affected = self.doc.change(|doc| {
+                    let mut changed = false;
                     if let Some(p) = doc["providers"].as_array_mut().and_then(|list| {
                         list.iter_mut()
                             .find(|p| p["id"].as_str() == Some(provider_id))
                     }) {
+                        if protocol == "openai" && effective_base != base_url {
+                            p["baseUrl"] = json!(effective_base);
+                            changed = true;
+                        }
                         p["verifiedAt"] = json!(stamp);
                         p["verifyOk"] = json!(true);
                         p["verifyError"] = Value::Null;
-                        p["capabilities"] =
-                            probe_endpoint_capabilities(&protocol, &base_url, &api_key);
+                        p["capabilities"] = caps;
                         if p["availableModels"].as_array().is_none_or(Vec::is_empty)
                             && !models.is_empty()
                         {
                             p["availableModels"] = json!(models);
                             p["scannedAt"] = json!(stamp);
+                            changed = true;
                         }
                     }
+                    if changed {
+                        agents_bound_to(doc, provider_id)
+                    } else {
+                        Vec::new()
+                    }
                 });
-                (true, None)
+                (true, None, affected)
             }
             Err(err) => {
                 self.doc.change(|doc| {
@@ -576,45 +647,71 @@ impl ModelProviders {
                         p["verifyError"] = json!(err);
                     }
                 });
-                (false, Some(err))
+                (false, Some(err), Vec::new())
             }
         };
+        if !affected.is_empty() {
+            invalidate_agents(backend, &affected, Some(provider_id));
+        }
         let snap = self.snapshot(backend);
         backend.emit_all("modelProviders:changed", &json!([snap]));
         Ok(json!({ "ok": ok, "error": err_msg, "snapshot": snap }))
     }
 
     /// Imports custom `[model_providers.*]` entries from `~/.codex/config.toml` if present and not
-    /// already added.
+    /// already added, automatically binding Codex when it is not yet bound.
     fn import_from_codex(&self, backend: &Backend) -> Answer {
         let cfg_path = backend.home.join(".codex/config.toml");
         let text = std::fs::read_to_string(&cfg_path)
             .map_err(|_| format!("Config not found: {}", cfg_path.display()))?;
-        let parsed = parse_codex_toml_providers(&text);
+        let (active_pid, parsed) = parse_codex_toml_providers_with_active(&text);
         if parsed.is_empty() {
             return Err("No custom model_providers found in ~/.codex/config.toml".into());
         }
         let mut added = 0usize;
-        for (name, base_url, token, default_model) in parsed {
-            let already = self.doc.read()["providers"].as_array().is_some_and(|list| {
+        let mut active_saved_id: Option<String> = None;
+        let mut first_saved_id: Option<String> = None;
+        for (pid, name, base_url, token, default_model) in parsed {
+            let existing_id = self.doc.read()["providers"].as_array().and_then(|list| {
                 list.iter()
-                    .any(|p| p["baseUrl"].as_str() == Some(base_url.as_str()))
+                    .find(|p| p["baseUrl"].as_str() == Some(base_url.as_str()))
+                    .and_then(|p| p["id"].as_str())
+                    .map(ToOwned::to_owned)
             });
-            if already {
-                continue;
+            let saved_id = if let Some(eid) = existing_id {
+                Some(eid)
+            } else {
+                let pinned: Vec<String> = default_model.into_iter().collect();
+                match self.save(
+                    backend,
+                    &json!({
+                        "name": name,
+                        "protocol": "openai",
+                        "baseUrl": base_url,
+                        "apiKey": token,
+                        "pinnedModels": pinned,
+                    }),
+                ) {
+                    Ok(res) => {
+                        added += 1;
+                        res["id"].as_str().map(ToOwned::to_owned)
+                    }
+                    Err(_) => None,
+                }
+            };
+            if let Some(sid) = saved_id {
+                if first_saved_id.is_none() {
+                    first_saved_id = Some(sid.clone());
+                }
+                if !active_pid.is_empty() && pid == active_pid {
+                    active_saved_id = Some(sid);
+                }
             }
-            let pinned: Vec<String> = default_model.into_iter().collect();
-            let _ = self.save(
-                backend,
-                &json!({
-                    "name": name,
-                    "protocol": "openai",
-                    "baseUrl": base_url,
-                    "apiKey": token,
-                    "pinnedModels": pinned,
-                }),
-            );
-            added += 1;
+        }
+        if self.bound_for(backend, "codex").is_none() {
+            if let Some(target_id) = active_saved_id.or(first_saved_id) {
+                let _ = self.bind(backend, "codex", Some(&target_id));
+            }
         }
         Ok(json!({ "added": added, "snapshot": self.snapshot(backend) }))
     }
@@ -747,7 +844,7 @@ impl ModelProviders {
         let mut found = Vec::new();
         for (name, base_url) in targets {
             match fetch_provider_models("openai", base_url, "") {
-                Ok(models) => found.push(json!({
+                Ok((models, _)) => found.push(json!({
                     "name": name,
                     "baseUrl": base_url,
                     "available": true,
@@ -883,9 +980,138 @@ fn agents_bound_to(doc: &Value, provider_id: &str) -> Vec<String> {
         .collect()
 }
 
-fn invalidate_agents(backend: &Backend, agents: &[String]) {
-    if !agents.is_empty() {
+fn protocol_matches_agent(protocol: &str, agent: &str) -> bool {
+    match agent {
+        "claude" => protocol == "anthropic",
+        "codex" => protocol == "openai",
+        _ => true,
+    }
+}
+
+fn provider_owns_model(provider: &Value, model_id: &str) -> bool {
+    let in_pinned = provider["pinnedModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|id| id.trim() == model_id);
+    if in_pinned {
+        return true;
+    }
+    provider["availableModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str())
+        .any(|id| id.trim() == model_id)
+}
+
+fn anthropic_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_owned()
+}
+
+/// Returns a TOML-safe plain identifier for `-c model_providers.gugugaga_bound.name=<val>` so
+/// Windows `cmd.exe` / `.cmd` shims never encounter embedded quotes or spaces.
+fn toml_plain_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.chars().all(|c| c.is_ascii_digit() || c == '_')
+    {
+        "gugugaga_bound".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn load_bundled_codex_models(backend: &Backend) -> Option<Vec<Value>> {
+    let cache = BUNDLED_CODEX_MODELS.get_or_init(Mutex::default);
+    if let Some(cached) = lock(cache).as_ref() {
+        return (!cached.is_empty()).then(|| cached.clone());
+    }
+    let bin = super::installed::program_path(backend, "codex", Some("codex"))?;
+    let mut cmd = programs::command(&bin.to_string_lossy());
+    cmd.args(["debug", "models", "--bundled"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let started = Instant::now();
+    let child = cmd.spawn().ok()?;
+    let ended = finish::wait(child, 16 << 20, |_| {
+        started.elapsed() > Duration::from_secs(6)
+    })
+    .ok()?;
+    if !ended.status.is_some_and(|s| s.success()) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&ended.stdout).ok()?;
+    let models = parsed["models"].as_array().cloned().unwrap_or_default();
+    if models.is_empty() {
+        return None;
+    }
+    *lock(cache) = Some(models.clone());
+    Some(models)
+}
+
+fn build_codex_catalog_entries(bound: &BoundProvider, bundled: &[Value]) -> Vec<Value> {
+    let Some(template) = bundled.first() else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut models: Vec<Value> = Vec::new();
+    let mut push_model = |id: &str, display: &str, priority: i64| {
+        if id.is_empty() || !seen.insert(id.to_owned()) {
+            return;
+        }
+        let mut entry = bundled
+            .iter()
+            .find(|m| m["slug"].as_str() == Some(id))
+            .cloned()
+            .unwrap_or_else(|| template.clone());
+        entry["slug"] = json!(id);
+        entry["display_name"] = json!(display);
+        entry["description"] = json!(bound.name);
+        entry["priority"] = json!(priority);
+        entry["visibility"] = json!("list");
+        models.push(entry);
+    };
+    let mut priority = 0i64;
+    for id in &bound.pinned_models {
+        let display = bound
+            .available_models
+            .iter()
+            .find(|m| m["id"].as_str() == Some(id.as_str()))
+            .and_then(|m| m["label"].as_str())
+            .unwrap_or(id);
+        push_model(id, display, priority);
+        priority += 1;
+    }
+    for m in &bound.available_models {
+        if let Some(id) = m["id"].as_str() {
+            let display = m["label"].as_str().unwrap_or(id);
+            push_model(id, display, priority);
+            priority += 1;
+        }
+    }
+    models
+}
+
+fn invalidate_agents(backend: &Backend, agents: &[String], provider_id: Option<&str>) {
+    if !agents.is_empty() || provider_id.is_some() {
         backend.chats.models.clear_all();
+        backend.chats.reset_agent_drivers(agents, provider_id);
         backend.chats.publish_availability(backend);
     }
 }
@@ -908,22 +1134,28 @@ fn fetch_provider_models(
     protocol: &str,
     base_url: &str,
     api_key: &str,
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, String), String> {
     let base = base_url.trim_end_matches('/');
-    let candidates: Vec<String> = if protocol == "anthropic" {
+    let candidates: Vec<(String, String)> = if protocol == "anthropic" {
         if base.ends_with("/v1") {
-            vec![format!("{base}/models")]
+            vec![(format!("{base}/models"), base.to_owned())]
         } else {
-            vec![format!("{base}/v1/models"), format!("{base}/models")]
+            vec![
+                (format!("{base}/v1/models"), base.to_owned()),
+                (format!("{base}/models"), base.to_owned()),
+            ]
         }
     } else if base.ends_with("/v1") || base.ends_with("/v4") {
-        vec![format!("{base}/models")]
+        vec![(format!("{base}/models"), base.to_owned())]
     } else {
-        vec![format!("{base}/models"), format!("{base}/v1/models")]
+        vec![
+            (format!("{base}/models"), base.to_owned()),
+            (format!("{base}/v1/models"), format!("{base}/v1")),
+        ]
     };
 
     let mut last_err = String::from("Could not reach provider endpoint");
-    for url in candidates {
+    for (url, effective_base) in candidates {
         let mut req = Request::get(&url).within(PROBE_TIMEOUT_SECS, MAX_RESPONSE_BYTES);
         if protocol == "anthropic" {
             req = req.header("anthropic-version", "2023-06-01");
@@ -938,7 +1170,7 @@ fn fetch_provider_models(
         match req.read() {
             Ok(body) => {
                 let parsed = parse_provider_models(&body);
-                return Ok(parsed);
+                return Ok((parsed, effective_base));
             }
             Err(err) => last_err = err,
         }
@@ -949,7 +1181,12 @@ fn fetch_provider_models(
 fn probe_endpoint_capabilities(protocol: &str, base_url: &str, api_key: &str) -> Value {
     let base = base_url.trim_end_matches('/');
     let endpoints = if protocol == "anthropic" {
-        vec![("messages", format!("{base}/messages"))]
+        let messages_url = if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            format!("{base}/v1/messages")
+        };
+        vec![("messages", messages_url)]
     } else {
         vec![
             ("chatCompletions", format!("{base}/chat/completions")),
@@ -1008,7 +1245,9 @@ pub fn parse_provider_models(body: &Value) -> Vec<Value> {
     out
 }
 
-fn parse_codex_toml_providers(text: &str) -> Vec<(String, String, String, Option<String>)> {
+type ImportedCodexProvider = (String, String, String, String, Option<String>);
+
+fn parse_codex_toml_providers_with_active(text: &str) -> (String, Vec<ImportedCodexProvider>) {
     let mut section = String::new();
     let mut top_model: Option<String> = None;
     let mut top_provider = String::new();
@@ -1046,13 +1285,23 @@ fn parse_codex_toml_providers(text: &str) -> Vec<(String, String, String, Option
             }
         }
     }
-    providers
+    let list = providers
         .into_iter()
         .filter(|(_, (_, url, _))| url.starts_with("http://") || url.starts_with("https://"))
         .map(|(pid, (name, url, token))| {
             let model = (pid == top_provider).then(|| top_model.clone()).flatten();
-            (name, url, token, model)
+            (pid, name, url, token, model)
         })
+        .collect();
+    (top_provider, list)
+}
+
+#[cfg(test)]
+fn parse_codex_toml_providers(text: &str) -> Vec<(String, String, String, Option<String>)> {
+    parse_codex_toml_providers_with_active(text)
+        .1
+        .into_iter()
+        .map(|(_, name, url, token, model)| (name, url, token, model))
         .collect()
 }
 
@@ -1192,5 +1441,159 @@ experimental_bearer_token = "tok-123"
         assert_eq!(found[0].1, "https://api.recodex.dev/v1");
         assert_eq!(found[0].2, "tok-123");
         assert_eq!(found[0].3.as_deref(), Some("GPT-6.3-Astra"));
+    }
+
+    #[test]
+    fn injects_non_stripped_env_vars_per_agent_and_protocol() {
+        let openai_bound = BoundProvider {
+            id: "mp-1".into(),
+            name: "MyRelay".into(),
+            protocol: "openai".into(),
+            base_url: "https://relay.example.test/v1".into(),
+            api_key: "sk-test-123".into(),
+            pinned_models: vec!["GPT-6.3-Astra".into()],
+            available_models: vec![],
+        };
+        let codex_env = ModelProviders::env_for_bound(&openai_bound, "codex");
+        assert_eq!(
+            codex_env,
+            vec![(CODEX_ENV_KEY.into(), "sk-test-123".into())]
+        );
+        assert!(
+            codex_env.iter().all(|(k, _)| !k.starts_with("GUGUGAGA_")),
+            "terminal env strips GUGUGAGA_* variables"
+        );
+
+        let opencode_env = ModelProviders::env_for_bound(&openai_bound, "opencode");
+        assert_eq!(
+            opencode_env,
+            vec![
+                (
+                    "OPENAI_BASE_URL".into(),
+                    "https://relay.example.test/v1".into()
+                ),
+                ("OPENAI_API_KEY".into(), "sk-test-123".into()),
+            ]
+        );
+
+        let anthropic_bound = BoundProvider {
+            id: "mp-2".into(),
+            name: "Anthropic Relay".into(),
+            protocol: "anthropic".into(),
+            base_url: "https://claude-relay.example.test/v1".into(),
+            api_key: "ak-secret".into(),
+            pinned_models: vec!["claude-opus-4-6".into()],
+            available_models: vec![],
+        };
+        let claude_env = ModelProviders::env_for_bound(&anthropic_bound, "claude");
+        assert_eq!(
+            claude_env,
+            vec![
+                (
+                    "ANTHROPIC_BASE_URL".into(),
+                    "https://claude-relay.example.test".into()
+                ),
+                ("ANTHROPIC_AUTH_TOKEN".into(), "ak-secret".into()),
+                ("ANTHROPIC_API_KEY".into(), "ak-secret".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_codex_thread_config_without_env_key_conflict() {
+        let dir = std::env::temp_dir().join(format!("gugugaga-mp-test-{}", new_id()));
+        let store = ModelProviders::open(&dir);
+
+        let bound = BoundProvider {
+            id: "mp-1".into(),
+            name: "智谱 Relay".into(),
+            protocol: "openai".into(),
+            base_url: "https://relay.example.test/v1".into(),
+            api_key: "sk-bearer-999".into(),
+            pinned_models: vec!["GPT-6.3-Astra".into()],
+            available_models: vec![],
+        };
+        let cfg = store.codex_thread_config_for_bound(&bound).unwrap();
+        assert_eq!(cfg["model_provider"], "gugugaga_bound");
+        let p = &cfg["model_providers"]["gugugaga_bound"];
+        assert_eq!(p["name"], "智谱 Relay");
+        assert_eq!(p["base_url"], "https://relay.example.test/v1");
+        assert_eq!(p["wire_api"], "responses");
+        assert_eq!(p["requires_openai_auth"], false);
+        assert_eq!(p["experimental_bearer_token"], "sk-bearer-999");
+        assert!(
+            p["env_key"].is_null(),
+            "avoid env_key lookup when bearer token is set"
+        );
+
+        let local_bound = BoundProvider {
+            api_key: String::new(),
+            ..bound
+        };
+        let local_cfg = store.codex_thread_config_for_bound(&local_bound).unwrap();
+        assert_eq!(
+            local_cfg["model_providers"]["gugugaga_bound"]["requires_openai_auth"],
+            false
+        );
+        assert!(
+            local_cfg["model_providers"]["gugugaga_bound"]["experimental_bearer_token"].is_null()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_codex_catalog_only_from_complete_template() {
+        let bound = BoundProvider {
+            id: "mp-1".into(),
+            name: "Relay".into(),
+            protocol: "openai".into(),
+            base_url: "https://relay.example.test/v1".into(),
+            api_key: "sk-1".into(),
+            pinned_models: vec!["GPT-6.3-Astra".into()],
+            available_models: vec![json!({ "id": "GPT-6.3-Astra", "label": "GPT-6.3 Astra" })],
+        };
+        assert!(
+            build_codex_catalog_entries(&bound, &[]).is_empty(),
+            "must never emit incomplete catalog without bundled template"
+        );
+        let template = json!({
+            "slug": "gpt-5.4",
+            "display_name": "gpt-5.4",
+            "description": "bundled",
+            "supported_in_api": true,
+            "input_modalities": ["text", "image"],
+            "priority": 10,
+            "visibility": "list",
+        });
+        let entries = build_codex_catalog_entries(&bound, &[template]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["slug"], "GPT-6.3-Astra");
+        assert_eq!(entries[0]["display_name"], "GPT-6.3 Astra");
+        assert_eq!(entries[0]["supported_in_api"], true);
+        assert_eq!(entries[0]["input_modalities"], json!(["text", "image"]));
+    }
+
+    #[test]
+    fn sanitizes_plain_toml_names_and_matches_custom_models() {
+        assert_eq!(toml_plain_name("My Relay"), "My_Relay");
+        assert_eq!(toml_plain_name("智谱 GLM"), "GLM");
+        assert_eq!(toml_plain_name("true"), "gugugaga_bound");
+        assert_eq!(toml_plain_name("12345"), "gugugaga_bound");
+        assert_eq!(toml_plain_name("中文名称"), "gugugaga_bound");
+
+        let provider = json!({
+            "protocol": "openai",
+            "pinnedModels": ["GPT-6.3-Astra"],
+            "availableModels": [{ "id": "GPT-6.2-Sol", "label": "Sol" }]
+        });
+        assert!(provider_owns_model(&provider, "GPT-6.3-Astra"));
+        assert!(provider_owns_model(&provider, "GPT-6.2-Sol"));
+        assert!(!provider_owns_model(&provider, "gpt-5.4"));
+        assert!(protocol_matches_agent("openai", "codex"));
+        assert!(!protocol_matches_agent("anthropic", "codex"));
+        assert!(protocol_matches_agent("anthropic", "claude"));
+        assert!(!protocol_matches_agent("openai", "claude"));
+        assert!(protocol_matches_agent("openai", "opencode"));
+        assert!(protocol_matches_agent("anthropic", "opencode"));
     }
 }

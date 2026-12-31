@@ -138,6 +138,12 @@ fn resolve_direct_path(raw: &str, home: &Path, expected_cmds: &[String]) -> Opti
 /// auto-detected runnable binary for the same agent when available, while preserving extra args
 /// and environment variables.
 pub fn own(backend: &Backend, agent: &str) -> Own {
+    own_for_model(backend, agent, None)
+}
+
+/// Same as [`own`], also considering `selected_model` so selecting a custom model from an unbound
+/// provider in `Settings -> Models` automatically routes to that provider instead of official APIs.
+pub fn own_for_model(backend: &Backend, agent: &str, selected_model: Option<&str>) -> Own {
     let settings = backend.preferences.settings();
     let raw = settings["agentCmdOverrides"][agent]
         .as_str()
@@ -184,24 +190,38 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
             }
         }
     }
+    let bound = backend
+        .model_providers
+        .resolve_for(backend, agent, selected_model);
     let mut env = serde_json::Map::new();
-    for (k, v) in backend.model_providers.env_for_agent(backend, agent) {
-        env.insert(k, json!(v));
+    if let Some(ref b) = bound {
+        for (k, v) in super::model_providers::ModelProviders::env_for_bound(b, agent) {
+            env.insert(k, json!(v));
+        }
     }
     if let Some(user_env) = settings["agentDefaultEnv"][agent].as_object() {
         for (k, v) in user_env {
             env.insert(k.clone(), v.clone());
         }
     }
-    let codex_extra_args = if agent == "codex" {
-        backend.model_providers.codex_args_for(backend)
+    let (codex_extra_args, codex_thread_config) = if agent == "codex" {
+        if let Some(ref b) = bound {
+            (
+                backend.model_providers.codex_args_for_bound(backend, b),
+                backend.model_providers.codex_thread_config_for_bound(b),
+            )
+        } else {
+            (Vec::new(), None)
+        }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     Own {
         command,
         env,
+        provider_id: bound.map(|b| b.id),
         codex_extra_args,
+        codex_thread_config,
     }
 }
 
