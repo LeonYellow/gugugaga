@@ -1314,6 +1314,7 @@ impl Desk {
                     blurred: None,
                     caret: None,
                     chosen: None,
+                    enter_mode: Some("shift-enter"),
                 };
                 column([field(ed_field)
                     .name(format!("nb-input-{idx}"))

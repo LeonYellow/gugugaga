@@ -181,6 +181,29 @@ pub fn digest(text: &str) -> String {
     crate::platform::sha256_hex(text.as_bytes())
 }
 
+/// Whether `actual` matches the user's `wanted` model id (accounting for case, `[1m]` suffixes,
+/// provider prefixes like `anthropic/`, and shorthand aliases such as `opus`/`sonnet`/`haiku`).
+fn models_match(wanted: &str, actual: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .to_ascii_lowercase()
+            .split('[')
+            .next()
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (w, a) = (norm(wanted), norm(actual));
+    if w.is_empty() || a.is_empty() || w == a {
+        return true;
+    }
+    a.starts_with(&format!("{w}-"))
+        || a.contains(&format!("-{w}-"))
+        || a.ends_with(&format!("-{w}"))
+}
+
 fn pending() -> Value {
     json!({ "state": "pending", "selectedOptionId": null, "resolvedBy": null, "resolvedAt": null })
 }
@@ -1007,9 +1030,16 @@ impl Chat {
     fn hand_over(&self, inner: &mut Inner, id: &str, body: &Value, params: &Value) -> Value {
         let (text, images) = contents(body);
         let item = user_item(id);
+        let is_steer = inner.turn.is_some();
+        let active_turn_item = inner.turn.as_ref().map(|t| t.item.clone());
         let mut shown = body.clone();
         shown["typedBy"] = json!({ "by": "host" });
-        inner.journal.put(&item, shown, None, None);
+        if is_steer {
+            shown["via"] = json!("steer");
+        }
+        inner
+            .journal
+            .put(&item, shown, active_turn_item.as_deref(), None);
         inner.updated = now();
         if inner.name.is_none() {
             let name = short(&text, LONGEST_NAME);
@@ -1031,8 +1061,8 @@ impl Chat {
             "origin": "client",
             "source": { "kind": "user" },
         });
-        if let Some(turn) = &inner.turn {
-            submission["answeredInTurn"] = json!({ "turnItemId": turn.item, "via": "steer" });
+        if let Some(turn_item) = &active_turn_item {
+            submission["answeredInTurn"] = json!({ "turnItemId": turn_item, "via": "steer" });
         }
         inner.submissions.push(submission.clone());
         inner.news.push(id.to_owned());
@@ -1043,6 +1073,7 @@ impl Chat {
             id: id.into(),
             text,
             images,
+            steers: is_steer,
         });
         self.save(inner);
         self.publish(inner, &[]);
@@ -1171,6 +1202,7 @@ impl Chat {
             id: id.into(),
             text: handoff_prompt,
             images,
+            steers: false,
         });
         self.save(&inner);
         self.publish(&mut inner, &[]);
@@ -1245,16 +1277,50 @@ impl Chat {
     }
 
     fn effective_folder(&self, inner: &Inner) -> String {
-        if let Some(folder) = inner.context_folder.as_deref().filter(|s| !s.is_empty()) {
-            return folder.to_owned();
+        let existing_local = |folder: String| -> Option<String> {
+            let p = Path::new(&folder);
+            if p.is_dir() {
+                return Some(folder);
+            }
+            None
+        };
+        let resolve_ws = |ws: &str| -> Option<String> {
+            let folder = self.backend.workspace_folder(ws)?;
+            if Path::new(&folder).is_dir() {
+                return Some(folder);
+            }
+            // If a local folder repo (such as built-in `Home`) was re-anchored on another machine,
+            // follow the repo's healed path instead of spawning inside a stale `/Users/<other>/...`.
+            if let Some((repo_id, _)) = ws.split_once("::") {
+                if let Ok(repo) = self.backend.projects.repo(repo_id) {
+                    if repo["connectionId"].is_null() && repo["kind"] == "folder" {
+                        if let Some(healed) =
+                            repo["path"].as_str().filter(|p| Path::new(p).is_dir())
+                        {
+                            return Some(healed.to_owned());
+                        }
+                    }
+                }
+            }
+            Some(folder)
+        };
+        if let Some(folder) = inner
+            .context_folder
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| existing_local(s.to_owned()))
+        {
+            return folder;
         }
         if let Some(ws) = inner.context_workspace.as_deref().filter(|s| !s.is_empty()) {
-            if let Some(folder) = self.backend.workspace_folder(ws) {
-                return folder;
+            if let Some(folder) = resolve_ws(ws) {
+                if Path::new(&folder).is_dir() {
+                    return folder;
+                }
             }
         }
         if inner.workspace != super::GLOBAL_WORKSPACE {
-            if let Some(folder) = self.backend.workspace_folder(&inner.workspace) {
+            if let Some(folder) = resolve_ws(&inner.workspace) {
                 return folder;
             }
         }
@@ -1826,6 +1892,71 @@ impl Chat {
         }))
     }
 
+    /// Promotes a standalone global chat into a managed workspace (or moves between workspaces).
+    /// Keeps the live agent process running uninterrupted when the underlying working directory
+    /// stays identical.
+    pub fn move_to_workspace(&self, workspace_id: &str) -> Answer {
+        let ws = workspace_id.trim();
+        if ws.is_empty() || ws == super::GLOBAL_WORKSPACE {
+            return Err("invalid_workspace".into());
+        }
+        let Some(target_folder) = self.backend.workspace_folder(ws) else {
+            return Err("workspace_not_found".into());
+        };
+        let mut inner = self.acting();
+        if inner.workspace == ws
+            && inner.context_workspace.is_none()
+            && inner.context_folder.is_none()
+        {
+            return Ok(json!({
+                "moved": false,
+                "workspaceId": ws,
+                "sessionId": self.id,
+                "agent": inner.agent,
+            }));
+        }
+        let old_folder = self.effective_folder(&inner);
+        let folder_changed = old_folder != target_folder;
+        if folder_changed && inner.working() {
+            return Err("turn_active".into());
+        }
+        let old_workspace = inner.workspace.clone();
+        inner.workspace = ws.to_owned();
+        inner.context_workspace = None;
+        inner.context_folder = None;
+        if folder_changed {
+            self.stop_locked(&mut inner);
+            inner.session = None;
+            inner.sessions.clear();
+            inner.last_synced.clear();
+            let has_messages = inner
+                .journal
+                .items()
+                .iter()
+                .any(|it| it.body["kind"] == "message");
+            inner.needs_catchup = has_messages;
+            inner.catchup_since = has_messages.then_some(0);
+        }
+        let agent = inner.agent.clone();
+        self.save(&inner);
+        if old_workspace != ws {
+            self.backend.tabs.touch(&self.backend, &old_workspace);
+        }
+        self.tell_status(&mut inner);
+        self.publish(&mut inner, &[]);
+        drop(inner);
+        if folder_changed {
+            self.warm();
+        }
+        Ok(json!({
+            "moved": true,
+            "workspaceId": ws,
+            "sessionId": self.id,
+            "agent": agent,
+            "keptDriver": !folder_changed,
+        }))
+    }
+
     pub fn rename(&self, name: Option<&str>) {
         let mut inner = lock(&self.inner);
         let name = name.map(str::trim).filter(|it| !it.is_empty());
@@ -2087,6 +2218,32 @@ impl Chat {
                         body["model"] = json!(model);
                     });
                 }
+                let substituted = self.backend.preferences.setting("abortTurnOnModelMismatch")
+                    == true
+                    && inner.turn.is_some()
+                    && inner
+                        .options
+                        .get("model")
+                        .is_some_and(|wanted| !models_match(wanted, &model));
+                if substituted {
+                    let wanted = inner.options.get("model").unwrap_or_default().to_owned();
+                    let note_text =
+                        format!("模型被替换为 {model}（预期 {wanted}），已按设置自动中断本轮");
+                    let id = format!("note:{}", new_id());
+                    inner.journal.put(
+                        &id,
+                        json!({ "kind": "status", "tone": "error", "text": note_text }),
+                        None,
+                        None,
+                    );
+                    if let Some(driver) = inner.driver.as_ref() {
+                        driver.interrupt();
+                    }
+                    inner.model = Some(model);
+                    self.save(&inner);
+                    self.publish(&mut inner, &[]);
+                    return;
+                }
                 if inner.model.as_ref() == Some(&model) {
                     return;
                 }
@@ -2254,6 +2411,30 @@ impl Chat {
                 let context = inner.context.clone();
                 return self.publish(&mut inner, &[("contextUsage", context)]);
             }
+            Said::Plan {
+                id,
+                text,
+                file_path,
+                done,
+            } => {
+                if !done {
+                    inner.journal.grow_plan(&id, &text, turn);
+                    return self.beat(&mut inner);
+                }
+                if text.trim().is_empty() && file_path.is_none() {
+                    return;
+                }
+                let mut body = json!({
+                    "kind": "status",
+                    "presentation": "plan-document",
+                    "text": text,
+                    "state": "completed",
+                });
+                if let Some(fp) = file_path {
+                    body["filePath"] = json!(fp);
+                }
+                inner.journal.put(&id, body, turn, None);
+            }
             Said::Note(text) => {
                 let note = json!({ "kind": "status", "text": text });
                 let scope = if inner.compacting { None } else { turn };
@@ -2266,6 +2447,9 @@ impl Chat {
                 error,
                 duration,
             } => {
+                if outcome == "failure" && !inner.queue.is_empty() {
+                    inner.queue_pause = Some("error");
+                }
                 let auto_compact = self.end_turn(&mut inner, outcome, error.as_deref(), duration);
                 if let Some(driver) = auto_compact {
                     drop(inner);
@@ -2285,12 +2469,19 @@ impl Chat {
                 inner.driver = None;
                 inner.ready = false;
                 inner.end_helpers();
+                if !inner.queue.is_empty() {
+                    inner.queue_pause = Some("error");
+                }
                 let unread = !inner.outbox.is_empty();
                 if inner.turn.is_some() || unread {
                     inner.outbox.clear();
                     let words = words.unwrap_or_else(|| "The agent ended unexpectedly.".into());
                     self.end_turn(&mut inner, "failure", Some(&words), None);
                     return;
+                }
+                if !inner.queue.is_empty() {
+                    let fields = Self::queue_fields(&inner);
+                    return self.publish(&mut inner, &fields);
                 }
             }
         }
@@ -2418,15 +2609,17 @@ impl Chat {
         }
         self.save(inner);
         let marker = self.marker(inner);
-        match (asked > 0, had_activity) {
-            (true, true) => self.publish(
-                inner,
-                &[("currentRequests", marker), ("activity", Value::Null)],
-            ),
-            (true, false) => self.publish(inner, &[("currentRequests", marker)]),
-            (false, true) => self.publish(inner, &[("activity", Value::Null)]),
-            (false, false) => self.publish(inner, &[]),
+        let mut extras: Vec<(&str, Value)> = Vec::new();
+        if asked > 0 {
+            extras.push(("currentRequests", marker));
         }
+        if had_activity {
+            extras.push(("activity", Value::Null));
+        }
+        if !inner.queue.is_empty() {
+            extras.extend(Self::queue_fields(inner));
+        }
+        self.publish(inner, &extras);
         if inner.queue.is_empty() {
             self.wants_the_user(inner);
         }
@@ -2700,6 +2893,10 @@ impl Chat {
             }
         }
         let own = matches!(inner.agent.as_str(), "claude" | "codex");
+        let steers = inner
+            .driver
+            .as_ref()
+            .map_or_else(|| agent_steers(&inner.agent), |it| it.steers());
         json!({
             "agent": inner.agent,
             "contextWorkspace": inner.context_workspace,
@@ -2713,7 +2910,7 @@ impl Chat {
             "conversationCommands": if own { json!(["clear", "compact"]) } else { json!(["clear"]) },
             "compactInstructions": inner.agent == "claude",
             "acceptsImages": true,
-            "steering": if own { "inject" } else { "queue" },
+            "steering": if steers { "inject" } else { "interrupt" },
             "contextUsage": { "current": if inner.context.is_object() { inner.context.clone() } else { json!({}) } },
             "sessionNeverStarted": inner.session.is_none(),
         })
@@ -3162,7 +3359,7 @@ impl Chat {
 }
 
 fn agent_steers(agent: &str) -> bool {
-    matches!(agent, "claude" | "codex")
+    matches!(agent, "claude" | "codex" | "antigravity" | "codebuddy")
 }
 
 fn permission_label(mode: &str) -> &str {
@@ -3297,7 +3494,9 @@ mod tests {
     fn knows_which_agents_inject_steer_mid_turn() {
         assert!(agent_steers("claude"));
         assert!(agent_steers("codex"));
-        assert!(!agent_steers("antigravity"));
+        assert!(agent_steers("antigravity"));
+        assert!(agent_steers("codebuddy"));
         assert!(!agent_steers("opencode"));
+        assert!(!agent_steers("grok"));
     }
 }

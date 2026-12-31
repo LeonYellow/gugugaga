@@ -26,6 +26,7 @@ mod layout;
 pub mod lsp;
 mod markdown;
 mod methods;
+pub mod model_providers;
 mod notebook;
 mod notices;
 mod permissions;
@@ -71,6 +72,7 @@ pub use history::parse_iso_ms;
 pub use launches::{permissions as terminal_permissions, takes_model};
 #[cfg(target_os = "macos")]
 pub use projects::sha256_hex as sha256;
+pub use projects::workspace_id;
 pub use shell::VERSION;
 
 pub type Answer = Result<Value, String>;
@@ -144,6 +146,7 @@ pub struct Inner {
     pub door: door::Door,
     pub tabs: tabs::Tabs,
     pub previews: previews::Previews,
+    pub model_providers: model_providers::ModelProviders,
     pub secrets: secrets::Secrets,
     pub steering: steering::Steering,
     pub plugins: Arc<plugins::Plugins>,
@@ -194,6 +197,7 @@ impl Backend {
             door: door::Door::at(&data),
             tabs: tabs::Tabs::default(),
             previews: previews::Previews::default(),
+            model_providers: model_providers::ModelProviders::open(&state),
             secrets: secrets::Secrets::at(&data),
             steering: steering::Steering::default(),
             plugins: plugins::Plugins::open(&data, &state),
@@ -314,6 +318,7 @@ impl Backend {
             .or_else(|| runtime::answer(self, call))
             .or_else(|| notices::answer(self, call))
             .or_else(|| installed::answer(self, call))
+            .or_else(|| model_providers::answer(self, call))
             .or_else(|| resources::answer(self, call))
             .or_else(|| skills::answer(self, call))
             .or_else(|| steering::answer(self, call))
@@ -452,6 +457,7 @@ impl Backend {
         self.layout.flush();
         self.agents.flush();
         self.chats.flush();
+        self.model_providers.flush();
         self.history.flush();
         self.lsp.stop_all();
     }

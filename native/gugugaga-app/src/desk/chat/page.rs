@@ -557,6 +557,12 @@ pub struct Page {
     pub gh_source: Option<(String, String, String)>,
     /// True for a live structured chat (enables Reply, Hand-off, Continue in terminal, etc.).
     pub is_live: bool,
+    /// True when the chat is currently in Plan Mode (`interactionMode == "plan"`).
+    pub in_plan_mode: bool,
+    /// True while a turn is running in this chat.
+    pub working: bool,
+    /// Item ID of the latest plan document card in this chat (shows "Approve & Implement" action).
+    pub latest_plan: Option<String>,
     /// Live session titles keyed by `chat_id` for cross-session provenance links.
     pub chat_names: Rc<HashMap<String, String>>,
     /// Friendly model display labels keyed by `"agent::model_id"` or `"model_id"`.
@@ -631,6 +637,20 @@ pub fn holdup(activity: &Value, now: u64, chinese: bool) -> Option<String> {
         };
     }
     Some(told)
+}
+
+/// Whether an agent failed to start because its executable or working directory was missing.
+fn wants_agent_setup(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let signs = [
+        "executable not found",
+        "working directory not found",
+        "no such file or directory",
+        "os error 2",
+        "command not found",
+        "cannot find the file",
+    ];
+    signs.iter().any(|it| low.contains(it))
 }
 
 /// Whether an agent does nothing because nobody is signed in to it. Each has its own words for that.
@@ -1176,6 +1196,7 @@ impl Page {
             }
             Row::Report(idx) if there(idx) => (self.report(&book.journal.items[*idx]), 12.0),
             Row::Asked(idx) if there(idx) => (self.asked(&book.journal.items[*idx]), 12.0),
+            Row::Plan(idx) if there(idx) => (self.plan_card(&book.journal.items[*idx]), 14.0),
             Row::Note(idx) if there(idx) => (self.note(&book.journal.items[*idx]), 12.0),
             Row::Changed(items) if items.iter().all(there) => (self.changed(&book, items), 10.0),
             Row::TurnChanged(turn) if there(turn) => (self.turn_changed(&book, *turn), 10.0),
@@ -1204,6 +1225,7 @@ impl Page {
         let item = &book.journal.items[at];
         let id = item.id.clone();
         let sent_at = item.at;
+        let steered = item.steered;
         let Body::Said { text, images, .. } = &item.body else {
             return space();
         };
@@ -1337,8 +1359,22 @@ impl Page {
                 .background(theme.secondary)
                 .shrink();
             parts.push(row([bubble]).justify(Align::End));
-            // Action bar under the user bubble: copy, reply, timestamp.
+            // Action bar under the user bubble: steered badge, copy, reply, timestamp.
             let mut controls = Vec::new();
+            if steered {
+                controls.push(
+                    row([
+                        icon("arrow.turn.down.right", 10.0, theme.primary),
+                        words(self.say("引导", "Steered"), 11.0, theme.primary).medium(),
+                    ])
+                    .name("steered tag")
+                    .gap(3.0)
+                    .height(20.0)
+                    .pad_x(6.0)
+                    .radius(5.0)
+                    .background(theme.primary.alpha(0.12)),
+                );
+            }
             let copy_text = text.clone();
             controls.push(symbol(
                 theme,
@@ -1837,6 +1873,86 @@ impl Page {
                 .find(|it| it["id"].as_str() == chosen)
                 .and_then(|it| it["intent"].as_str())
                 .unwrap_or_default();
+            if ask["subject"]["kind"] == "plan" {
+                let (sign, status_label, badge_color) = match (chosen, intent) {
+                    (None, _) => (
+                        "minus.circle",
+                        self.say("未回答", "Not answered"),
+                        theme.muted_foreground,
+                    ),
+                    (_, "reject_once" | "reject_always") => (
+                        "arrow.uturn.left.circle",
+                        self.say("继续规划", "Kept planning"),
+                        theme.warning,
+                    ),
+                    _ => (
+                        "checkmark.circle.fill",
+                        self.say("已批准计划", "Plan approved"),
+                        theme.success,
+                    ),
+                };
+                let mut head = vec![
+                    icon("map", 13.5, theme.primary),
+                    words(self.say("计划", "Plan"), 13.0, theme.foreground).semibold(),
+                    row([
+                        icon(sign, 11.0, badge_color),
+                        words(status_label, 11.0, badge_color).medium(),
+                    ])
+                    .gap(4.0)
+                    .height(20.0)
+                    .pad_x(7.0)
+                    .radius(5.0)
+                    .background(badge_color.alpha(0.14)),
+                    space(),
+                ];
+                if let Some(fp) = ask["subject"]["filePath"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    let fname = std::path::Path::new(fp)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(fp);
+                    let (chat_id, path) = (self.chat.clone(), fp.to_owned());
+                    head.push(
+                        row([
+                            icon("doc.text", 11.0, theme.muted_foreground),
+                            words(fname, 11.5, theme.muted_foreground).shrink(),
+                        ])
+                        .hint(fp.to_owned())
+                        .gap(4.0)
+                        .height(22.0)
+                        .pad_x(6.0)
+                        .radius(5.0)
+                        .hover(theme.accent.alpha(0.6))
+                        .on_click(on(move |desk| desk.follow_link(&chat_id, &path))),
+                    );
+                }
+                let mut card = vec![row(head).gap(6.0)];
+                if let Some(fb) = resolution["feedback"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    card.push(words(format!("“{fb}”"), 12.0, theme.muted_foreground).lines(3));
+                }
+                let plan_text = ask["subject"]["text"].as_str().unwrap_or_default().trim();
+                if !plan_text.is_empty() {
+                    let blocks = pieces(markdown::parse(plan_text));
+                    let body = blocks
+                        .iter()
+                        .map(|b| self.prose(|p| p.block(b, true, None)));
+                    card.push(line(theme.border));
+                    card.push(column(body).gap(8.0));
+                }
+                return column(card)
+                    .name("settled plan card")
+                    .gap(8.0)
+                    .pad(11.0, 14.0, 12.0, 14.0)
+                    .radius(12.0)
+                    .border(theme.border)
+                    .background(theme.card);
+            }
             let (sign, told) = match (chosen, intent) {
                 (None, _) => ("minus.circle", self.say("没有回答", "Not answered")),
                 (_, "reject_once" | "reject_always") => {
@@ -1890,6 +2006,114 @@ impl Page {
             .border(theme.border)
     }
 
+    fn plan_card(&self, item: &Item) -> Element {
+        let theme = &self.theme;
+        let Body::Plan {
+            text,
+            file_path,
+            running,
+        } = &item.body
+        else {
+            return space();
+        };
+        let is_actionable = self.is_live
+            && self.in_plan_mode
+            && !*running
+            && !self.working
+            && self.latest_plan.as_deref() == Some(item.id.as_str());
+        let (badge_label, badge_color) = if *running {
+            (self.say("制定中…", "Drafting…"), theme.primary)
+        } else if is_actionable {
+            (self.say("待确认", "Ready for review"), theme.warning)
+        } else {
+            (self.say("计划文档", "Plan"), theme.muted_foreground)
+        };
+        let mut head = vec![
+            if *running {
+                spinner(12.0)
+            } else {
+                icon("map", 13.5, theme.primary)
+            },
+            words(self.say("计划", "Plan"), 13.5, theme.foreground).semibold(),
+            row([words(badge_label, 11.0, badge_color).medium()])
+                .height(20.0)
+                .pad_x(7.0)
+                .radius(5.0)
+                .background(badge_color.alpha(0.14)),
+            space(),
+        ];
+        if let Some(fp) = file_path.as_deref().filter(|s| !s.is_empty()) {
+            let fname = std::path::Path::new(fp)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(fp);
+            let (chat_id, path) = (self.chat.clone(), fp.to_owned());
+            head.push(
+                row([
+                    icon("doc.text", 11.0, theme.muted_foreground),
+                    words(fname, 11.5, theme.muted_foreground).shrink(),
+                ])
+                .name("open plan file")
+                .hint(fp.to_owned())
+                .gap(4.0)
+                .height(22.0)
+                .pad_x(6.0)
+                .radius(5.0)
+                .hover(theme.accent.alpha(0.6))
+                .on_click(on(move |desk| desk.follow_link(&chat_id, &path))),
+            );
+        }
+        let mut parts = vec![row(head).gap(6.0)];
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            parts.push(line(theme.border));
+            let blocks = pieces(markdown::parse(trimmed));
+            let shown = blocks
+                .iter()
+                .map(|b| self.prose(|p| p.block(b, true, None)));
+            parts.push(column(shown).gap(8.0));
+        }
+        if is_actionable {
+            let chat_id = self.chat.clone();
+            let approve = button(
+                theme,
+                self.say("批准并开始执行", "Approve & Implement"),
+                Kind::Primary,
+                on(move |desk| desk.approve_plan_card(&chat_id)),
+            )
+            .name("approve plan card")
+            .height(28.0);
+            parts.push(line(theme.border));
+            parts.push(
+                row([
+                    words(
+                        self.say(
+                            "或直接在下方输入修改意见继续规划",
+                            "Or reply below to revise this plan",
+                        ),
+                        12.0,
+                        theme.muted_foreground,
+                    )
+                    .grow(),
+                    approve,
+                ])
+                .gap(8.0),
+            );
+        }
+        let border = if is_actionable {
+            theme.primary.alpha(0.45)
+        } else {
+            theme.border
+        };
+        column(parts)
+            .name("plan document")
+            .gap(9.0)
+            .pad(12.0, 14.0, 12.0, 14.0)
+            .radius(12.0)
+            .border(border)
+            .background(theme.card)
+    }
+
     fn note(&self, item: &Item) -> Element {
         let theme = &self.theme;
         let Body::Note { text, failed } = &item.body else {
@@ -1913,6 +2137,8 @@ impl Page {
         let mut told = vec![self.plain(text, TEXT, theme.destructive)];
         if wants_sign_in(text) {
             told.push(self.sign_in());
+        } else if wants_agent_setup(text) {
+            told.push(self.fix_agent());
         }
         row([
             row([icon("exclamationmark.circle", 15.0, theme.destructive)]).height(TEXT * 1.6),
@@ -1998,6 +2224,41 @@ impl Page {
             }
         }
         column(lines).radius(10.0).clip().border(theme.border)
+    }
+
+    /// Recovery actions when an agent binary or working directory cannot be found on this machine.
+    fn fix_agent(&self) -> Element {
+        let theme = &self.theme;
+        let name = crate::desk::agents::name(&self.agent);
+        let hint = if self.chinese {
+            format!(
+                "无法启动 {name}：程序路径或当前工作目录在本机不存在。可在设置中检查或重置路径，再回来重新发送。"
+            )
+        } else {
+            format!(
+                "Could not start {name}: its executable or working directory does not exist on this machine. Check or reset its path in Settings, then try again."
+            )
+        };
+        let agent = self.agent.clone();
+        let configure = button(
+            theme,
+            self.say("去设置配置 Agent", "Configure Agent"),
+            Kind::Secondary,
+            on(move |desk| desk.open_agent_settings(&agent)),
+        );
+        let redetect = button(
+            theme,
+            self.say("重新检测", "Re-detect"),
+            Kind::Quiet,
+            on(|desk| {
+                desk.refresh_agents_now();
+            }),
+        );
+        column([
+            words(hint, SMALL, theme.muted_foreground).lines(3),
+            row([configure, redetect]).gap(8.0),
+        ])
+        .gap(8.0)
     }
 
     /// How to go on when nobody is signed in to the agent.

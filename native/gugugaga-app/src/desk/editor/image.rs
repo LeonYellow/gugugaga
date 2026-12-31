@@ -376,7 +376,7 @@ impl Desk {
             bar_parts.push(
                 button(
                     theme,
-                    self.say("在访达中显示", "Finder"),
+                    self.reveal_in_files(),
                     BtnKind::Secondary,
                     on(move |desk: &mut Self| {
                         desk.client

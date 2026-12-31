@@ -37,6 +37,7 @@ pub const HEADER: f64 = 36.0;
 pub const STEP: f64 = 14.0;
 
 /// One row, with how deep in groups it is.
+#[allow(clippy::large_enum_variant)]
 pub enum Line {
     ChatsHeader(usize),
     GlobalChat(GlobalChat),
@@ -58,6 +59,8 @@ pub enum Line {
 
 pub struct Row {
     pub space: Space,
+    /// When set, this row merges a single-workspace project and its only workspace into 1 compact row.
+    pub project: Option<Project>,
     pub depth: usize,
     /// It is not below its project, and so says which one that is.
     apart: bool,
@@ -259,27 +262,34 @@ impl Desk {
             } else {
                 theme.muted_foreground
             };
-            let mut parts = vec![
-                icon(sign, 14.0, color),
-                words(title, 13.0, color).medium().grow(),
-            ];
+            let mut parts = vec![icon(sign, 14.0, color)];
             if let Some(badge) = badge {
-                parts.push(words(badge, 11.0, theme.muted_foreground));
+                parts.push(
+                    words(
+                        badge,
+                        10.0,
+                        if active {
+                            theme.foreground
+                        } else {
+                            theme.primary
+                        },
+                    )
+                    .semibold(),
+                );
             }
+            let keys = self.keymap.of(cmd);
             let shown = row(parts)
                 .name(title)
-                .hint(
-                    format!("{title} {}", self.keymap.of(cmd))
-                        .trim_end()
-                        .to_owned(),
-                )
-                .gap(8.0)
-                .height(30.0)
-                .pad_x(9.0)
+                .hint(format!("{title} {keys}").trim_end().to_owned())
+                .justify(Align::Center)
+                .gap(3.0)
+                .height(28.0)
+                .pad_x(4.0)
                 .radius(7.0)
+                .grow()
                 .background_if(
                     active,
-                    theme.accent.alpha(if theme.dark { 0.65 } else { 1.0 }),
+                    theme.accent.alpha(if theme.dark { 0.72 } else { 1.0 }),
                 )
                 .hover(theme.sidebar_accent)
                 .on_click(act);
@@ -330,9 +340,12 @@ impl Desk {
                 on(Desk::open_history),
             ),
         ];
-        let nav = column(nav.into_iter().flatten())
-            .gap(2.0)
-            .pad(2.0, 8.0, 2.0, 8.0);
+        let nav_items: Vec<Element> = nav.into_iter().flatten().collect();
+        let nav = if nav_items.is_empty() {
+            row([]).height(0.0)
+        } else {
+            row(nav_items).gap(2.0).pad(2.0, 8.0, 4.0, 8.0)
+        };
         let foot = row([
             space(),
             symbol(
@@ -535,7 +548,11 @@ impl Desk {
         for entry in self.entries_in(parent) {
             match entry {
                 Entry::Project(project) => {
-                    let named = project.name.to_lowercase().contains(wanted);
+                    let named = project.name.to_lowercase().contains(wanted)
+                        || self
+                            .project_display_name(project)
+                            .to_lowercase()
+                            .contains(wanted);
                     let spaces = self.fitting(&project.id, named, look, wanted);
                     let within = if named { "" } else { wanted };
                     let making = self.makings_of(Some(&project.id), within);
@@ -543,14 +560,36 @@ impl Desk {
                     if (spaces.is_empty() && !named || is_left_out) && making.is_empty() {
                         continue;
                     }
+                    let strangers = self.new_strangers(project);
+                    let can_merge = spaces.len() == 1
+                        && making.is_empty()
+                        && (strangers == 0 || !wanted.is_empty());
+                    if can_merge {
+                        let space = spaces[0];
+                        lines.push(Line::Space(Row {
+                            space: space.clone(),
+                            project: Some(project.clone()),
+                            depth,
+                            apart: false,
+                            below: 0,
+                            folded: false,
+                            branch: None,
+                        }));
+                        if self.choices.shows(Mark::Agents) {
+                            let agents = self.agents_in(&space.id).into_iter();
+                            lines.extend(
+                                agents.map(|it| Line::Agent(it.0.clone(), it.1.clone(), depth)),
+                            );
+                        }
+                        continue;
+                    }
                     lines.push(Line::Project(project.clone(), depth));
                     if !self.folded.contains(&project.id) || !wanted.is_empty() {
                         lines.extend(making.into_iter().map(|it| Line::Making(it, depth)));
                         self.add_spaces(&spaces, (depth, false), look, lines);
-                        let count = self.new_strangers(project);
-                        if count > 0 && wanted.is_empty() {
+                        if strangers > 0 && wanted.is_empty() {
                             let own = project.id.clone();
-                            lines.push(Line::Strangers(own, count, depth));
+                            lines.push(Line::Strangers(own, strangers, depth));
                         }
                     }
                 }
@@ -622,6 +661,7 @@ impl Desk {
             let branch = is_told && self.choices.shows(Mark::Branch);
             lines.push(Line::Space(Row {
                 space: (*space).clone(),
+                project: None,
                 depth,
                 apart,
                 below,
@@ -723,26 +763,16 @@ impl Desk {
         let quiet = theme.muted_foreground;
         let folded = self.folded.contains("recent-chats");
         let title = self.say("最近聊天", "Recent Chats");
-        let add = symbol(
-            theme,
-            "plus",
-            self.say("新聊天", "New Chat"),
-            on(Desk::new_global_chat),
-        )
-        .size(22.0, 22.0);
         row([
-            row([
-                self.fold_sign(folded),
-                words(title, 12.0, quiet).medium(),
-                words(count.to_string(), 11.0, quiet.alpha(0.75)),
-            ])
-            .gap(5.0)
-            .grow()
-            .on_click(on(|desk| desk.fold("recent-chats"))),
-            add,
+            self.fold_sign(folded),
+            words(title, 12.0, quiet).medium(),
+            words(count.to_string(), 11.0, quiet.alpha(0.75)),
+            space(),
         ])
         .name("recent chats header")
+        .gap(5.0)
         .pad(6.0, 6.0, 0.0, 8.0)
+        .on_click(on(|desk| desk.fold("recent-chats")))
     }
 
     fn global_chat_line(&self, chat: &GlobalChat) -> Element {
@@ -950,13 +980,40 @@ impl Desk {
         }))
     }
 
+    /// Localized display label for built-in default project `"Home"`.
+    pub(in crate::desk) fn project_display_name<'a>(&'a self, project: &'a Project) -> &'a str {
+        if project.home && project.name == "Home" {
+            self.say("个人空间", "Home")
+        } else {
+            &project.name
+        }
+    }
+
+    /// Localized display label for built-in default workspaces (`"Home"` / `"My Workspace"`).
+    pub(in crate::desk) fn space_display_name<'a>(&'a self, space: &'a Space) -> &'a str {
+        if space.name == "My Workspace" {
+            self.say("默认目录", "My Workspace")
+        } else if space.main
+            && space.name == "Home"
+            && self
+                .projects
+                .iter()
+                .any(|p| p.id == space.project && p.home)
+        {
+            self.say("个人空间", "Home")
+        } else {
+            &space.name
+        }
+    }
+
     fn project_line(&self, project: &Project, depth: usize) -> Element {
         let theme = &self.theme;
         let folded = self.folded.contains(&project.id);
+        let label = self.project_display_name(project);
         let mut parts = vec![
             self.fold_sign(folded),
             self.mark(&project.id, 18.0),
-            words(&project.name, 13.0, theme.foreground).semibold(),
+            words(label, 13.0, theme.foreground).semibold(),
         ];
         parts.push(space());
         parts.extend(self.host_sign(project));
@@ -1014,6 +1071,65 @@ impl Desk {
             .max()
     }
 
+    /// Combined context menu for a merged 1-row project + single workspace entry.
+    pub(super) fn merged_project_space_menu(&self, project: &Project, space: &Space) -> Vec<Item> {
+        let mut items = self.project_menu(project);
+        let ws_term = space.id.clone();
+        let pin = space.clone();
+        let unread = space.clone();
+        let muted = self.muted.contains(&space.id);
+        let mute_id = space.id.clone();
+        items.push(Item::Line);
+        items.push(
+            item(self.say("新建终端", "New Terminal"), move |desk| {
+                desk.enter_workspace(&ws_term);
+                desk.new_terminal();
+            })
+            .symbol("terminal")
+            .into(),
+        );
+        items.push(
+            item(
+                if space.pinned {
+                    self.say("取消置顶", "Unpin")
+                } else {
+                    self.say("置顶", "Pin")
+                },
+                move |desk| {
+                    desk.update_space(&pin.id, serde_json::json!({ "isPinned": !pin.pinned }))
+                },
+            )
+            .symbol("pin")
+            .into(),
+        );
+        items.push(
+            item(
+                if space.unread {
+                    self.say("标为已读", "Mark as Read")
+                } else {
+                    self.say("标为未读", "Mark as Unread")
+                },
+                move |desk| {
+                    desk.update_space(
+                        &unread.id,
+                        serde_json::json!({ "isUnread": !unread.unread }),
+                    )
+                },
+            )
+            .symbol("circle.badge")
+            .into(),
+        );
+        items.push(
+            item(self.say("静音通知", "Mute Notifications"), move |desk| {
+                desk.mute(&mute_id, !muted)
+            })
+            .symbol("bell.slash")
+            .checked(muted)
+            .into(),
+        );
+        items
+    }
+
     fn project_menu(&self, project: &Project) -> Vec<Item> {
         let (create, path, copied) = (
             project.id.clone(),
@@ -1043,13 +1159,10 @@ impl Desk {
             items.push(Item::Line);
         }
         items.push(
-            item(
-                self.say("在访达中显示", "Reveal in Finder"),
-                move |desk| {
-                    desk.client
-                        .tell("shell:openInFileManager", serde_json::json!(path));
-                },
-            )
+            item(self.reveal_in_files(), move |desk| {
+                desk.client
+                    .tell("shell:openInFileManager", serde_json::json!(path));
+            })
             .symbol("folder")
             .into(),
         );

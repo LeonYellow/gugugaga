@@ -767,7 +767,8 @@ impl Desk {
             ),
         };
         let mut said = Vec::new();
-        said.extend(other.map(|it| format!("⌘↩ {it}")));
+        let mod_enter = super::keys::shortcut("Mod+Enter");
+        said.extend(other.map(|it| format!("{mod_enter} {it}")));
         if reach.is_some_and(|it| !it.is_elsewhere()) && self.can_filter() {
             said.push(self.say("⇥ 筛选", "⇥ filter").into());
         }

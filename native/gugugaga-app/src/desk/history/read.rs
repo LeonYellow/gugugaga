@@ -203,6 +203,7 @@ pub fn items(messages: &[Value], goes_on: bool) -> Vec<Item> {
                 sequence: all.len() as u64,
                 id: own.clone(),
                 cause: None,
+                steered: false,
                 body,
             });
             if is_asked {
@@ -214,6 +215,7 @@ pub fn items(messages: &[Value], goes_on: bool) -> Vec<Item> {
                     at,
                     sequence: all.len() as u64,
                     cause: None,
+                    steered: false,
                     body: Body::Turn(Turn {
                         id: own,
                         running: false,
@@ -269,6 +271,7 @@ mod tests {
             Body::Said { role, text, .. } => format!("{role:?} {text}"),
             Body::Tool(tool) => format!("{} {:?} {}", tool.name, tool.state, tool.output),
             Body::Turn(turn) => format!("turn {} {}", turn.took / 1000, turn.running),
+            Body::Plan { text, .. } => format!("plan {text}"),
             Body::Note { text, .. } => format!("note {text}"),
             Body::Ask(_) => "ask".into(),
         };

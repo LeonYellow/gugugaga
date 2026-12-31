@@ -789,6 +789,7 @@ impl Desk {
                 .hover(theme.accent)
                 .on_click(on(move |desk| {
                     desk.switch_chat_model(&cid, &ag, &pick_id, &pick_label);
+                    desk.close_model_picker(&cid);
                 }))
         };
 
@@ -831,6 +832,7 @@ impl Desk {
                             .hover(theme.accent)
                             .on_click(on(move |desk| {
                                 desk.switch_chat_model(&cid, &ag, &mid, &lbl);
+                                desk.close_model_picker(&cid);
                             })),
                     );
                 }
@@ -918,6 +920,7 @@ impl Desk {
                         .hover(theme.accent)
                         .on_click(on(move |desk| {
                             desk.switch_chat_model(&cid, &ag, "", &lbl);
+                            desk.close_model_picker(&cid);
                         })),
                     );
                     total_matched += 1;
@@ -984,6 +987,50 @@ impl Desk {
                     12.0,
                     theme.muted_foreground,
                 )
+                .pad(8.0, 8.0, 8.0, 8.0),
+            );
+        } else if !searching
+            && total_matched == 0
+            && !picker.listing
+            && visible_providers
+                .iter()
+                .all(|ag| self.models_for_picker(chat, ag).is_empty())
+        {
+            let cid_retry = chat_id.clone();
+            let cid_cfg = chat_id.clone();
+            rows.push(
+                column([
+                    words(
+                        self.say(
+                            "暂未发现可用模型，请检查智能体 CLI 路径或登录状态。",
+                            "No models found yet. Check agent CLI paths or sign-in status.",
+                        ),
+                        11.5,
+                        theme.muted_foreground,
+                    )
+                    .lines(2),
+                    row([
+                        button(
+                            theme,
+                            self.say("重试获取", "Retry"),
+                            Kind::Secondary,
+                            on(move |desk| desk.list_models(&cid_retry, true)),
+                        )
+                        .height(26.0),
+                        button(
+                            theme,
+                            self.say("去设置配置智能体", "Configure Agents"),
+                            Kind::Primary,
+                            on(move |desk| {
+                                desk.close_model_picker(&cid_cfg);
+                                desk.open_settings(crate::desk::settings::Page::Agents);
+                            }),
+                        )
+                        .height(26.0),
+                    ])
+                    .gap(6.0),
+                ])
+                .gap(8.0)
                 .pad(8.0, 8.0, 8.0, 8.0),
             );
         }
@@ -1090,7 +1137,7 @@ impl Desk {
         let bottom = (self.size.height - by + 6.0).max(16.0);
         let cid_away = chat_id.clone();
         Some(
-            stack([panel.place(None, None, Some(bottom), Some(left))])
+            column([panel.place(None, None, Some(bottom), Some(left))])
                 .key("model picker backdrop")
                 .cover()
                 .on_click(on(move |desk| desk.close_model_picker(&cid_away))),

@@ -49,6 +49,61 @@ pub struct Stroke {
     pub flags: Modifiers,
 }
 
+/// Real macOS hardware virtual key codes for ASCII letters and digits so synthetic `NSEvent`s
+/// match AppKit's `NSMenu` shortcut matching identically to physical keyboard presses.
+fn ascii_key_code(ch: char) -> u16 {
+    match ch.to_ascii_lowercase() {
+        'a' => 0,
+        's' => 1,
+        'd' => 2,
+        'f' => 3,
+        'h' => 4,
+        'g' => 5,
+        'z' => 6,
+        'x' => 7,
+        'c' => 8,
+        'v' => 9,
+        'b' => 11,
+        'q' => 12,
+        'w' => 13,
+        'e' => 14,
+        'r' => 15,
+        'y' => 16,
+        't' => 17,
+        '1' => 18,
+        '2' => 19,
+        '3' => 20,
+        '4' => 21,
+        '6' => 22,
+        '5' => 23,
+        '=' | '+' => 24,
+        '9' => 25,
+        '7' => 26,
+        '-' | '_' => 27,
+        '8' => 28,
+        '0' => 29,
+        ']' | '}' => 30,
+        'o' => 31,
+        'u' => 32,
+        '[' | '{' => 33,
+        'i' => 34,
+        'p' => 35,
+        'l' => 37,
+        'j' => 38,
+        '\'' | '"' => 39,
+        'k' => 40,
+        ';' | ':' => 41,
+        '\\' | '|' => 42,
+        ',' | '<' => 43,
+        '/' | '?' => 44,
+        'n' => 45,
+        'm' => 46,
+        '.' | '>' => 47,
+        '`' | '~' => 50,
+        _ => 0,
+    }
+}
+
 pub fn stroke(name: &str) -> Stroke {
     let mut flags = Modifiers::empty();
     let mut key = name;
@@ -64,6 +119,11 @@ pub fn stroke(name: &str) -> Stroke {
     }
     let known = KEYS.iter().find(|it| it.0 == key);
     let shifted = flags.contains(Modifiers::SHIFT) && known.is_none();
+    let mut chars = key.chars();
+    let single_code = match (chars.next(), chars.next()) {
+        (Some(ch), None) => ascii_key_code(ch),
+        _ => 0,
+    };
     Stroke {
         text: known.map_or_else(
             || {
@@ -75,7 +135,7 @@ pub fn stroke(name: &str) -> Stroke {
             },
             |it| it.1.to_owned(),
         ),
-        code: known.map_or(0, |it| it.2),
+        code: known.map_or(single_code, |it| it.2),
         flags,
     }
 }
@@ -507,7 +567,7 @@ mod tests {
             stroke("cmd+shift+p"),
             Stroke {
                 text: "P".into(),
-                code: 0,
+                code: 35,
                 flags: both
             }
         );

@@ -675,16 +675,12 @@ impl Desk {
                 );
             }
         }
-        if let Some(ws) = self
-            .global_chats
-            .get(chat_id)
-            .and_then(|g| g.context_workspace.clone())
-            .filter(|id| self.space(id).is_some())
-        {
+        if self.chat_home(chat_id).is_some() {
+            let cid_open = chat_id.to_owned();
             items.push(
                 item(
                     self.say("在工作区中打开", "Open in Workspace"),
-                    move |desk| desk.enter_workspace(&ws),
+                    move |desk| desk.promote_global_chat_to_workspace(&cid_open, None),
                 )
                 .symbol("macwindow")
                 .into(),
@@ -699,6 +695,133 @@ impl Desk {
             .into(),
         );
         items
+    }
+
+    /// Smoothly promotes a standalone global chat into its bound project/folder workspace,
+    /// carrying the live agent conversation into a workspace tab (and optionally opening a file).
+    pub(in crate::desk) fn promote_global_chat_to_workspace(
+        &mut self,
+        chat_id: &str,
+        open_file: Option<(String, crate::desk::files::Opening)>,
+    ) {
+        let bound_ws = self
+            .chats
+            .get(chat_id)
+            .and_then(|c| c.context_workspace.clone())
+            .or_else(|| {
+                self.global_chats
+                    .get(chat_id)
+                    .and_then(|g| g.context_workspace.clone())
+            })
+            .filter(|ws| self.space(ws).is_some());
+        if let Some(ws) = bound_ws {
+            self.finish_promote_chat(chat_id, &ws, open_file);
+            return;
+        }
+        let bound_folder = self
+            .chats
+            .get(chat_id)
+            .and_then(|c| c.context_folder.clone())
+            .or_else(|| {
+                self.global_chats
+                    .get(chat_id)
+                    .and_then(|g| g.context_folder.clone())
+            })
+            .filter(|f| !f.is_empty());
+        let Some(folder) = bound_folder else {
+            return;
+        };
+        if let Some(existing) = self.space_at(&folder) {
+            self.finish_promote_chat(chat_id, &existing, open_file);
+            return;
+        }
+        let kind = if Path::new(&folder).join(".git").exists() {
+            "git"
+        } else {
+            "folder"
+        };
+        let cid = chat_id.to_owned();
+        let req = json!({ "path": folder, "kind": kind });
+        self.client
+            .ask("repos:add", vec![req], move |desk, answer| {
+                let answer = answer.unwrap_or_else(|e| json!({ "error": e }));
+                if let Some(err) = answer["error"].as_str() {
+                    return desk.complain(err.to_owned());
+                }
+                let repo = &answer["repo"];
+                let Some(repo_id) = repo["id"].as_str().filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                let repo_path = repo["path"].as_str().unwrap_or(&folder).to_owned();
+                let repo_id_owned = repo_id.to_owned();
+                desk.folded.remove(repo_id);
+                let list_req = json!({ "repoId": repo_id_owned, "executionHostId": "local" });
+                desk.client.ask(
+                    "worktrees:listDetected",
+                    vec![list_req],
+                    move |desk, listed| {
+                        let fallback_ws = crate::backend::workspace_id(&repo_id_owned, &repo_path);
+                        let mut target_ws = fallback_ws;
+                        if let Ok(val) = listed {
+                            if let Some(all) = val["worktrees"].as_array() {
+                                let spaces: Vec<crate::desk::model::Space> = all
+                                    .iter()
+                                    .filter_map(crate::desk::model::Space::read)
+                                    .collect();
+                                if let Some(first) =
+                                    spaces.iter().find(|it| it.main).or(spaces.first())
+                                {
+                                    target_ws = first.id.clone();
+                                }
+                                desk.spaces.insert(repo_id_owned.clone(), spaces);
+                            }
+                        }
+                        desk.finish_promote_chat(&cid, &target_ws, open_file);
+                    },
+                );
+            });
+    }
+
+    fn finish_promote_chat(
+        &mut self,
+        chat_id: &str,
+        workspace: &str,
+        open_file: Option<(String, crate::desk::files::Opening)>,
+    ) {
+        let agent = self
+            .chats
+            .get(chat_id)
+            .map(|c| c.agent.clone())
+            .or_else(|| self.global_chats.get(chat_id).map(|g| g.agent.clone()))
+            .unwrap_or_else(|| "codex".into());
+        let cid = chat_id.to_owned();
+        let ws = workspace.to_owned();
+        let ag = agent.clone();
+        self.client.call(
+            "agentSession.moveToWorkspace",
+            json!({ "sessionId": cid, "workspaceId": ws }),
+            move |desk, res| {
+                if let Err(err) = res {
+                    return desk.complain(err);
+                }
+                desk.global_chats.remove(&cid);
+                if desk.active_chat.as_deref() == Some(cid.as_str()) {
+                    desk.active_chat = None;
+                }
+                if let Some(c) = desk.chats.get_mut(&cid) {
+                    c.context_workspace = None;
+                    c.context_folder = None;
+                }
+                desk.chat_of
+                    .insert(cid.clone(), (ws.clone(), cid.clone(), ag.clone()));
+                desk.enter_workspace(&ws);
+                let group = desk.current_group(&ws);
+                desk.show_chat(&ws, &cid, &ag, (group, None));
+                if let Some((path, opening)) = open_file {
+                    desk.open_document(&path, opening);
+                }
+            },
+        );
     }
 
     fn chat_change_totals(&self, chat_id: &str) -> (usize, usize) {
@@ -740,6 +863,8 @@ impl Desk {
                     if let Some(ws) = bound_ws.clone() {
                         desk.enter_workspace(&ws);
                         desk.look_at_all_changes();
+                    } else if desk.chat_home(&cid_rev).is_some() {
+                        desk.show_side_page(crate::desk::side::Page::Changes);
                     } else {
                         let msg = desk
                             .say(
@@ -747,7 +872,6 @@ impl Desk {
                                 "Bind to a project workspace first to review all changes",
                             )
                             .to_owned();
-                        let _ = cid_rev;
                         desk.tell(msg, None);
                     }
                 },
@@ -894,16 +1018,8 @@ impl Desk {
             .or_else(|| self.chat_names.get(chat_id).cloned())
             .unwrap_or_else(|| self.say("新聊天", "New Chat").to_owned());
         let ctx_label = self.chat_context_label(chat_id);
-        let bound_ws = self
-            .chats
-            .get(chat_id)
-            .and_then(|c| c.context_workspace.clone())
-            .or_else(|| {
-                self.global_chats
-                    .get(chat_id)
-                    .and_then(|g| g.context_workspace.clone())
-            })
-            .filter(|ws| self.space(ws).is_some());
+        let has_home = self.chat_home(chat_id).is_some();
+        let has_turns = self.chats.get(chat_id).is_some_and(|c| !c.is_empty());
 
         let mut head: Vec<Element> = Vec::new();
         if self.sidebar_hidden {
@@ -972,17 +1088,38 @@ impl Desk {
                     .opens(menu(move |desk| desk.ship_chat_menu(&cid_ship))),
             );
         }
-        if let Some(ws) = bound_ws {
+        if has_home {
+            let cid_open = chat_id.to_owned();
             head.push(
                 button(
                     theme,
                     self.say("在工作区打开", "Open Workspace"),
                     Kind::Quiet,
-                    on(move |desk| desk.enter_workspace(&ws)),
+                    on(move |desk| desk.promote_global_chat_to_workspace(&cid_open, None)),
                 )
                 .height(24.0),
             );
         }
+        if has_turns {
+            let cid_handoff = chat_id.to_owned();
+            head.push(symbol(
+                theme,
+                "arrow.right.arrow.left",
+                self.say("交接给智能体", "Hand off to agent"),
+                on(move |desk| desk.open_chat_handoff(&cid_handoff)),
+            ));
+        }
+        let gear_hint = self.say("聊天设置", "Chat settings");
+        head.push(
+            row([icon("gearshape", 13.0, theme.muted_foreground)])
+                .name(gear_hint)
+                .hint(gear_hint)
+                .justify(Align::Center)
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .hover(theme.accent)
+                .opens(menu(|desk| desk.chat_settings_menu())),
+        );
         head.push(symbol(
             theme,
             "square.and.pencil",
@@ -1000,6 +1137,9 @@ impl Desk {
                 .hover(theme.accent)
                 .opens(menu(move |desk| desk.global_chat_menu(&cid_menu))),
         );
+        if has_home && !self.side_is_open() {
+            head.push(self.side_button("显示右侧栏", "Show the panel"));
+        }
 
         let top = row(head)
             .key("global chat header")
@@ -1014,7 +1154,8 @@ impl Desk {
                 0.0
             } else {
                 self.sidebar_width
-            })
+            }
+            - self.side_width())
         .max(320.0);
         let high = (self.size.height - HEADER).max(240.0);
         let body = match self.chats.get(chat_id) {

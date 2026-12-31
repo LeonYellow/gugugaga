@@ -480,9 +480,10 @@ impl Desk {
             };
             let (own, about) = (chat.id.clone(), item.to_owned());
             let act = on(move |desk: &mut Desk| desk.decide(&own, &about, &id, refuses));
+            let mod_enter = crate::desk::keys::shortcut("Mod+Enter");
             let key = match rank(option) {
                 0 => "esc",
-                2 => "⌘↩",
+                2 => mod_enter.as_str(),
                 _ => "",
             };
             let button = button(theme, &title, kind, act);
@@ -527,7 +528,35 @@ impl Desk {
         let prose = self.ask_prose(chat);
         if is_plan {
             let plan = ask["subject"]["text"].as_str().unwrap_or_default();
-            return scroll([prose_of(&prose, plan)]).up_to(360.0);
+            let mut parts: Vec<Element> = Vec::new();
+            if let Some(fp) = ask["subject"]["filePath"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                let fname = std::path::Path::new(fp)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(fp);
+                let (chat_id, path) = (chat.id.clone(), fp.to_owned());
+                parts.push(
+                    row([
+                        icon("doc.text", 11.5, theme.muted_foreground),
+                        words(fname, 11.5, theme.muted_foreground).shrink(),
+                        icon("arrow.up.right.square", 10.5, theme.muted_foreground),
+                    ])
+                    .name("open plan file")
+                    .hint(fp.to_owned())
+                    .gap(5.0)
+                    .height(22.0)
+                    .pad_x(7.0)
+                    .radius(5.0)
+                    .background(theme.muted.alpha(0.5))
+                    .hover(theme.accent)
+                    .on_click(on(move |desk| desk.follow_link(&chat_id, &path))),
+                );
+            }
+            parts.push(scroll([prose_of(&prose, plan)]).up_to(360.0));
+            return column(parts).gap(6.0);
         }
         let changes = tools::changes(tool);
         let shown = if let Some(command) = tool.input["command"].as_str() {
@@ -666,7 +695,12 @@ impl Desk {
                 false => self.say("提交", "Submit"),
             };
             let send = button(theme, title, Kind::Primary, send);
-            buttons.push(self.with_key(send, Kind::Primary, key("⌘↩")));
+            let mod_enter = crate::desk::keys::shortcut("Mod+Enter");
+            buttons.push(self.with_key(
+                send,
+                Kind::Primary,
+                if is_first { mod_enter.as_str() } else { "" },
+            ));
         }
         parts.push(row(buttons).gap(8.0));
         column(parts)

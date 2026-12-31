@@ -98,6 +98,19 @@ impl Desk {
         self.home_of(self.workspace.as_deref()?)
     }
 
+    /// Active folder/workspace `Home` for the right sidebar and contextual tools:
+    /// the active workspace in `Mode::Workspace`, or the active global chat's bound folder in `Mode::Chat`.
+    pub(super) fn effective_home(&self) -> Option<Home> {
+        match self.mode {
+            super::Mode::Workspace => self.here(),
+            super::Mode::Chat => self
+                .active_chat
+                .as_deref()
+                .and_then(|id| self.chat_home(id)),
+            _ => None,
+        }
+    }
+
     /// The repository a file is in, which can be one within that of its workspace.
     pub(super) fn repo_around(&self, home: &Home, path: &str) -> Home {
         let all = self.homes_within(home).into_iter();

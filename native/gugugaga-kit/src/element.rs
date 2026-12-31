@@ -402,6 +402,10 @@ pub struct Field {
     /// What is chosen in a single line when it takes the keyboard, instead of all of it, and when the
     /// caret is put somewhere.
     pub chosen: Option<Range<usize>>,
+    /// Multiline Enter behavior hint for platforms with async key dispatch (Windows WebView2):
+    /// `None` / `Some("enter")` submits on plain Enter, `Some("mod-enter")` on Ctrl/Cmd+Enter,
+    /// `Some("shift-enter")` on Shift+Enter. Non-matching Enter combos insert a newline natively.
+    pub enter_mode: Option<&'static str>,
 }
 
 /// What the clipboard held.

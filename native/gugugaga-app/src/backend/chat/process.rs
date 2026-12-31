@@ -34,9 +34,21 @@ impl Process {
             .stderr(Stdio::piped());
         // Its own group, so ending it ends what it started.
         crate::platform::own_group(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("{}: {error}", command.get_program().to_string_lossy()))?;
+        // Check `current_dir` before `spawn()` so a missing working directory never misreports
+        // `command.get_program(): No such file or directory (os error 2)`.
+        if let Some(dir) = command.get_current_dir() {
+            if !dir.is_dir() {
+                return Err(format!("Working directory not found: {}", dir.display()));
+            }
+        }
+        let mut child = command.spawn().map_err(|error| {
+            let prog = command.get_program().to_string_lossy();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("Executable not found: {prog} ({error})")
+            } else {
+                format!("{prog}: {error}")
+            }
+        })?;
         let (Some(mut input), Some(output), Some(mut errors)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -173,5 +185,24 @@ wait
             false
         });
         assert!(cleared, "hung process group still alive after stop()");
+    }
+
+    #[test]
+    fn reports_missing_working_directory_instead_of_blaming_program() {
+        let missing = std::env::temp_dir().join(format!(
+            "gugugaga-missing-cwd-{}",
+            super::super::super::new_id()
+        ));
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("echo hi").current_dir(&missing);
+        let err = Process::start(command, |_| {}).err().unwrap();
+        assert!(
+            err.contains("Working directory not found"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains(&missing.to_string_lossy().into_owned()),
+            "missing dir path should be in error: {err}"
+        );
     }
 }

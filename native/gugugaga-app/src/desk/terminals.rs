@@ -521,9 +521,16 @@ impl Terminals {
     pub fn restyle(&mut self, settings: &Value, palette: Palette) {
         let text = |name: &str| settings[name].as_str().unwrap_or_default();
         let number = |name: &str, usual: f64| settings[name].as_f64().unwrap_or(usual);
-        let name = Some(text("terminalFontFamily")).filter(|it| !it.is_empty());
+        let raw_name = text("terminalFontFamily");
+        let resolved_font = if cfg!(windows) && (raw_name.is_empty() || raw_name == "SF Mono") {
+            "Cascadia Mono, Consolas, monospace"
+        } else if raw_name.is_empty() {
+            "SF Mono"
+        } else {
+            raw_name
+        };
         let font = (
-            name.unwrap_or("SF Mono").to_owned(),
+            resolved_font.to_owned(),
             number("terminalFontSize", 14.0),
             number("terminalLineHeight", 1.0),
         );

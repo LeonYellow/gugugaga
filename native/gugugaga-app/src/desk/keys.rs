@@ -263,8 +263,57 @@ impl Chord {
         all.join("+")
     }
 
-    /// As macOS shows it.
+    /// Formats a shortcut according to OS conventions (`⌘K` on macOS, `Ctrl+K` on Windows).
     pub fn symbols(&self) -> String {
+        self.display_for_platform(cfg!(windows))
+    }
+
+    /// Formats a shortcut for either Windows (`Ctrl+Shift+D`, `Ctrl+Enter`) or macOS (`⇧⌘D`, `⌘↩`).
+    pub fn display_for_platform(&self, windows: bool) -> String {
+        if windows {
+            let mut parts: Vec<&str> = Vec::new();
+            if self.command || self.control {
+                parts.push("Ctrl");
+            }
+            if self.option {
+                parts.push("Alt");
+            }
+            if self.shift {
+                parts.push("Shift");
+            }
+            let key_label = match self.key.as_str() {
+                "Enter" | "NumpadEnter" => "Enter",
+                "Tab" => "Tab",
+                "Space" => "Space",
+                "Backspace" => "Backspace",
+                "Escape" => "Esc",
+                "Delete" => "Del",
+                "Home" => "Home",
+                "End" => "End",
+                "PageUp" => "PgUp",
+                "PageDown" => "PgDn",
+                "ArrowLeft" => "←",
+                "ArrowRight" => "→",
+                "ArrowDown" => "↓",
+                "ArrowUp" => "↑",
+                "BracketLeft" => "[",
+                "BracketRight" => "]",
+                "Minus" | "NumpadSubtract" => "-",
+                "Equal" => "=",
+                "NumpadAdd" => "+",
+                "Comma" => ",",
+                "Period" => ".",
+                "Slash" => "/",
+                "Backslash" => "\\",
+                "Semicolon" => ";",
+                "Quote" => "'",
+                "Backquote" => "`",
+                "Insert" => "Ins",
+                other => other,
+            };
+            parts.push(key_label);
+            return parts.join("+");
+        }
         let mut all = String::new();
         for (on, symbol) in [
             (self.control, '⌃'),
@@ -299,34 +348,46 @@ impl Chord {
     }
 }
 
+/// Formats a shortcut specification (like `"Mod+K"` or `"Mod+Enter"`) for the current platform.
+pub fn shortcut(spec: &str) -> String {
+    Chord::read(spec).map_or_else(|| spec.to_owned(), |c| c.symbols())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn reads_and_shows_shortcuts() {
-        let shown = |text: &str| Chord::read(text).map(|it| it.symbols());
-        for (text, symbols) in [
-            ("Mod+K", "⌘K"),
-            ("cmd + shift + d", "⇧⌘D"),
-            ("Mod+Alt+ArrowLeft", "⌥⌘←"),
-            ("Ctrl+Tab", "⌃⇥"),
-            ("Mod+Shift+]", "⇧⌘]"),
-            ("Mod+Shift+BracketRight", "⇧⌘]"),
-            ("Mod+Shift+Plus", "⇧⌘="),
-            ("Mod++", "⇧⌘="),
-            ("Shift+f7", "⇧F7"),
-            ("⌘,", ""),
+        let mac = |text: &str| Chord::read(text).map(|it| it.display_for_platform(false));
+        let win = |text: &str| Chord::read(text).map(|it| it.display_for_platform(true));
+        for (text, mac_expected, win_expected) in [
+            ("Mod+K", "⌘K", "Ctrl+K"),
+            ("cmd + shift + d", "⇧⌘D", "Ctrl+Shift+D"),
+            ("Mod+Alt+ArrowLeft", "⌥⌘←", "Ctrl+Alt+←"),
+            ("Ctrl+Tab", "⌃⇥", "Ctrl+Tab"),
+            ("Mod+Enter", "⌘↩", "Ctrl+Enter"),
+            ("Mod+Shift+]", "⇧⌘]", "Ctrl+Shift+]"),
+            ("Mod+Shift+BracketRight", "⇧⌘]", "Ctrl+Shift+]"),
+            ("Mod+Shift+Plus", "⇧⌘=", "Ctrl+Shift+="),
+            ("Mod++", "⇧⌘=", "Ctrl+Shift+="),
+            ("Mod+Ctrl+G", "⌃⌘G", "Ctrl+G"),
+            ("Shift+f7", "⇧F7", "Shift+F7"),
+            ("Escape", "⎋", "Esc"),
+            ("Mod+Shift+Backspace", "⇧⌘⌫", "Ctrl+Shift+Backspace"),
+            ("⌘,", "", ""),
         ] {
-            let expected = Some(symbols.to_owned()).filter(|it| !it.is_empty());
-            assert_eq!(shown(text), expected, "{text}");
+            let expected_mac = Some(mac_expected.to_owned()).filter(|it| !it.is_empty());
+            let expected_win = Some(win_expected.to_owned()).filter(|it| !it.is_empty());
+            assert_eq!(mac(text), expected_mac, "mac {text}");
+            assert_eq!(win(text), expected_win, "win {text}");
         }
-        assert_eq!(shown("DoubleTap+Shift"), None);
+        assert_eq!(mac("DoubleTap+Shift"), None);
         for text in ["Mod+K", "Mod+Alt+Shift+BracketLeft", "Ctrl+1", "F7"] {
             assert_eq!(Chord::read(text).unwrap().written(), text);
         }
-        assert_eq!(shown("Mod+Shift"), None);
-        assert_eq!(shown("Mod+A+B"), None);
+        assert_eq!(mac("Mod+Shift"), None);
+        assert_eq!(mac("Mod+A+B"), None);
     }
 
     #[test]

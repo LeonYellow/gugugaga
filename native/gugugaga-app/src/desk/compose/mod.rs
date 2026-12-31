@@ -206,6 +206,21 @@ impl Desk {
 
     pub fn new_workspace(&mut self, project: &str, name: &str) {
         let blank = self.settings["defaultTuiAgent"] == "blank";
+        let (pref_agent, pref_model) = self.preferred_global_model();
+        let default_agent = if blank {
+            None
+        } else {
+            self.default_agent().or_else(|| {
+                self.installed
+                    .iter()
+                    .any(|it| it == &pref_agent)
+                    .then_some(pref_agent.clone())
+            })
+        };
+        let mut runs = Runs::default();
+        if default_agent.as_deref() == Some(pref_agent.as_str()) {
+            runs.model = pref_model;
+        }
         self.uncover();
         self.draft = Some(Draft {
             project: project.to_owned(),
@@ -225,8 +240,8 @@ impl Desk {
             runs_setup: None,
             waits: None,
             shows_setup: false,
-            agent: self.default_agent().filter(|_| !blank),
-            runs: Runs::default(),
+            agent: default_agent,
+            runs,
             in_task: false,
             busy: false,
             error: None,

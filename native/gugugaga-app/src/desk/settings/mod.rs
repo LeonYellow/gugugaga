@@ -8,6 +8,7 @@ mod guide;
 mod keys;
 mod look;
 mod mark;
+mod models;
 mod plugins;
 mod project;
 mod servers;
@@ -33,7 +34,7 @@ use super::sidebar::HEADER;
 use super::{Desk, Mode};
 
 /// How wide a page is at most, and the list of pages.
-const WIDE: f64 = 720.0;
+const WIDE: f64 = 860.0;
 const NAV: f64 = 220.0;
 
 #[derive(Default)]
@@ -52,6 +53,7 @@ pub struct SettingsState {
     looks: Looks,
     keys: keys::KeysState,
     agents: agents::AgentsState,
+    pub(super) models: models::ModelsState,
     general: general::GeneralState,
     pub(in crate::desk) usage: usage::UsageState,
     skills: skills::SkillsState,
@@ -119,6 +121,12 @@ impl Desk {
         self.open_settings(Page::Project);
     }
 
+    /// Opens Settings -> Agents with `agent` expanded so the user can fix its path or model.
+    pub(super) fn open_agent_settings(&mut self, agent: &str) {
+        self.open_settings(Page::Agents);
+        self.expand_agent_setting(agent);
+    }
+
     pub(super) fn refresh_settings_on_focus(&mut self) {
         if self.mode == Mode::Settings && self.settings_view.page == Page::General {
             self.load_rights();
@@ -149,7 +157,12 @@ impl Desk {
                 self.load_terminals();
             }
             Page::Editor => self.load_fonts(),
-            Page::Agents => self.load_all_agents(),
+            Page::Agents => {
+                self.load_all_agents();
+                self.load_model_providers();
+                self.recount_limits();
+            }
+            Page::Models => self.load_model_providers(),
             Page::Git => self.load_all_agents(),
             Page::Notices | Page::Rights => self.load_rights(),
             Page::Usage => self.load_usage(),
@@ -285,7 +298,9 @@ impl Desk {
             let project = project
                 .clone()
                 .find(|it| Some(&it.id) == own.project.as_ref());
-            return project.map(|it| it.name.clone()).unwrap_or_default();
+            return project
+                .map(|it| self.project_display_name(it).to_owned())
+                .unwrap_or_default();
         }
         if let Some(title) = self.plugin_title().filter(|_| own.page == Page::Plugins) {
             return title;
@@ -302,6 +317,9 @@ impl Desk {
         let mut parts = Vec::new();
         if page == Page::Agents {
             parts.extend(self.agent_parts());
+        }
+        if page == Page::Models {
+            parts.extend(self.model_provider_parts());
         }
         if page == Page::Keys {
             parts.extend(self.key_parts());
@@ -457,12 +475,24 @@ impl Desk {
         let theme = &self.theme;
         let own = &self.settings_view;
         let back = self.say("返回", "Back");
-        let top = row([
-            space().drags_window(),
-            symbol(theme, "xmark", back, on(Desk::leave_settings)),
+        let back_btn = row([
+            icon("chevron.left", 11.5, theme.foreground),
+            words(back, 12.5, theme.foreground).medium(),
         ])
-        .height(HEADER)
-        .pad(0.0, 8.0, 0.0, self.lights());
+        .name(back)
+        .hint(format!("{back} Esc"))
+        .gap(5.0)
+        .height(26.0)
+        .pad_x(8.0)
+        .radius(6.0)
+        .hover(theme.sidebar_accent)
+        .on_click(on(Desk::leave_settings));
+        let top = row([back_btn, space().drags_window()]).height(HEADER).pad(
+            0.0,
+            8.0,
+            0.0,
+            self.lights().max(10.0),
+        );
         let mut search = typed(theme, &own.query, self.say("搜索设置", "Search settings"));
         search.focused = true;
         search.changed = Some(hears(|desk, text| desk.settings_view.query = text));
@@ -526,7 +556,7 @@ impl Desk {
             let id = project.id.clone();
             links.push(link(
                 self.mark(&project.id, 16.0),
-                &project.name,
+                self.project_display_name(project),
                 active,
                 on(move |desk| {
                     desk.finish_typing();
@@ -548,6 +578,15 @@ impl Desk {
 
     /// Some rows in one frame, below what they have in common.
     pub(in crate::desk) fn settings_part(&self, title: &str, rows: Vec<Element>) -> Element {
+        self.settings_part_with_action(title, None, rows)
+    }
+
+    pub(in crate::desk) fn settings_part_with_action(
+        &self,
+        title: &str,
+        action: Option<Element>,
+        rows: Vec<Element>,
+    ) -> Element {
         let theme = &self.theme;
         let mut lines = Vec::new();
         for (at, one) in rows.into_iter().enumerate() {
@@ -558,16 +597,25 @@ impl Desk {
         }
         let mut parts = Vec::new();
         let lit = self.is_landing(title);
-        if !title.is_empty() {
-            let title = words(title, 13.0, theme.foreground).semibold();
-            parts.push(if lit {
-                row([title.background(theme.accent).radius(4.0)])
+        if !title.is_empty() || action.is_some() {
+            let label = words(title, 13.0, theme.foreground).semibold();
+            let heading = if lit {
+                row([label.background(theme.accent).radius(4.0)])
             } else {
-                title
-            });
+                label
+            };
+            if let Some(act) = action {
+                parts.push(row([heading.grow(), act]).gap(8.0));
+            } else {
+                parts.push(heading);
+            }
         }
         if !lines.is_empty() {
-            let card = column(lines).radius(10.0).clip().border(theme.border);
+            let card = column(lines)
+                .stretch()
+                .radius(10.0)
+                .clip()
+                .border(theme.border);
             parts.push(card.background(theme.card));
         }
         self.landed(lit, column(parts).gap(8.0))
@@ -650,7 +698,7 @@ impl Desk {
     }
 
     /// A few choices side by side, or in a menu when they are many.
-    fn choice(
+    pub(super) fn choice(
         &self,
         name: &str,
         all: Vec<(&'static str, &'static str)>,

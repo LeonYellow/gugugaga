@@ -101,6 +101,7 @@ pub fn typed(theme: &Theme, value: &str, placeholder: &str) -> Field {
         edited: None,
         caret: None,
         chosen: None,
+        enter_mode: None,
     }
 }
 
@@ -254,6 +255,15 @@ impl Desk {
             chinese
         } else {
             english
+        }
+    }
+
+    /// Idiomatic platform label for opening a path in the OS file manager.
+    pub(in crate::desk) fn reveal_in_files(&self) -> &'static str {
+        if cfg!(windows) {
+            self.say("在文件资源管理器中显示", "Show in File Explorer")
+        } else {
+            self.say("在访达中显示", "Reveal in Finder")
         }
     }
 

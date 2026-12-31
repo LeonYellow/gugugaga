@@ -378,7 +378,7 @@ impl Desk {
 
     /// Return in the message, with Command held.
     pub(in crate::desk) fn commit_by_key(&mut self) {
-        if let Some(home) = self.here().and_then(|it| self.repo_home(&it)) {
+        if let Some(home) = self.effective_home().and_then(|it| self.repo_home(&it)) {
             self.commit(&home, false);
         }
     }
@@ -864,7 +864,7 @@ impl Desk {
     }
 
     pub(in crate::desk) fn look_at_all_changes(&mut self) {
-        if let Some(home) = self.here().and_then(|it| self.repo_home(&it)) {
+        if let Some(home) = self.effective_home().and_then(|it| self.repo_home(&it)) {
             self.show_side_page(Page::Changes);
             self.look_at_all(&home);
         }

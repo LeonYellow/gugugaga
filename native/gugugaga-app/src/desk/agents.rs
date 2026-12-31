@@ -729,13 +729,16 @@ impl Desk {
     }
 
     /// Whether an agent opens as a chat unless the user says otherwise.
+    /// Accepts both boolean (`true`/`false`) and string (`"chat"`/`"terminal"`) overrides in
+    /// `nativeChatProviders`.
     pub(super) fn prefers_chat(&self, agent: &str) -> bool {
         if !self.chatting.contains(agent) {
             return false;
         }
-        match self.settings["nativeChatProviders"][agent].as_str() {
-            Some("chat") => true,
-            Some("terminal") => false,
+        match &self.settings["nativeChatProviders"][agent] {
+            Value::Bool(on) => *on,
+            Value::String(s) if s == "chat" => true,
+            Value::String(s) if s == "terminal" => false,
             _ => self.settings["agentDefaultSurface"] == "chat",
         }
     }

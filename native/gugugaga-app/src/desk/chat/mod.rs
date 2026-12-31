@@ -7,7 +7,7 @@ mod drafts;
 pub(super) mod global;
 mod helpers;
 pub(super) mod journal;
-mod models;
+pub(in crate::desk) mod models;
 pub(super) mod page;
 pub(super) mod quotes;
 pub(super) mod rail;
@@ -124,8 +124,9 @@ pub struct Chat {
     activity: Value,
     /// The user wants it to stop, and it has not yet.
     stopping: bool,
-    /// It was stopped, so what is queued waits for a word.
+    /// It was stopped or failed, so what is queued waits for a word.
     paused: bool,
+    pause_reason: Option<String>,
     /// Approvals and questions nobody has answered.
     waiting: Vec<String>,
     queue: Vec<Queued>,
@@ -200,6 +201,7 @@ impl Chat {
             activity: Value::Null,
             stopping: false,
             paused: false,
+            pause_reason: None,
             waiting: Vec::new(),
             queue: Vec::new(),
             commands: Vec::new(),
@@ -237,12 +239,23 @@ impl Chat {
         self.queue.len()
     }
 
-    /// Whether this chat's agent supports non-interrupting mid-turn steering (Claude / Codex).
+    pub(super) fn is_working(&self) -> bool {
+        self.working
+    }
+
+    pub(super) fn is_writing_focused(&self) -> bool {
+        self.writing.focused
+    }
+
+    /// Whether this chat's agent supports non-interrupting mid-turn steering.
     pub(super) fn can_inject_steer(&self) -> bool {
         match self.options["steering"].as_str() {
             Some("inject") => true,
             Some(_) => false,
-            None => matches!(self.agent.as_str(), "claude" | "codex"),
+            None => matches!(
+                self.agent.as_str(),
+                "claude" | "codex" | "antigravity" | "codebuddy"
+            ),
         }
     }
 
@@ -447,6 +460,7 @@ impl Desk {
         }
         if let Some(pause) = piece.get("queuePause") {
             chat.paused = pause.is_object();
+            chat.pause_reason = pause["reason"].as_str().map(ToOwned::to_owned);
         }
         if let Some(waiting) = source["actionablePromptIds"].as_array() {
             let ids = waiting.iter().filter_map(Value::as_str);
@@ -605,6 +619,11 @@ impl Desk {
     fn hear_chat_state(&mut self, id: &str, summary: &Value) {
         if let Some(global) = GlobalChat::read(summary) {
             self.global_chats.insert(id.to_owned(), global);
+        } else if summary["workspaceId"]
+            .as_str()
+            .is_some_and(|w| !w.is_empty() && w != crate::backend::chat::GLOBAL_WORKSPACE)
+        {
+            self.global_chats.remove(id);
         }
         let text = |name: &str| summary[name].as_str().unwrap_or_default().to_owned();
         let held = (text("workspaceId"), id.to_owned(), text("agent"));
@@ -2161,6 +2180,7 @@ impl Desk {
     }
 
     pub(super) fn send_first_queued(&mut self, chat: &str) {
+        self.cancel_steer_preview();
         let first = self
             .chats
             .get(chat)
@@ -2394,7 +2414,9 @@ impl Desk {
         let dock = row_of(dock, width + 16.0).pad(4.0, 0.0, 16.0, 0.0);
         // Whoever has the pointer on the text field wants to read further up as well.
         let mut layers = column([content, dock]).shares_wheel();
-        layers = layers.with(self.chat_corner_controls(chat));
+        if !self.is_global_chat(&chat.id) {
+            layers = layers.with(self.chat_corner_controls(chat));
+        }
         if let Some(rail) = self.message_rail(chat, (across, high)) {
             layers = layers.with(rail);
         }
@@ -2447,7 +2469,7 @@ impl Desk {
         row(btns).gap(4.0).place(Some(8.0), Some(10.0), None, None)
     }
 
-    fn chat_settings_menu(&self) -> Vec<gugugaga_kit::menu::Item> {
+    pub(super) fn chat_settings_menu(&self) -> Vec<gugugaga_kit::menu::Item> {
         let app = &self.settings["nativeChatAppearance"];
         let match_term = app["matchTerminalInterface"] == true;
         let size = app["fontSize"].as_f64().unwrap_or(13.0);
@@ -2472,7 +2494,7 @@ impl Desk {
                     desk.zoom_chat("in");
                 },
             )
-            .shortcut("⌘+")
+            .shortcut(crate::desk::keys::shortcut("Mod+Equal"))
             .enabled(!match_term && size < 28.0)
             .into(),
             item(
@@ -2481,7 +2503,7 @@ impl Desk {
                     desk.zoom_chat("out");
                 },
             )
-            .shortcut("⌘-")
+            .shortcut(crate::desk::keys::shortcut("Mod+Minus"))
             .enabled(!match_term && size > 12.0)
             .into(),
             item(self.say("重置", "Reset"), |desk| {
@@ -2528,6 +2550,43 @@ impl Desk {
         self.set_chat_appearance("fontSize", json!(next as i64));
     }
 
+    pub(super) fn toggle_plan_mode(&mut self, id: &str) {
+        let in_plan = self
+            .chats
+            .get(id)
+            .is_some_and(|c| c.options["current"]["interactionMode"] == "plan");
+        let next = if in_plan { "default" } else { "plan" };
+        self.set_chat_option(id, "interactionMode", next);
+        self.tree.focus("composer");
+    }
+
+    pub(super) fn approve_plan_card(&mut self, id: &str) {
+        self.set_chat_option(id, "interactionMode", "default");
+        let text = self.say(
+            "批准该计划，请按计划开始实现。",
+            "Plan approved. Go ahead and implement it.",
+        );
+        let operation = new_id();
+        let envelope = json!({ "sessionId": id, "clientOperationId": operation });
+        let body = message(text, &[]);
+        let params = json!({
+            "sessionId": id,
+            "envelope": envelope,
+            "body": body,
+            "selection": { "interactionMode": "default" },
+        });
+        if let Some(chat) = self.chats.get_mut(id) {
+            if self.settings["nativeChatScrollToLatestOnSend"] != false {
+                chat.go_to_end();
+            }
+        }
+        self.client.call("agentSession.send", params, |desk, sent| {
+            if let Err(err) = sent {
+                desk.complain(err);
+            }
+        });
+    }
+
     /// What draws these rows, and what each of them is known by.
     fn page_of(
         &self,
@@ -2536,9 +2595,17 @@ impl Desk {
         rows: Vec<rows::Row>,
         width: f64,
     ) -> (Vec<String>, Page) {
-        let keys = {
+        let (keys, latest_plan) = {
             let book = chat.book.borrow();
-            rows.iter().map(|it| it.key(&book.journal.items)).collect()
+            let keys = rows.iter().map(|it| it.key(&book.journal.items)).collect();
+            let latest_plan = book
+                .journal
+                .items
+                .iter()
+                .rev()
+                .find(|it| matches!(it.body, journal::Body::Plan { .. }))
+                .map(|it| it.id.clone());
+            (keys, latest_plan)
         };
         let needle = self
             .find
@@ -2561,6 +2628,9 @@ impl Desk {
             remote: self.chat_home(&chat.id).is_some_and(|h| h.host.is_some()),
             gh_source: self.current_gh_source(),
             is_live: true,
+            in_plan_mode: chat.options["current"]["interactionMode"] == "plan",
+            working: chat.working,
+            latest_plan,
             chat_names: Rc::new(live_titles),
             model_labels: Rc::new(self.all_model_labels()),
             look: page::ChatLook::from_settings(&self.settings, &self.theme),
@@ -2763,7 +2833,12 @@ impl Desk {
                 format!("{count} queued")
             }
         } else if chat.paused {
-            self.say("已暂停", "Paused").to_owned()
+            match chat.pause_reason.as_deref() {
+                Some("error") => self
+                    .say("因上一轮出错已暂停", "Paused after error")
+                    .to_owned(),
+                _ => self.say("因停止已暂停", "Paused after stop").to_owned(),
+            }
         } else {
             self.say("已排队", "Queued").to_owned()
         };
@@ -2808,7 +2883,11 @@ impl Desk {
             let go_on = on(move |desk: &mut Self| {
                 desk.queued(&own, "", "agentSession.queuedMessagesResume", None);
             });
-            head.push(button(theme, self.say("继续", "Resume"), Kind::Quiet, go_on).height(24.0));
+            head.push(
+                button(theme, self.say("继续", "Resume"), Kind::Primary, go_on)
+                    .name("resume queue")
+                    .height(24.0),
+            );
         } else if count > 1 {
             let own = chat.id.clone();
             let send_all = on(move |desk: &mut Self| desk.send_all_queued(&own));
@@ -2999,10 +3078,10 @@ impl Desk {
                 )
             } else if !chat.can_inject_steer() {
                 (
-                    self.say("引导", "Steer"),
+                    self.say("中断并发送", "Interrupt & send"),
                     self.say(
-                        "中断当前这一轮，并立即发送这条消息进行引导",
-                        "Interrupt the current turn and steer with this message now",
+                        "中断当前这一轮，并立即发送这条消息（此模型不支持回合内注入）",
+                        "Interrupt the current turn and send this message now",
                     )
                     .to_owned(),
                 )
@@ -3017,7 +3096,11 @@ impl Desk {
                 )
             };
             if at == 0 {
-                send_tip.push_str("  ⇧⌘↩");
+                send_tip.push_str(if cfg!(windows) {
+                    "  Ctrl+Shift+Enter"
+                } else {
+                    "  ⇧⌘↩"
+                });
             }
             let mut row_items = Vec::new();
             if is_long {

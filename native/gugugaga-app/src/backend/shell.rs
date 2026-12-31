@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use super::{wire, Answer, Backend, Call, Reply, MAIN};
 use crate::host::lock;
 
-pub const VERSION: &str = "0.1.3";
+pub const VERSION: &str = "0.1.4";
 /// Where pasted pictures wait for the program they were pasted into, and where those are kept that a
 /// chat can name for as long as it lives.
 const PASTE_FOLDER: &str = "gugugaga-pastes";

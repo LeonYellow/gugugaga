@@ -918,6 +918,17 @@ impl Desk {
 
     /// Shows a file, and perhaps a place in it.
     pub(super) fn open_document(&mut self, path: &str, opening: Opening) {
+        if self.mode == super::Mode::Chat {
+            if let Some(cid) = self.active_chat.clone() {
+                if self.chat_home(&cid).is_some() {
+                    self.promote_global_chat_to_workspace(&cid, Some((path.to_owned(), opening)));
+                    return;
+                }
+            }
+            if let Some(ws) = self.space_at(path) {
+                self.enter_workspace(&ws);
+            }
+        }
         if let Some(spot) = opening.spot {
             if let Some(document) = self.document_mut(path) {
                 document.goal = Some(spot);

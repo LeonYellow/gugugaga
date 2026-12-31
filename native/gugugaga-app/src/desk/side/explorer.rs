@@ -481,11 +481,13 @@ impl Explorer {
 
 impl Desk {
     fn tree(&self) -> Option<&Explorer> {
-        self.side.trees.get(self.workspace.as_deref()?)
+        let ws = self.effective_home()?.workspace;
+        self.side.trees.get(&ws)
     }
 
     fn tree_mut(&mut self) -> Option<&mut Explorer> {
-        self.side.trees.get_mut(self.workspace.as_deref()?)
+        let ws = self.effective_home()?.workspace;
+        self.side.trees.get_mut(&ws)
     }
 
     // ---- what is in it ----
@@ -659,7 +661,9 @@ impl Desk {
 
     /// Shows a file. Until the user does more with it, the next one takes its place.
     fn open_from_tree(&mut self, path: &str, stays: bool) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         self.open_document(
             &home.path(path),
             Opening {
@@ -747,7 +751,7 @@ impl Desk {
     }
 
     fn read_tree_again(&mut self) {
-        if let (Some(home), Some(tree)) = (self.here(), self.tree()) {
+        if let (Some(home), Some(tree)) = (self.effective_home(), self.tree()) {
             let folders: Vec<String> = tree.inside.keys().cloned().collect();
             for folder in folders {
                 self.look_into(&home, &folder);
@@ -758,7 +762,9 @@ impl Desk {
 
     /// Shows a file or folder in the list.
     pub(in crate::desk) fn show_in_tree(&mut self, path: &str) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let Some(inside) = home.inside(path).map(ToOwned::to_owned) else {
             return;
         };
@@ -773,7 +779,7 @@ impl Desk {
     pub(in crate::desk) fn chosen_files(&self) -> Vec<String> {
         let chosen = self.tree().filter(|_| self.side.has_keys);
         let chosen = chosen.map(|it| it.chosen.clone()).unwrap_or_default();
-        let home = self.here();
+        let home = self.effective_home();
         let whole = chosen.iter().filter_map(|it| Some(home.as_ref()?.path(it)));
         whole.collect()
     }
@@ -799,7 +805,9 @@ impl Desk {
     }
 
     fn name_new(&mut self, parent: Option<String>, folder: bool) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         self.show_side_page(Page::Files);
         self.end_file_search();
         let tree = self.side.trees.entry(home.workspace).or_default();
@@ -814,7 +822,9 @@ impl Desk {
     }
 
     pub(in crate::desk) fn rename_file_by_path(&mut self, abs_path: &str) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let rel = abs_path
             .strip_prefix(&home.folder)
             .map(|it| it.trim_start_matches('/'))
@@ -836,7 +846,9 @@ impl Desk {
     }
 
     fn end_naming(&mut self, keeps: bool) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let Some((naming, name)) = self.tree_mut().and_then(|it| it.naming.take()) else {
             return;
         };
@@ -919,7 +931,9 @@ impl Desk {
 
     /// Copies the files on the clipboard into a folder.
     fn paste_files(&mut self, folder: &str) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let is_there = false;
         let files = gugugaga_kit::clipboard::files();
         // One that is pasted while it is still chosen is meant to stand beside itself.
@@ -937,7 +951,9 @@ impl Desk {
     }
 
     fn turn_deed(&mut self, way: Way) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let steps = self.tree_mut().and_then(|it| it.deeds.turn(way));
         let Some(steps) = steps else {
             let said = match way {
@@ -1072,7 +1088,9 @@ impl Desk {
 
     /// Puts files and folders into another folder.
     pub(in crate::desk) fn move_files(&mut self, paths: &[String], folder: &str) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let deed = self.begin_deed(&home, Way::Do);
         for path in outermost(paths) {
             let Some(path) = home.inside(&path) else {
@@ -1086,7 +1104,9 @@ impl Desk {
     }
 
     fn copy_file(&mut self, path: &str) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let (folder, name) = split(path);
         let known = self.tree().and_then(|it| it.inside.get(folder));
         let taken = |name: &str| known.is_some_and(|all| all.iter().any(|it| it.name == name));
@@ -1127,7 +1147,9 @@ impl Desk {
 
     /// `is_there` says that they are on the host of the workspace.
     fn bring(&mut self, folder: &str, files: &[String], is_there: bool) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let request = json!({
             "destDir": home.path(folder), "sourcePaths": files, "sourcesAreRemote": is_there,
         });
@@ -1217,7 +1239,9 @@ impl Desk {
     }
 
     fn delete_files(&mut self, paths: &[String]) {
-        let Some(home) = self.here() else { return };
+        let Some(home) = self.effective_home() else {
+            return;
+        };
         let paths = outermost(paths);
         let [first, ..] = paths.as_slice() else {
             return;
@@ -1322,7 +1346,7 @@ impl Desk {
     }
 
     pub(in crate::desk) fn toggle_dotfiles(&mut self) {
-        if let Some(workspace) = self.workspace.clone() {
+        if let Some(workspace) = self.effective_home().map(|it| it.workspace) {
             let shown = self.side.hides_dotfiles(&workspace);
             self.side.dotfiles.insert(workspace, shown);
             self.remember();
@@ -1341,13 +1365,16 @@ impl Desk {
 
     /// What the list of files shows, and how.
     fn tree_ways(&self) -> Vec<Item> {
-        let workspace = self.workspace.as_deref().unwrap_or_default();
+        let workspace = self
+            .effective_home()
+            .map(|it| it.workspace)
+            .unwrap_or_default();
         vec![
             item(
                 self.say("显示点文件", "Show Dotfiles"),
                 Self::toggle_dotfiles,
             )
-            .checked(!self.side.hides_dotfiles(workspace))
+            .checked(!self.side.hides_dotfiles(&workspace))
             .shortcut(self.keymap.of("fileExplorer.toggleDotfiles"))
             .into(),
             item(
@@ -1520,7 +1547,7 @@ impl Desk {
     }
 
     pub(super) fn file_menu(&self, path: &str) -> Vec<Item> {
-        let Some(home) = self.here() else {
+        let Some(home) = self.effective_home() else {
             return Vec::new();
         };
         let is_folder = self.tree().is_some_and(|it| it.is_folder(path));
@@ -1623,12 +1650,9 @@ impl Desk {
             if home.host.is_none() {
                 let reveal = whole.clone();
                 items.push(
-                    item(
-                        self.say("在访达中显示", "Reveal in Finder"),
-                        move |desk| {
-                            desk.client.tell("shell:openInFileManager", json!(reveal));
-                        },
-                    )
+                    item(self.reveal_in_files(), move |desk| {
+                        desk.client.tell("shell:openInFileManager", json!(reveal));
+                    })
                     .symbol("folder")
                     .into(),
                 );

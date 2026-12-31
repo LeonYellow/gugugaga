@@ -2,12 +2,23 @@
 //! our own `gugugaga` command is.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::chat::driver::Own;
+use super::finish;
 use super::projects::{expand, split_shell_words};
 use super::{programs, wrappers, Answer, Backend, Call, Reply};
+use crate::host::lock;
+
+static VERSION_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn version_cache() -> &'static Mutex<HashMap<String, String>> {
+    VERSION_CACHE.get_or_init(Mutex::default)
+}
 
 /// Where a shell finds our command. macOS has it in every PATH.
 #[cfg(not(windows))]
@@ -121,6 +132,11 @@ fn resolve_direct_path(raw: &str, home: &Path, expected_cmds: &[String]) -> Opti
 }
 
 /// How the user wants an agent's program to be run.
+///
+/// If an explicit `agentCmdOverrides` path no longer exists on this machine (for example after
+/// syncing config across machines or uninstalling `ChatGPT.app`), falls back automatically to an
+/// auto-detected runnable binary for the same agent when available, while preserving extra args
+/// and environment variables.
 pub fn own(backend: &Backend, agent: &str) -> Own {
     let settings = backend.preferences.settings();
     let raw = settings["agentCmdOverrides"][agent]
@@ -130,7 +146,7 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
     let expected = expected_commands(agent);
     // Accept an unquoted file path that contains spaces (e.g. `C:\Program Files\...\agy.exe`)
     // before splitting shell words so pasted/browsed paths always work.
-    let command = if !raw.is_empty()
+    let mut command = if !raw.is_empty()
         && (raw.contains(['/', '\\']) || raw.starts_with('~'))
         && !raw.starts_with(['"', '\''])
     {
@@ -160,10 +176,32 @@ pub fn own(backend: &Backend, agent: &str) -> Own {
         }
         words
     };
-    let env = settings["agentDefaultEnv"][agent].as_object().cloned();
+    if let Some(first) = command.first() {
+        let override_exists = resolve_command_token(first, &backend.home, &expected).is_some();
+        if !override_exists {
+            if let Some(fallback) = resolve_default_program(agent, &backend.home, None) {
+                command[0] = fallback.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let mut env = serde_json::Map::new();
+    for (k, v) in backend.model_providers.env_for_agent(backend, agent) {
+        env.insert(k, json!(v));
+    }
+    if let Some(user_env) = settings["agentDefaultEnv"][agent].as_object() {
+        for (k, v) in user_env {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    let codex_extra_args = if agent == "codex" {
+        backend.model_providers.codex_args_for(backend)
+    } else {
+        Vec::new()
+    };
     Own {
         command,
-        env: env.unwrap_or_default(),
+        env,
+        codex_extra_args,
     }
 }
 
@@ -190,17 +228,14 @@ fn resolve_command_token(command: &str, home: &Path, expected_cmds: &[String]) -
     }
 }
 
-/// Resolves the actual executable path for `agent`, respecting `agentCmdOverrides` first and
-/// falling back to the command aliases in `agents.json` (or `fallback_cmd` if given).
-pub fn program_path(backend: &Backend, agent: &str, fallback_cmd: Option<&str>) -> Option<PathBuf> {
-    let settings = backend.preferences.settings();
+/// Resolves the auto-detected executable path for `agent` from `agents.json` / `fallback_cmd`,
+/// ignoring any `agentCmdOverrides`.
+fn resolve_default_program(
+    agent: &str,
+    home: &Path,
+    fallback_cmd: Option<&str>,
+) -> Option<PathBuf> {
     let expected = expected_commands(agent);
-    if let Some(custom) = settings["agentCmdOverrides"][agent]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-    {
-        return resolve_command_token(custom, &backend.home, &expected);
-    }
     if let Some(entry) = catalogue().into_iter().find(|it| it["id"] == agent) {
         let names = |list: &Value| -> Vec<String> {
             list.as_array()
@@ -211,18 +246,35 @@ pub fn program_path(backend: &Backend, agent: &str, fallback_cmd: Option<&str>) 
         };
         let reqs_ok = names(&entry["requires"])
             .iter()
-            .all(|it| resolve_command_token(it, &backend.home, &[]).is_some());
+            .all(|it| resolve_command_token(it, home, &[]).is_some());
         if !reqs_ok {
             return None;
         }
         if let Some(found) = names(&entry["commands"])
             .iter()
-            .find_map(|it| resolve_command_token(it, &backend.home, &expected))
+            .find_map(|it| resolve_command_token(it, home, &expected))
         {
             return Some(found);
         }
     }
-    fallback_cmd.and_then(|cmd| resolve_command_token(cmd, &backend.home, &expected))
+    fallback_cmd.and_then(|cmd| resolve_command_token(cmd, home, &expected))
+}
+
+/// Resolves the actual executable path for `agent`, respecting `agentCmdOverrides` first and
+/// falling back to auto-detected commands in `agents.json` (or `fallback_cmd` if given) when an
+/// override is absent or points to a missing path from another machine.
+pub fn program_path(backend: &Backend, agent: &str, fallback_cmd: Option<&str>) -> Option<PathBuf> {
+    let settings = backend.preferences.settings();
+    let expected = expected_commands(agent);
+    if let Some(custom) = settings["agentCmdOverrides"][agent]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Some(found) = resolve_command_token(custom, &backend.home, &expected) {
+            return Some(found);
+        }
+    }
+    resolve_default_program(agent, &backend.home, fallback_cmd)
 }
 
 /// Whether `agent` is installed on this computer (respecting `agentCmdOverrides` and `agents.json`).
@@ -262,6 +314,201 @@ fn agent_paths(backend: &Backend) -> Value {
         }
     }
     Value::Object(map)
+}
+
+/// Extracts a compact `vX.Y.Z` semantic version token from a CLI `--version` output.
+pub fn parse_version_string(raw: &str) -> Option<String> {
+    for token in raw.split(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\'')
+    }) {
+        let trimmed = token.trim().trim_start_matches(['v', 'V']);
+        let core = trimmed.split(['-', '+']).next().unwrap_or_default();
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() >= 2
+            && parts.len() <= 4
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Some(format!("v{core}"));
+        }
+    }
+    None
+}
+
+/// Probes `--version` for detected agents in parallel (with a 3s timeout and in-memory cache).
+fn agent_versions(backend: &Backend, force: bool) -> Value {
+    if force {
+        lock(version_cache()).clear();
+    }
+    let detected: Vec<(String, PathBuf)> = catalogue()
+        .into_iter()
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?.to_owned();
+            let path = program_path(backend, &id, None)?;
+            Some((id, path))
+        })
+        .collect();
+    let cached_snapshot = lock(version_cache()).clone();
+    let to_probe: Vec<(String, PathBuf)> = detected
+        .iter()
+        .filter(|(id, _)| !cached_snapshot.contains_key(id))
+        .cloned()
+        .collect();
+    if !to_probe.is_empty() {
+        let probed: Vec<(String, Option<String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = to_probe
+                .into_iter()
+                .map(|(id, path)| {
+                    scope.spawn(move || {
+                        let mut cmd = programs::command(&path.to_string_lossy());
+                        cmd.arg("--version")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        let ver = cmd.spawn().ok().and_then(|child| {
+                            let started = Instant::now();
+                            let ended = finish::wait(child, 8192, |_| {
+                                started.elapsed() > Duration::from_secs(3)
+                            })
+                            .ok()?;
+                            let text = format!(
+                                "{} {}",
+                                String::from_utf8_lossy(&ended.stdout),
+                                String::from_utf8_lossy(&ended.stderr)
+                            );
+                            parse_version_string(&text)
+                        });
+                        (id, ver)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        let mut cache = lock(version_cache());
+        for (id, ver) in probed {
+            cache.insert(id, ver.unwrap_or_default());
+        }
+    }
+    let cache = lock(version_cache());
+    let mut out = serde_json::Map::new();
+    for (id, _) in detected {
+        if let Some(ver) = cache.get(&id).filter(|s| !s.is_empty()) {
+            out.insert(id, json!(ver));
+        }
+    }
+    Value::Object(out)
+}
+
+/// Returns per-agent diagnostic status so Settings can distinguish valid custom overrides,
+/// stale cross-machine overrides that fell back to auto-detection, desktop-app fallbacks, and
+/// missing binaries.
+fn agent_diagnostics(backend: &Backend) -> Value {
+    let settings = backend.preferences.settings();
+    let mut map = serde_json::Map::new();
+    for entry in catalogue() {
+        let Some(id) = entry["id"].as_str() else {
+            continue;
+        };
+        let expected = expected_commands(id);
+        let raw_override = settings["agentCmdOverrides"][id]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_override =
+            raw_override.and_then(|cmd| resolve_command_token(cmd, &backend.home, &expected));
+        let auto_path = resolve_default_program(id, &backend.home, None);
+        let active_path = resolved_override.clone().or_else(|| auto_path.clone());
+        let override_missing = raw_override.is_some() && resolved_override.is_none();
+        let fallback = override_missing && auto_path.is_some();
+        let source = if resolved_override.is_some() {
+            "override"
+        } else if let Some(p) = &active_path {
+            if programs::is_desktop_app_cli(p) {
+                "desktop-app"
+            } else {
+                "auto"
+            }
+        } else {
+            "missing"
+        };
+        if active_path.is_some() || raw_override.is_some() {
+            map.insert(
+                id.to_owned(),
+                json!({
+                    "path": active_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "override": raw_override,
+                    "overrideMissing": override_missing,
+                    "fallback": fallback,
+                    "source": source,
+                }),
+            );
+        }
+    }
+    Value::Object(map)
+}
+
+/// Reads the user's `~/.codex/config.toml` (or `CODEX_HOME/config.toml`) summary so Settings ->
+/// Agents -> Codex can show the active custom provider & model without shelling out.
+fn codex_config_info(backend: &Backend) -> Value {
+    let custom = own(backend, "codex");
+    let codex_home = custom
+        .env
+        .get("CODEX_HOME")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| expand(s, &backend.home))
+        .or_else(|| {
+            programs::environment()
+                .get("CODEX_HOME")
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| expand(s, &backend.home))
+        })
+        .unwrap_or_else(|| backend.home.join(".codex"));
+    let config_path = codex_home.join("config.toml");
+    let exists = config_path.is_file();
+    let mut provider = String::new();
+    let mut model = String::new();
+    let mut base_url = String::new();
+    if let Ok(text) = std::fs::read_to_string(&config_path) {
+        let mut section = String::new();
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_owned();
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if section.is_empty() {
+                if key == "model_provider" && provider.is_empty() {
+                    provider = val.to_owned();
+                } else if key == "model" && model.is_empty() {
+                    model = val.to_owned();
+                }
+            } else if !provider.is_empty()
+                && (section == format!("model_providers.{provider}")
+                    || section == format!("model_providers.\"{provider}\""))
+                && key == "base_url"
+                && base_url.is_empty()
+            {
+                base_url = val.to_owned();
+            }
+        }
+    }
+    json!({
+        "configPath": config_path.to_string_lossy(),
+        "exists": exists,
+        "provider": provider,
+        "baseUrl": base_url,
+        "model": model,
+    })
 }
 
 /// The agents that can be started, but not those the user switched off.
@@ -593,6 +840,9 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         "preflight:check" => Reply::later(|| Ok(check())),
         "preflight:detectAgents" => Reply::later(move || Ok(json!(agents(&own, enabled_only)))),
         "preflight:agentPaths" => Reply::later(move || Ok(agent_paths(&own))),
+        "preflight:agentDiagnostics" => Reply::later(move || Ok(agent_diagnostics(&own))),
+        "preflight:agentVersions" => Reply::later(move || Ok(agent_versions(&own, false))),
+        "preflight:codexConfig" => Reply::later(move || Ok(codex_config_info(&own))),
         "preflight:refreshAgents" => Reply::later(move || {
             let read = programs::read_again();
             own.chats.models.clear_all();
@@ -600,6 +850,9 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             Ok(json!({
                 "agents": agents(&own, enabled_only),
                 "paths": agent_paths(&own),
+                "diagnostics": agent_diagnostics(&own),
+                "versions": agent_versions(&own, true),
+                "codexConfig": codex_config_info(&own),
                 "addedPathSegments": [],
                 "shellHydrationOk": read,
                 "pathSource": if read { "shell_hydrate" } else { "sync_seed_only" },
@@ -695,6 +948,37 @@ mod tests {
                 &["agy".into()]
             ),
             Some(app_cli)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_command_override_falls_back_to_auto_detected_binary() {
+        let root = std::env::temp_dir().join(format!(
+            "gugugaga-stale-override-{}",
+            super::super::new_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        // `resolve_command_token` must return None for a missing ChatGPT.app path.
+        assert_eq!(
+            super::resolve_command_token(
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex-nonexistent",
+                &root,
+                &["codex".into()]
+            ),
+            None
+        );
+        assert_eq!(
+            super::parse_version_string("codex-cli 0.180.0 (abc123)").as_deref(),
+            Some("v0.180.0")
+        );
+        assert_eq!(
+            super::parse_version_string("2.1.358 (Claude Code)").as_deref(),
+            Some("v2.1.358")
+        );
+        assert_eq!(
+            super::parse_version_string("agy v1.6.6-beta.1").as_deref(),
+            Some("v1.6.6")
         );
         let _ = std::fs::remove_dir_all(&root);
     }

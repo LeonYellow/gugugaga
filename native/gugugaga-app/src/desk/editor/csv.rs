@@ -620,6 +620,7 @@ impl Desk {
                 edited: None,
                 caret: None,
                 chosen: None,
+                enter_mode: None,
             })
             .name("csv-filter"),
         ])
@@ -740,6 +741,7 @@ impl Desk {
                 edited: None,
                 caret: None,
                 chosen: None,
+                enter_mode: None,
             };
             if csv.focus_cell_input {
                 let end = input.value.encode_utf16().count();

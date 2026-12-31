@@ -1,8 +1,8 @@
 //! Codex through its app server, the interface its own editor extensions use.
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use super::super::{projects::split_posix_shell_words, shell::VERSION};
@@ -17,6 +17,7 @@ const PATIENCE: Duration = Duration::from_secs(40);
 const MOMENT: Duration = Duration::from_secs(10);
 
 struct Codex {
+    own: Weak<Self>,
     rpc: OnceLock<Rpc>,
     hear: Hear,
     state: Mutex<State>,
@@ -27,17 +28,24 @@ struct State {
     thread: String,
     turn: Option<String>,
     options: Options,
+    /// Options that were active when the running turn started; changes require a fresh `turn/start`.
+    applied_options: Option<Options>,
+    /// Model reported by Codex when the user has not explicitly pinned one.
+    current_model: Option<String>,
     /// Approvals and questions it waits for: how to answer, and what was asked.
     asked: HashMap<String, (Value, String, Value)>,
     retrying: bool,
+    compacting: bool,
+    interrupting: bool,
+    /// Steers that could not join the active turn (e.g. option change, compaction, or race) and will
+    /// be dispatched via `turn/start` as soon as the active turn completes.
+    deferred_starts: VecDeque<Message>,
     /// The conversations of its helpers, and of these the ones that are at work.
     helpers: HashMap<String, bool>,
     /// The names of the MCP servers it got from us.
     servers: Vec<String>,
     /// The models it knows.
     models: Vec<String>,
-    /// Whether the current turn produced a plan while in plan mode.
-    planned: bool,
 }
 
 /// What it asks about, and what it can touch without asking.
@@ -53,11 +61,18 @@ fn permission(options: &Options) -> (&'static str, &'static str) {
 pub fn start(start: &Start) -> Result<Arc<dyn Driver>, String> {
     let mut command = start.program("codex");
     command.arg("app-server").current_dir(start.folder);
-    // Whoever has a command or a home of their own for it knows best what it should list.
-    if start.own.command.is_empty() && !start.own.env.contains_key("CODEX_HOME") {
-        command.args(served::codex_arguments(Some(start.folder)));
+    // When Codex is bound to a custom provider from Settings -> Models, apply its `-c` config
+    // directly without mutating `~/.codex/config.toml`; otherwise keep custom-provider discovery.
+    if !start.own.codex_extra_args.is_empty() {
+        command.args(&start.own.codex_extra_args);
+    } else if !start.own.env.contains_key("CODEX_HOME") {
+        command.args(served::codex_arguments_for(
+            Some(start.folder),
+            Some(start.own),
+        ));
     }
-    let codex = Arc::new(Codex {
+    let codex = Arc::new_cyclic(|own| Codex {
+        own: own.clone(),
         rpc: OnceLock::new(),
         hear: Arc::clone(&start.hear),
         state: Mutex::new(State {
@@ -112,6 +127,7 @@ fn begin(codex: &Arc<Codex>, rpc: &Rpc, start: &Start) -> Result<(), String> {
     thread.clone_into(&mut lock(&codex.state).thread);
     (codex.hear)(Said::Session(thread.into()));
     if let Some(model) = opened["model"].as_str() {
+        lock(&codex.state).current_model = Some(model.into());
         (codex.hear)(Said::Model(model.into()));
     }
     if let Some(effort) = opened["reasoningEffort"].as_str() {
@@ -271,7 +287,7 @@ impl Codex {
                 let mut state = lock(&self.state);
                 state.turn = params["turn"]["id"].as_str().map(Into::into);
                 state.retrying = false;
-                state.planned = false;
+                state.interrupting = false;
                 drop(state);
                 hear(Said::Began);
             }
@@ -297,7 +313,7 @@ impl Codex {
                     }
                 }
             }
-            "item/agentMessage/delta" | "item/plan/delta" => {
+            "item/agentMessage/delta" => {
                 self.clear_retry_of(helper.as_deref());
                 hear(Said::Text {
                     id: format!("codex:{}", text("itemId")),
@@ -305,6 +321,24 @@ impl Codex {
                     text: text("delta"),
                     helper: helper.clone(),
                 });
+            }
+            "item/plan/delta" => {
+                self.clear_retry_of(helper.as_deref());
+                if helper.is_none() {
+                    hear(Said::Plan {
+                        id: format!("codex-plan-doc:{}", text("itemId")),
+                        text: text("delta"),
+                        file_path: None,
+                        done: false,
+                    });
+                } else {
+                    hear(Said::Text {
+                        id: format!("codex:{}", text("itemId")),
+                        role: "assistant",
+                        text: text("delta"),
+                        helper: helper.clone(),
+                    });
+                }
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 self.clear_retry_of(helper.as_deref());
@@ -334,6 +368,7 @@ impl Codex {
             "item/started" => {
                 self.clear_retry_of(helper.as_deref());
                 if item["type"] == "contextCompaction" && helper.is_none() {
+                    lock(&self.state).compacting = true;
                     hear(Said::Activity(Some(super::activity::text(
                         super::activity::COMPACTING,
                     ))));
@@ -343,6 +378,7 @@ impl Codex {
             "item/completed" => {
                 self.clear_retry_of(helper.as_deref());
                 if item["type"] == "contextCompaction" && helper.is_none() {
+                    lock(&self.state).compacting = false;
                     hear(Said::Activity(None));
                 }
                 self.item(item, true, helper);
@@ -391,35 +427,44 @@ impl Codex {
                 }
             }
             "thread/compacted" => {
+                lock(&self.state).compacting = false;
                 hear(Said::Activity(None));
                 hear(Said::Note("对话已压缩".into()));
             }
             "model/rerouted" => {
                 if let Some(model) = params["toModel"].as_str() {
+                    lock(&self.state).current_model = Some(model.into());
                     hear(Said::Model(model.into()));
                 }
             }
             "turn/completed" => {
-                let mut state = lock(&self.state);
-                state.turn = None;
-                state.retrying = false;
-                let exit_plan =
-                    std::mem::take(&mut state.planned) && state.options.permission() == "plan";
-                drop(state);
+                let (next_deferred, options) = {
+                    let mut state = lock(&self.state);
+                    state.turn = None;
+                    state.retrying = false;
+                    state.compacting = false;
+                    state.interrupting = false;
+                    state.applied_options = None;
+                    let next = state.deferred_starts.pop_front();
+                    (next, state.options.clone())
+                };
                 let turn = &params["turn"];
                 let outcome = match turn["status"].as_str() {
                     Some("completed") => "success",
                     Some("interrupted") => "cancellation",
                     _ => "failure",
                 };
-                if exit_plan && outcome == "success" {
-                    hear(Said::PlanMode(false));
-                }
+                // Keep Plan Mode active until the user explicitly approves or exits Plan Mode.
                 hear(Said::Ended {
                     outcome,
                     error: turn["error"]["message"].as_str().map(Into::into),
                     duration: turn["durationMs"].as_u64(),
                 });
+                if let Some(msg) = next_deferred {
+                    if outcome != "cancellation" {
+                        self.start_turn(&msg, &options);
+                    }
+                }
             }
             _ => {}
         }
@@ -452,17 +497,37 @@ impl Codex {
             });
         };
         match item["type"].as_str().unwrap_or_default() {
-            "agentMessage" | "plan" if done => {
+            "agentMessage" if done => {
                 let text = item["text"].as_str().unwrap_or_default();
-                if helper.is_none() && item["type"] == "plan" && !text.trim().is_empty() {
-                    lock(&self.state).planned = true;
-                }
                 hear(Said::Whole {
                     id,
                     role: "assistant",
                     text: text.into(),
                     helper: helper.clone(),
                 });
+            }
+            "plan" if done => {
+                let text = item["text"].as_str().unwrap_or_default();
+                if helper.is_none() {
+                    if !text.trim().is_empty() {
+                        hear(Said::Plan {
+                            id: format!(
+                                "codex-plan-doc:{}",
+                                item["id"].as_str().unwrap_or_default()
+                            ),
+                            text: text.into(),
+                            file_path: None,
+                            done: true,
+                        });
+                    }
+                } else {
+                    hear(Said::Whole {
+                        id,
+                        role: "assistant",
+                        text: text.into(),
+                        helper: helper.clone(),
+                    });
+                }
             }
             "reasoning" => {
                 if !done {
@@ -609,16 +674,91 @@ impl Codex {
         (self.hear)(Said::Asks { id: key, item });
     }
 
-    fn turn_params(&self, message: &Message) -> Value {
-        let state = lock(&self.state);
-        let mut input: Vec<Value> = message
-            .images
-            .iter()
-            .map(|file| json!({ "type": "localImage", "path": file }))
-            .collect();
-        input.push(json!({ "type": "text", "text": message.text, "text_elements": [] }));
-        json!({ "threadId": state.thread, "input": input, "clientUserMessageId": message.id })
+    fn start_turn(&self, message: &Message, options: &Options) {
+        let (thread, current_model) = {
+            let mut state = lock(&self.state);
+            state.applied_options = Some(options.clone());
+            state.interrupting = false;
+            (state.thread.clone(), state.current_model.clone())
+        };
+        let params = build_turn_start_params(&thread, message, options, current_model.as_deref());
+        let hear = Arc::clone(&self.hear);
+        let id = message.id.clone();
+        self.rpc()
+            .ask("turn/start", params, move |answer| match answer {
+                Ok(_) => hear(Said::Took(id)),
+                Err(error) => hear(Said::Ended {
+                    outcome: "failure",
+                    error: Some(error),
+                    duration: None,
+                }),
+            });
     }
+}
+
+fn turn_base_params(thread: &str, message: &Message) -> Value {
+    let mut input: Vec<Value> = message
+        .images
+        .iter()
+        .map(|file| json!({ "type": "localImage", "path": file }))
+        .collect();
+    input.push(json!({ "type": "text", "text": message.text, "text_elements": [] }));
+    json!({ "threadId": thread, "input": input, "clientUserMessageId": message.id })
+}
+
+fn build_collaboration_mode(options: &Options, current_model: Option<&str>) -> Value {
+    let mode = if options.get("interactionMode") == Some("plan") {
+        "plan"
+    } else {
+        "default"
+    };
+    let model = options.get("model").or(current_model);
+    let mut settings = json!({
+        "reasoning_effort": options.get("effort"),
+        "developer_instructions": Value::Null,
+    });
+    if let Some(m) = model.filter(|s| !s.is_empty()) {
+        settings["model"] = json!(m);
+    }
+    json!({
+        "mode": mode,
+        "settings": settings,
+    })
+}
+
+fn build_turn_start_params(
+    thread: &str,
+    message: &Message,
+    options: &Options,
+    current_model: Option<&str>,
+) -> Value {
+    let mut params = turn_base_params(thread, message);
+    let (approvals, sandbox) = permission(options);
+    params["approvalPolicy"] = json!(approvals);
+    params["sandboxPolicy"] = match sandbox {
+        "danger-full-access" => json!({ "type": "dangerFullAccess" }),
+        "read-only" => json!({ "type": "readOnly", "networkAccess": false }),
+        _ => json!({
+            "type": "workspaceWrite", "writableRoots": [], "networkAccess": false,
+            "excludeTmpdirEnvVar": false, "excludeSlashTmp": false,
+        }),
+    };
+    for name in ["model", "effort"] {
+        if let Some(value) = options.get(name) {
+            params[name] = json!(value);
+        }
+    }
+    params["collaborationMode"] = build_collaboration_mode(options, current_model);
+    params
+}
+
+fn options_match_for_steer(applied: Option<&Options>, current: &Options) -> bool {
+    let Some(applied) = applied else {
+        return true;
+    };
+    ["model", "effort", "interactionMode", "permissionMode"]
+        .iter()
+        .all(|key| applied.get(key) == current.get(key))
 }
 
 fn questions(params: &Value) -> Value {
@@ -648,48 +788,59 @@ fn questions(params: &Value) -> Value {
 
 impl Driver for Codex {
     fn send(&self, message: &Message) -> bool {
-        let mut params = self.turn_params(message);
-        let hear = Arc::clone(&self.hear);
-        let id = message.id.clone();
-        let (turn, options) = {
-            let state = lock(&self.state);
-            (state.turn.clone(), state.options.clone())
+        let (thread, turn, options, can_steer) = {
+            let mut state = lock(&self.state);
+            let turn = state.turn.clone();
+            let can_steer = turn.is_some()
+                && !state.interrupting
+                && !state.compacting
+                && options_match_for_steer(state.applied_options.as_ref(), &state.options);
+            if turn.is_some() && !can_steer {
+                state.deferred_starts.push_back(message.clone());
+                return false;
+            }
+            (state.thread.clone(), turn, state.options.clone(), can_steer)
         };
-        let took = move |answer: Result<Value, String>| match answer {
-            Ok(_) => hear(Said::Took(id)),
-            Err(error) => hear(Said::Ended {
-                outcome: "failure",
-                error: Some(error),
-                duration: None,
-            }),
-        };
-        if let Some(turn) = turn {
+        if let Some(turn) = turn.filter(|_| can_steer) {
+            let mut params = turn_base_params(&thread, message);
             params["expectedTurnId"] = json!(turn);
-            self.rpc().ask("turn/steer", params, took);
+            let hear = Arc::clone(&self.hear);
+            let own = self.own.clone();
+            let msg = message.clone();
+            let id = message.id.clone();
+            self.rpc()
+                .ask("turn/steer", params, move |answer| match answer {
+                    Ok(_) => hear(Said::Took(id)),
+                    Err(_) => {
+                        // Never fail the active turn if `turn/steer` raced with turn completion or
+                        // hit `activeTurnNotSteerable`: fall back cleanly to `turn/start`.
+                        if let Some(codex) = own.upgrade() {
+                            let start_now = {
+                                let mut state = lock(&codex.state);
+                                if state.turn.is_none() {
+                                    Some(state.options.clone())
+                                } else {
+                                    state.deferred_starts.push_back(msg.clone());
+                                    None
+                                }
+                            };
+                            if let Some(latest_options) = start_now {
+                                codex.start_turn(&msg, &latest_options);
+                            }
+                        }
+                    }
+                });
             return false;
         }
-        let (approvals, sandbox) = permission(&options);
-        params["approvalPolicy"] = json!(approvals);
-        params["sandboxPolicy"] = match sandbox {
-            "danger-full-access" => json!({ "type": "dangerFullAccess" }),
-            "read-only" => json!({ "type": "readOnly", "networkAccess": false }),
-            _ => json!({
-                "type": "workspaceWrite", "writableRoots": [], "networkAccess": false,
-                "excludeTmpdirEnvVar": false, "excludeSlashTmp": false,
-            }),
-        };
-        for name in ["model", "effort"] {
-            if let Some(value) = options.get(name) {
-                params[name] = json!(value);
-            }
-        }
-        self.rpc().ask("turn/start", params, took);
+        self.start_turn(message, &options);
         false
     }
 
     fn interrupt(&self) {
         let (thread, turn, asked) = {
             let mut state = lock(&self.state);
+            state.interrupting = true;
+            state.deferred_starts.clear();
             (
                 state.thread.clone(),
                 state.turn.clone(),
@@ -833,6 +984,7 @@ mod tests {
         let heard: Arc<Mutex<Vec<Value>>> = Arc::default();
         let own = Arc::clone(&heard);
         let codex = Codex {
+            own: Weak::new(),
             rpc: OnceLock::new(),
             hear: Arc::new(move |said| {
                 let told = match said {
@@ -925,15 +1077,45 @@ mod tests {
     }
 
     #[test]
-    fn exits_plan_mode_when_plan_item_completes() {
+    fn emits_plan_document_and_keeps_plan_mode_until_user_approves() {
         let heard: Arc<Mutex<Vec<Value>>> = Arc::default();
         let own = Arc::clone(&heard);
         let mut opts = Options::default();
         opts.0.insert("interactionMode".into(), json!("plan"));
+        opts.0.insert("model".into(), json!("gpt-5.4"));
+        opts.0.insert("effort".into(), json!("high"));
+
+        // Verify turn/start sends collaborationMode = plan with model & reasoning_effort.
+        let start_params = build_turn_start_params(
+            "own",
+            &Message {
+                id: "m1".into(),
+                text: "Design it".into(),
+                images: Vec::new(),
+                steers: false,
+            },
+            &opts,
+            None,
+        );
+        assert_eq!(start_params["collaborationMode"]["mode"], "plan");
+        assert_eq!(
+            start_params["collaborationMode"]["settings"]["model"],
+            "gpt-5.4"
+        );
+        assert_eq!(
+            start_params["collaborationMode"]["settings"]["reasoning_effort"],
+            "high"
+        );
+        assert!(start_params["collaborationMode"]["settings"]["developer_instructions"].is_null());
+
         let codex = Codex {
+            own: Weak::new(),
             rpc: OnceLock::new(),
             hear: Arc::new(move |said| match said {
                 Said::PlanMode(on) => lock(&own).push(json!(["plan_mode", on])),
+                Said::Plan { id, text, done, .. } => {
+                    lock(&own).push(json!(["plan", id, text, done]))
+                }
                 Said::Ended { outcome, .. } => lock(&own).push(json!(["ended", outcome])),
                 _ => {}
             }),
@@ -948,6 +1130,10 @@ mod tests {
             &json!({ "threadId": "own", "turn": { "id": "t1" } }),
         );
         codex.notice(
+            "item/plan/delta",
+            &json!({ "threadId": "own", "itemId": "p1", "delta": "1. Do " }),
+        );
+        codex.notice(
             "item/completed",
             &json!({
                 "threadId": "own",
@@ -958,27 +1144,25 @@ mod tests {
             "turn/completed",
             &json!({ "threadId": "own", "turn": { "status": "completed" } }),
         );
+        // Must emit structured Plan items and MUST NOT auto-exit plan mode before approval!
         assert_eq!(
             *lock(&heard),
-            [json!(["plan_mode", false]), json!(["ended", "success"])]
+            [
+                json!(["plan", "codex-plan-doc:p1", "1. Do ", false]),
+                json!(["plan", "codex-plan-doc:p1", "1. Do X", true]),
+                json!(["ended", "success"]),
+            ]
         );
-        lock(&heard).clear();
+    }
 
-        codex.notice(
-            "turn/started",
-            &json!({ "threadId": "own", "turn": { "id": "t2" } }),
-        );
-        codex.notice(
-            "item/completed",
-            &json!({
-                "threadId": "own",
-                "item": { "type": "plan", "id": "p2", "text": "2. Do Y" }
-            }),
-        );
-        codex.notice(
-            "turn/completed",
-            &json!({ "threadId": "own", "turn": { "status": "interrupted" } }),
-        );
-        assert_eq!(*lock(&heard), [json!(["ended", "cancellation"])]);
+    #[test]
+    fn guards_steer_when_turn_options_change() {
+        let mut a = Options::default();
+        a.0.insert("model".into(), json!("gpt-5.4"));
+        a.0.insert("interactionMode".into(), json!("default"));
+        let mut b = a.clone();
+        assert!(options_match_for_steer(Some(&a), &b));
+        b.0.insert("interactionMode".into(), json!("plan"));
+        assert!(!options_match_for_steer(Some(&a), &b));
     }
 }

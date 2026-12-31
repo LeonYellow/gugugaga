@@ -63,6 +63,12 @@ pub enum Body {
     Turn(Turn),
     /// An approval or a question, as the backend describes it.
     Ask(Value),
+    /// A structured plan document produced in Plan Mode (`presentation == "plan-document"`).
+    Plan {
+        text: String,
+        file_path: Option<String>,
+        running: bool,
+    },
     Note {
         text: String,
         failed: bool,
@@ -92,6 +98,8 @@ pub struct Item {
     pub at: u64,
     pub sequence: u64,
     pub cause: Option<Cause>,
+    /// True when this user message was injected mid-turn as a steer.
+    pub steered: bool,
     pub body: Body,
 }
 
@@ -121,6 +129,7 @@ impl Item {
             }),
             _ => None,
         };
+        let steered = body["via"].as_str() == Some("steer");
         let body = match body["kind"].as_str()? {
             "message" => {
                 let blocks = || body["blocks"].as_array().into_iter().flatten();
@@ -188,6 +197,14 @@ impl Item {
                 })
             }
             "approval" | "question" => Body::Ask(body.clone()),
+            "status" if body["presentation"].as_str() == Some("plan-document") => Body::Plan {
+                text: text(&body["text"]),
+                file_path: body["filePath"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                running: state == State::Running,
+            },
             "status" => Body::Note {
                 text: text(&body["text"]),
                 failed: body["tone"] == "error",
@@ -201,6 +218,7 @@ impl Item {
             at: value["observedAt"].as_u64().unwrap_or(0),
             sequence: value["sequence"].as_u64().unwrap_or(0),
             cause,
+            steered,
             body,
         })
     }

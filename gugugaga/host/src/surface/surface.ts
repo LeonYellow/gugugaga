@@ -108,6 +108,7 @@ type SurfaceNode = {
     fc?: boolean
     ch?: [number, number]
     hk?: boolean
+    em?: string
     hp?: boolean
   }
   sw?: { on?: boolean; en?: boolean }
@@ -506,7 +507,7 @@ function isStandardInputEdit(
 window.addEventListener(
   'keydown',
   (e) => {
-    if (isComposing || e.isComposing) {
+    if (isComposing || e.isComposing || e.keyCode === 229) {
       return
     }
     if (openMenuEl) {
@@ -533,6 +534,15 @@ window.addEventListener(
     // Let native text inputs keep standard Ctrl+C/V/X/A/Z/Y, Ctrl+Shift+V/Z, Shift+Insert, etc.
     if (inInput && isStandardInputEdit(e, active as HTMLInputElement | HTMLTextAreaElement)) {
       return
+    }
+    // Inputs with custom `fieldKey` handlers own Enter (including Ctrl/Alt/Shift+Enter), Escape,
+    // and Tab so they are never double-dispatched as both `key` and `fieldKey`.
+    if (inInput && active) {
+      const nid = Number(active.dataset.id)
+      const meta = Number.isFinite(nid) ? metaById.get(nid) : undefined
+      if (meta?.fd?.hk && (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab')) {
+        return
+      }
     }
     // Let Ctrl+C / Ctrl+Insert copy any DOM text selection (e.g. chat messages / markdown previews).
     if (
@@ -594,6 +604,17 @@ window.addEventListener(
   },
   true
 )
+
+const resetInputState = () => {
+  isComposing = false
+  post({ ev: 'held', mods: { cmd: false, ctrl: false, alt: false, shift: false } })
+}
+window.addEventListener('blur', resetInputState)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    resetInputState()
+  }
+})
 
 window.addEventListener('contextmenu', (e) => {
   e.preventDefault()
@@ -1144,7 +1165,7 @@ function attachFieldEvents(
     post({ ev: 'fieldPaste', tree: treeByNode.get(id), id, text: '' })
   })
   inp.addEventListener('keydown', (e) => {
-    if (isComposing || e.isComposing) {
+    if (isComposing || e.isComposing || e.keyCode === 229) {
       return
     }
     const m = metaById.get(id)
@@ -1153,7 +1174,19 @@ function attachFieldEvents(
     }
     let keyName: string | null = null
     if (e.key === 'Enter') {
-      if (!multiline || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !e.shiftKey) {
+      if (!multiline) {
+        keyName = 'enter'
+      } else {
+        const em = m.fd.em || 'enter'
+        const isMod = e.ctrlKey || e.metaKey
+        const isSend =
+          isMod ||
+          (em === 'enter' && !e.shiftKey && !e.altKey) ||
+          (em === 'shift-enter' && e.shiftKey && !e.altKey)
+        if (!isSend) {
+          // Allow native `<textarea>` newline insertion for non-sending Enter combos.
+          return
+        }
         keyName = 'enter'
       }
     } else if (e.key === 'Escape') {
@@ -1181,10 +1214,6 @@ function attachFieldEvents(
     }
 
     if (keyName) {
-      // For multiline Enter: Shift+Enter inserts newline unless handler takes it; plain Enter notifies Rust.
-      if (keyName === 'enter' && multiline && e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        return
-      }
       if (
         keyName === 'enter' ||
         keyName === 'escape' ||
@@ -1937,7 +1966,7 @@ class TermHost {
       post({ ev: 'termPaste', id: this.id, text: text ?? null })
     })
     this.ime.addEventListener('keydown', (e) => {
-      if (isComposing || e.isComposing) {
+      if (isComposing || e.isComposing || e.keyCode === 229) {
         return
       }
       if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) {
@@ -2180,7 +2209,7 @@ class EdHost {
       }
     })
     this.ime.addEventListener('keydown', (e) => {
-      if (isComposing || e.isComposing) {
+      if (isComposing || e.isComposing || e.keyCode === 229) {
         return
       }
       if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) {

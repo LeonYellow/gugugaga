@@ -109,7 +109,7 @@ impl Desk {
             ),
             button(
                 theme,
-                self.say("在访达中显示", "Reveal in Finder"),
+                self.reveal_in_files(),
                 Kind::Quiet,
                 act("keybindings:revealFile"),
             ),

@@ -200,6 +200,9 @@ pub struct Desk {
     chatting: HashSet<String>,
     /// The page is drawn again in a second, because something on it counts them.
     ticking: bool,
+    /// Holding `⌘`/`Ctrl` (or `⌥⌘`/`Ctrl+Alt` in `mod-enter` mode) while working previews alternate delivery.
+    steer_preview: bool,
+    steer_preview_gen: u64,
 
     workspace: Option<String>,
     views: HashMap<String, View>,
@@ -468,6 +471,8 @@ pub fn open(
         settings_view: settings::SettingsState::default(),
         chatting: HashSet::new(),
         ticking: false,
+        steer_preview: false,
+        steer_preview_gen: 0,
         workspace: None,
         views: HashMap::new(),
         visits: Vec::new(),
@@ -550,7 +555,9 @@ fn take_key(chord: &Chord) -> bool {
     gugugaga_kit::views::let_go();
     let taken = DESK.with(|desk| {
         let mut desk = desk.try_borrow_mut().ok()?;
-        Some(desk.as_mut()?.shortcut(chord))
+        let desk = desk.as_mut()?;
+        desk.cancel_steer_preview();
+        Some(desk.shortcut(chord))
     });
     let taken = taken.unwrap_or(false);
     if taken {
@@ -562,13 +569,30 @@ fn take_key(chord: &Chord) -> bool {
 
 /// Some of the keys that are held together with others were let go, or pressed.
 fn held_changed(held: &Chord) {
-    let waits = DESK.with(|desk| {
+    let cares = DESK.with(|desk| {
         let desk = desk.try_borrow().ok()?;
-        Some(desk.as_ref()?.switching.is_some())
+        let desk = desk.as_ref()?;
+        let chat_working = desk
+            .current_chat()
+            .and_then(|id| desk.chats.get(&id))
+            .is_some_and(chat::Chat::is_working);
+        Some(desk.switching.is_some() || desk.steer_preview || chat_working)
     });
-    if waits == Some(true) {
+    if cares == Some(true) {
         let held = held.clone();
-        enter(move |desk| desk.keys_let_go(&held));
+        enter(move |desk| {
+            let mut changed = false;
+            if desk.switching.is_some() {
+                desk.keys_let_go(&held);
+                changed = true;
+            }
+            if desk.note_held_modifiers(&held) {
+                changed = true;
+            }
+            if !changed {
+                desk.unchanged = true;
+            }
+        });
     }
 }
 
@@ -609,9 +633,59 @@ impl Desk {
                 break;
             }
             if let Err(message) = caught(|| self.show()) {
+                self.tree.reset();
                 self.complain(message);
+                self.stale = false;
+                break;
             }
         }
+    }
+
+    pub(super) fn cancel_steer_preview(&mut self) {
+        self.steer_preview_gen = self.steer_preview_gen.wrapping_add(1);
+        self.steer_preview = false;
+    }
+
+    fn current_chat_can_preview_steer(&self) -> bool {
+        if self.is_covered() {
+            return false;
+        }
+        let Some(id) = self.current_chat() else {
+            return false;
+        };
+        let Some(chat) = self.chats.get(&id) else {
+            return false;
+        };
+        chat.is_working() && (chat.is_writing_focused() || chat.queued_count() > 0)
+    }
+
+    /// Updates the delayed modifier-hold steer preview state. Returns true if visible UI state changed.
+    fn note_held_modifiers(&mut self, held: &Chord) -> bool {
+        let mod_enter = self.settings["nativeChatSendShortcut"].as_str() == Some("mod-enter");
+        let chord_held = if mod_enter {
+            held.command && held.option && !held.shift
+        } else {
+            held.command && !held.option && !held.shift
+        };
+        let active = chord_held && self.current_chat_can_preview_steer();
+        if !active {
+            let was = self.steer_preview;
+            self.cancel_steer_preview();
+            return was;
+        }
+        if self.steer_preview {
+            return false;
+        }
+        self.steer_preview_gen = self.steer_preview_gen.wrapping_add(1);
+        let gen = self.steer_preview_gen;
+        self.later(std::time::Duration::from_millis(150), move |desk| {
+            if desk.steer_preview_gen == gen && desk.current_chat_can_preview_steer() {
+                desk.steer_preview = true;
+            } else {
+                desk.unchanged = true;
+            }
+        });
+        false
     }
 
     /// Does something after a while.
@@ -710,6 +784,9 @@ impl Desk {
         match self.mode {
             Mode::Chat => {
                 parts.push(self.global_chat_page().grow().key("global-chat"));
+                if let Some(panel) = self.side_panel() {
+                    parts.extend([self.side_edge(), panel]);
+                }
             }
             Mode::History => {
                 parts.push(self.history_page().grow().key("history"));
@@ -962,6 +1039,7 @@ impl Desk {
         }
         match channel {
             "repos:changed" => self.load_projects(),
+            "modelProviders:changed" => self.hear_model_providers_changed(first),
             "lsp:diagnostics" => self.hear_lsp_diagnostics(first),
             "worktrees:changed" => {
                 if let Some(project) = first["repoId"].as_str() {
@@ -1233,12 +1311,21 @@ impl Desk {
         );
     }
 
-    /// Shows a workspace, with a first terminal when nothing is open there.
+    /// Shows a workspace, opening a native chat tab (or terminal when preferred) if nothing is open.
     fn go_to(&mut self, workspace: &str) {
         self.enter_workspace(workspace);
         let room = self.rooms.get(workspace);
         if self.settled && room.is_none_or(|it| it.groups.is_empty()) {
-            self.new_terminal();
+            let prefer_blank = self.settings["defaultTuiAgent"].as_str() == Some("blank");
+            let has_chat_agent = self
+                .installed
+                .iter()
+                .any(|a| self.chatting.contains(a.as_str()));
+            if !prefer_blank && has_chat_agent {
+                self.new_workspace_session(workspace, None);
+            } else {
+                self.new_terminal();
+            }
         }
     }
 

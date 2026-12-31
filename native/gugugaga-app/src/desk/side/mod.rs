@@ -150,7 +150,7 @@ impl Desk {
     }
 
     pub(super) fn side_is_open(&self) -> bool {
-        self.mode == super::Mode::Workspace && self.side.shown && self.workspace.is_some()
+        self.side.shown && self.effective_home().is_some()
     }
 
     pub(super) fn toggle_side(&mut self) {
@@ -188,15 +188,18 @@ impl Desk {
         self.take_tree_keys();
     }
 
-    /// Follows the folder of the workspace the user is in, as long as anything of it is shown.
+    /// Follows the folder of the active workspace (or bound global chat), while anything of it is shown.
     pub(super) fn follow_side(&mut self) {
-        let home = self.here();
+        let home = self.effective_home();
         let wanted = home.clone().filter(|_| self.side.shown);
         let watched = self.side.watched.as_ref().map(|it| &it.folder);
         if watched != wanted.as_ref().map(|it| &it.folder) {
             if let Some(before) = self.side.watched.take() {
                 let request = before.about(json!({ "worktreePath": before.folder }));
                 self.client.tell("fs:unwatchWorktree", request);
+                if before.workspace == crate::backend::chat::GLOBAL_WORKSPACE {
+                    self.side.trees.remove(&before.workspace);
+                }
             }
             if let Some(home) = &wanted {
                 let request = home.about(json!({ "worktreePath": home.folder }));
@@ -208,9 +211,13 @@ impl Desk {
             }
             self.side.watched = wanted.clone();
         }
+        let global_active = wanted
+            .as_ref()
+            .is_some_and(|w| w.workspace == crate::backend::chat::GLOBAL_WORKSPACE);
         let known: Vec<String> = self.side.trees.keys().cloned().collect();
         for workspace in known {
-            if self.home_of(&workspace).is_none() && self.settled {
+            let keep_global = workspace == crate::backend::chat::GLOBAL_WORKSPACE && global_active;
+            if !keep_global && self.home_of(&workspace).is_none() && self.settled {
                 self.side.trees.remove(&workspace);
             }
         }
@@ -259,7 +266,7 @@ impl Desk {
 
     pub(super) fn side_panel(&self) -> Option<Element> {
         let theme = &self.theme;
-        let home = self.here().filter(|_| self.side_is_open())?;
+        let home = self.effective_home().filter(|_| self.side_is_open())?;
         let content = match self.side.page {
             Page::Files => self.files_page(&home),
             Page::Changes => self.changes_page(&home),
@@ -278,22 +285,22 @@ impl Desk {
                 Page::Changes => self.changes_count(&home),
                 _ => 0,
             };
-            let mut parts = vec![words(title, 12.5, color).medium()];
+            let mut parts = vec![words(title, 12.0, color).medium()];
             if count > 0 {
-                parts.push(words(count.to_string(), 11.0, theme.muted_foreground));
+                parts.push(words(count.to_string(), 10.5, theme.muted_foreground));
             }
             row(parts)
                 .name(format!("page {title}"))
                 .hint(format!("{title} {keys}").trim_end().to_owned())
-                .gap(5.0)
+                .gap(4.0)
                 .height(26.0)
-                .pad_x(9.0)
+                .pad_x(6.0)
                 .radius(7.0)
                 .background_if(shown, theme.sidebar_accent)
                 .hover(theme.sidebar_accent)
                 .on_click(on(move |desk| desk.show_side_page(page)))
         };
-        let top = row([
+        let tabs = sideways([
             tab(Page::Files, "文件", "Files", "sidebar.explorer.toggle"),
             tab(
                 Page::Changes,
@@ -302,12 +309,15 @@ impl Desk {
                 "sidebar.sourceControl.toggle",
             ),
             tab(Page::Agents, "智能体", "Agents", ""),
-            space().drags_window(),
-            self.side_button("收起右侧栏", "Hide the panel"),
         ])
-        .height(HEADER)
         .gap(2.0)
-        .pad_x(8.0);
+        .align(Align::Center)
+        .grow();
+        let top = row([tabs, self.side_button("收起右侧栏", "Hide the panel")])
+            .height(HEADER)
+            .gap(4.0)
+            .pad_x(6.0)
+            .drags_window();
         let panel = column([top, content.grow()])
             .key("side")
             .name("side")

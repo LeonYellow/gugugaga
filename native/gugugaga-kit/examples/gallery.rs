@@ -83,6 +83,7 @@ fn view(page: &Shared, theme: &Theme) -> Element {
         edited: None,
         caret: None,
         chosen: None,
+        enter_mode: None,
     };
     let start = state.width;
     let rows = {

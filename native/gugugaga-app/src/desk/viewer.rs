@@ -351,8 +351,12 @@ impl Desk {
         }
         let smaller = on(|desk: &mut Self| desk.zoom_viewer(0.8));
         let larger = on(|desk: &mut Self| desk.zoom_viewer(1.25));
-        let hint = self.say("缩小 ⌘-", "Smaller ⌘-");
-        parts.push(self.viewer_button("minus.magnifyingglass", hint, smaller));
+        let hint = format!(
+            "{} {}",
+            self.say("缩小", "Smaller"),
+            crate::desk::keys::shortcut("Mod+-")
+        );
+        parts.push(self.viewer_button("minus.magnifyingglass", &hint, smaller));
         let full = self.viewed_size().zip(own.picture.as_ref());
         let share = full.map_or(1.0, |(size, picture)| size.0 * own.zoom / picture.width);
         let shown = format!("{:.0}%", share * 100.0);
@@ -367,15 +371,23 @@ impl Desk {
                 .hover(white.alpha(0.16))
                 .on_click(on(Self::turn_viewer)),
         );
-        let hint = self.say("放大 ⌘+", "Larger ⌘+");
-        parts.push(self.viewer_button("plus.magnifyingglass", hint, larger));
+        let hint = format!(
+            "{} {}",
+            self.say("放大", "Larger"),
+            crate::desk::keys::shortcut("Mod+Equal")
+        );
+        parts.push(self.viewer_button("plus.magnifyingglass", &hint, larger));
         parts.push(upright_line(white.alpha(0.2)).height(18.0));
         let hint = self.say("在图上标注", "Draw on it");
         parts.push(self.viewer_button("pencil.tip.crop.circle", hint, on(Self::draw_on_viewed)));
-        let hint = self.say("复制图片 ⌘C", "Copy ⌘C");
-        parts.push(self.viewer_button("doc.on.doc", hint, on(Self::copy_viewed)));
+        let hint = format!(
+            "{} {}",
+            self.say("复制图片", "Copy"),
+            crate::desk::keys::shortcut("Mod+C")
+        );
+        parts.push(self.viewer_button("doc.on.doc", &hint, on(Self::copy_viewed)));
         let path = own.all[own.at].clone();
-        let hint = self.say("在访达中显示", "Reveal in Finder");
+        let hint = self.reveal_in_files();
         let act = on(move |desk: &mut Self| {
             desk.client.tell("shell:openInFileManager", json!(path));
         });

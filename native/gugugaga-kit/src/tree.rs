@@ -127,10 +127,16 @@ pub struct Tree {
 
 impl Tree {
     pub fn new(main: MainThread, host: View) -> Self {
+        let mut layout = TaffyTree::new();
+        // `place()` already snaps edges to physical pixels via `zoom::edge` / `zoom::next`.
+        // Disabling taffy's internal rounding pass avoids double-rounding and sidesteps a
+        // taffy 0.16.1 bug where unmounted `Position::Absolute` nodes can leave stale keys in
+        // ancestor `hoisted_children` during `round_layout`.
+        layout.disable_rounding();
         Self {
             main: main.marker(),
             host: host.into_ns(),
-            layout: TaffyTree::new(),
+            layout,
             root: None,
             room: None,
             dirty: true,
@@ -138,6 +144,20 @@ impl Tree {
             chosen: None,
             holders: HashMap::new(),
         }
+    }
+
+    /// Tears down all mounted views and resets the layout tree after an unexpected panic.
+    pub fn reset(&mut self) {
+        if let Some(root) = self.root.take() {
+            self.drop_node(root);
+        }
+        self.layout = TaffyTree::new();
+        self.layout.disable_rounding();
+        self.room = None;
+        self.dirty = true;
+        self.focus = None;
+        self.chosen = None;
+        self.holders.clear();
     }
 
     /// Changes the views to what `element` describes. They move at the next [`Self::arrange`].
@@ -643,7 +663,9 @@ impl Tree {
         for node in before {
             match &node.key {
                 Some(key) => {
-                    keyed.insert(key.clone(), node);
+                    if let Some(duplicate) = keyed.insert(key.clone(), node) {
+                        self.drop_node(duplicate);
+                    }
                 }
                 None => plain.push(Some(node)),
             }
@@ -1319,5 +1341,71 @@ impl Node {
         for child in &self.children {
             child.gather(wanted, first, all);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use taffy::prelude::*;
+
+    #[test]
+    fn unmounting_absolute_overlays_with_rounding_disabled_never_panics() {
+        let mut tree: TaffyTree<()> = TaffyTree::new();
+        tree.disable_rounding();
+
+        let base = tree.new_leaf(Style::default()).unwrap();
+        let overlay_leaf = tree
+            .new_leaf(Style {
+                position: Position::Absolute,
+                inset: Rect {
+                    left: length(12.0),
+                    top: length(24.0),
+                    right: auto(),
+                    bottom: auto(),
+                },
+                size: Size {
+                    width: length(240.0),
+                    height: length(160.0),
+                },
+                ..Style::default()
+            })
+            .unwrap();
+        let overlay = tree
+            .new_with_children(
+                Style {
+                    position: Position::Absolute,
+                    size: Size {
+                        width: percent(1.0),
+                        height: percent(1.0),
+                    },
+                    ..Style::default()
+                },
+                &[overlay_leaf],
+            )
+            .unwrap();
+        let root = tree
+            .new_with_children(
+                Style {
+                    size: Size {
+                        width: length(1280.0),
+                        height: length(800.0),
+                    },
+                    ..Style::default()
+                },
+                &[base, overlay],
+            )
+            .unwrap();
+
+        let room = Size {
+            width: AvailableSpace::Definite(1280.0),
+            height: AvailableSpace::Definite(800.0),
+        };
+        tree.compute_layout(root, room).unwrap();
+
+        // Remove the nested absolute overlay (simulating closing a popover/modal) and relayout.
+        tree.set_children(root, &[base]).unwrap();
+        tree.remove(overlay_leaf).unwrap();
+        tree.remove(overlay).unwrap();
+        tree.compute_layout(root, room).unwrap();
     }
 }

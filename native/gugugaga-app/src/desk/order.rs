@@ -85,6 +85,13 @@ fn slot(
             known(&project.group).as_deref(),
             &Load::Project(project.id.clone()),
         ),
+        (_, Line::Space(row)) if row.project.is_some() => {
+            let project = row.project.as_ref().unwrap();
+            place(
+                known(&project.group).as_deref(),
+                &Load::Project(project.id.clone()),
+            )
+        }
         (Load::Group(_), Line::Group(group, _)) => place(None, &Load::Group(group.id.clone())),
         _ => None,
     }
@@ -123,13 +130,18 @@ impl Desk {
         // Groups stay outside of others, so theirs are only the outermost headers.
         let heads = |line: &Line| match (line, load) {
             (Line::Group(_, depth) | Line::Project(_, depth), Load::Group(_)) => *depth == 0,
+            (Line::Space(row), Load::Group(_)) if row.project.is_some() => row.depth == 0,
             (Line::Group(..) | Line::Project(..), _) => true,
+            (Line::Space(row), _) if row.project.is_some() => true,
             _ => false,
         };
         let header = lines[..=under].iter().rposition(heads)?;
         let own = match &lines[header] {
             Line::Group(it, _) => Load::Group(it.id.clone()),
             Line::Project(it, _) => Load::Project(it.id.clone()),
+            Line::Space(row) if row.project.is_some() => {
+                Load::Project(row.project.as_ref().unwrap().id.clone())
+            }
             _ => return None,
         };
         if own == *load {
@@ -137,7 +149,10 @@ impl Desk {
         }
         let next = lines[header + 1..].iter().position(|it| match load {
             Load::Group(_) => heads(it),
-            _ => matches!(it, Line::Group(..) | Line::Project(..)),
+            _ => {
+                matches!(it, Line::Group(..) | Line::Project(..))
+                    || matches!(it, Line::Space(row) if row.project.is_some())
+            }
         });
         let end = next.map_or(lines.len(), |it| header + 1 + it);
         let whole = frame(&lines[under])?;

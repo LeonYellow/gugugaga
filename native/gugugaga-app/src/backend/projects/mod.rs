@@ -80,8 +80,10 @@ pub fn workspace_path(id: &str) -> Option<&str> {
 
 impl Projects {
     pub fn open(state: &Path, home: &Path) -> Self {
+        let all = Document::open(state, "projects", || first_project(home));
+        heal_default_home(&all, home);
         Self {
-            all: Document::open(state, "projects", || first_project(home)),
+            all,
             home: home.to_owned(),
             epoch: new_id(),
             sequence: AtomicU64::new(1),
@@ -503,6 +505,72 @@ impl Projects {
         self.change_repos(|repos| repos.push(repo.clone()));
         Ok(json!({ "repo": repo }))
     }
+}
+
+/// Heals the built-in local `Home` folder project when its stored path does not exist on this
+/// machine (e.g. after syncing/migrating `projects.json` from another user's `/Users/<other>/...`
+/// or deleting `~/gugugaga/projects/Home`), recreating it under `home/gugugaga/projects/Home` and
+/// migrating its workspace metadata keys so neither the right sidebar nor chats hit `ENOENT`.
+fn heal_default_home(all: &Document, home: &Path) {
+    let target = home.join("gugugaga/projects/Home");
+    let target_str = target.to_string_lossy().into_owned();
+    let needs_heal = {
+        let doc = all.read();
+        doc["repos"].as_array().is_some_and(|repos| {
+            repos.iter().any(|repo| {
+                repo["connectionId"].is_null()
+                    && repo["kind"] == "folder"
+                    && repo["displayName"] == "Home"
+                    && repo["path"]
+                        .as_str()
+                        .is_some_and(|p| !Path::new(p).is_dir())
+            })
+        })
+    };
+    if !needs_heal {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&target);
+    all.change(|doc| {
+        let mut migrated: Vec<(String, String)> = Vec::new();
+        if let Some(repos) = doc["repos"].as_array_mut() {
+            for repo in repos.iter_mut() {
+                if repo["connectionId"].is_null()
+                    && repo["kind"] == "folder"
+                    && repo["displayName"] == "Home"
+                {
+                    let old_path = repo["path"].as_str().unwrap_or_default().to_owned();
+                    if !old_path.is_empty() && !Path::new(&old_path).is_dir() {
+                        if let Some(id) = repo["id"].as_str() {
+                            if old_path != target_str {
+                                migrated.push((
+                                    workspace_id(id, &old_path),
+                                    workspace_id(id, &target_str),
+                                ));
+                            }
+                        }
+                        repo["path"] = json!(target_str);
+                    }
+                }
+            }
+        }
+        for (old_ws, new_ws) in migrated {
+            for map_key in ["workspaces", "lineage"] {
+                if let Some(map) = doc[map_key].as_object_mut() {
+                    if let Some(val) = map.remove(&old_ws) {
+                        map.entry(new_ws.clone()).or_insert(val);
+                    }
+                }
+            }
+            if let Some(map) = doc["workspaceLineage"].as_object_mut() {
+                let old_k = format!("worktree:{old_ws}");
+                let new_k = format!("worktree:{new_ws}");
+                if let Some(val) = map.remove(&old_k) {
+                    map.entry(new_k).or_insert(val);
+                }
+            }
+        }
+    });
 }
 
 /// A first folder to work in, so the app never opens to nothing.
@@ -975,5 +1043,43 @@ mod tests {
                 .join("agy.exe")
         );
         assert_eq!(expand("~other/bin", home), PathBuf::from("~other/bin"));
+    }
+
+    #[test]
+    fn heals_migrated_home_project_path_from_another_machine() {
+        let root = std::env::temp_dir().join(format!("gugugaga-heal-home-{}", new_id()));
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let old_path = "/Users/nonexistent_other_user_12345/gugugaga/projects/Home";
+        let old_ws = workspace_id("home-repo", old_path);
+        std::fs::write(
+            state.join("projects.json"),
+            json!({
+                "repos": [{
+                    "id": "home-repo",
+                    "path": old_path,
+                    "displayName": "Home",
+                    "kind": "folder",
+                }],
+                "workspaces": {
+                    old_ws.clone(): { "instanceId": "inst-1", "displayName": "My Workspace" }
+                },
+                "lineage": {},
+                "workspaceLineage": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let projects = Projects::open(&state, &root);
+        let expected = root.join("gugugaga/projects/Home");
+        assert!(expected.is_dir(), "healed Home directory should be created");
+        let repo = projects.repo("home-repo").unwrap();
+        assert_eq!(repo["path"], expected.to_string_lossy().as_ref());
+        let new_ws = workspace_id("home-repo", &expected.to_string_lossy());
+        assert_eq!(projects.workspace_details(&new_ws)["instanceId"], "inst-1");
+        assert!(projects.workspace_details(&old_ws).is_null());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

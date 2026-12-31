@@ -57,6 +57,7 @@ struct State {
     crons: usize,
     wakes: bool,
     retrying: bool,
+    compacting: bool,
     thinking: Vec<usize>,
     /// The helpers by the names it has for them, each with the call it came from.
     helpers: HashMap<String, String>,
@@ -231,11 +232,17 @@ impl Claude {
                         model.clone_into(&mut lock(&self.state).model);
                         hear(Said::Model(model.into()));
                     }
+                    if message["permissionMode"].as_str() == Some("plan") {
+                        hear(Said::PlanMode(true));
+                    }
                     lock(&self.state).wakes = false;
                     hear(Said::Began);
                 }
                 "compact_boundary" => {
-                    lock(&self.state).usage = Value::Null;
+                    let mut state = lock(&self.state);
+                    state.usage = Value::Null;
+                    state.compacting = false;
+                    drop(state);
                     hear(Said::Activity(None));
                     hear(Said::Context(json!({
                         "used": { "kind": "unknown", "capturedAt": super::super::now() },
@@ -243,8 +250,10 @@ impl Claude {
                     hear(Said::Note("对话已压缩".into()));
                 }
                 "status" => {
-                    let active = (message["status"] == "compacting")
-                        .then(|| super::activity::text(super::activity::COMPACTING));
+                    let compacting = message["status"] == "compacting";
+                    lock(&self.state).compacting = compacting;
+                    let active =
+                        compacting.then(|| super::activity::text(super::activity::COMPACTING));
                     hear(Said::Activity(active));
                 }
                 "background_tasks_changed" => {
@@ -588,6 +597,9 @@ impl Claude {
                             _ => {}
                         }
                     }
+                    if helper.is_none() && name == "EnterPlanMode" {
+                        (self.hear)(Said::PlanMode(true));
+                    }
                     (self.hear)(Said::Tool {
                         id: tool(part["id"].as_str().unwrap_or_default()),
                         name: name.into(),
@@ -615,6 +627,7 @@ impl Claude {
         }
         let name = request["tool_name"].as_str().unwrap_or("Tool");
         let input = &request["input"];
+        let is_plan = name == "ExitPlanMode";
         let item = if name == "AskUserQuestion" {
             questions(input)
         } else {
@@ -623,9 +636,12 @@ impl Claude {
                 .or_else(|| request["decision_reason"].as_str());
             let mut options = json!([{ "id": "allow", "label": "Allow", "intent": "allow_once" }]);
             if let Some(options) = options.as_array_mut() {
-                if request["permission_suggestions"]
-                    .as_array()
-                    .is_some_and(|it| !it.is_empty())
+                // Never offer "Allow for this session" on ExitPlanMode: approving a plan must not
+                // add a session-scoped permission rule.
+                if !is_plan
+                    && request["permission_suggestions"]
+                        .as_array()
+                        .is_some_and(|it| !it.is_empty())
                 {
                     options.push(json!({
                         "id": "allowForSession", "label": "Allow for this session",
@@ -637,8 +653,8 @@ impl Claude {
             let detail = serde_json::to_string_pretty(input).ok();
             let mut item = approval(format!("Allow {name}?"), name, about, detail, options);
             item["declineFeedback"] = json!(true);
-            if name == "ExitPlanMode" {
-                item["subject"] = json!({ "kind": "plan", "text": input["plan"] });
+            if is_plan {
+                item["subject"] = read_plan_subject(input);
             }
             item
         };
@@ -660,6 +676,7 @@ impl Claude {
             state.helper_messages.clear();
             state.thinking.clear();
             state.retrying = false;
+            state.compacting = false;
             (
                 std::mem::take(&mut state.interrupted),
                 state.usage.clone(),
@@ -769,25 +786,88 @@ fn questions(input: &Value) -> Value {
     })
 }
 
+fn read_plan_subject(input: &Value) -> Value {
+    let file_path = input["planFilePath"]
+        .as_str()
+        .or_else(|| input["plan_file_path"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let inline_plan = input["plan"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text = match inline_plan {
+        Some(text) => text.to_owned(),
+        None => file_path
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default(),
+    };
+    let mut subject = json!({ "kind": "plan", "text": text });
+    if let Some(path) = file_path {
+        subject["filePath"] = json!(path);
+    }
+    subject
+}
+
+fn build_user_frame(session: &str, message: &Message, compacting: bool) -> Value {
+    let mut content = Vec::new();
+    for file in &message.images {
+        if let Ok(bytes) = std::fs::read(file) {
+            content.push(json!({ "type": "image", "source": {
+                "type": "base64", "media_type": media_type(file), "data": STANDARD.encode(bytes),
+            } }));
+        }
+    }
+    content.push(json!({ "type": "text", "text": message.text }));
+    let mut frame = json!({
+        "type": "user",
+        "uuid": message.id,
+        "message": { "role": "user", "content": content },
+        "parent_tool_use_id": null,
+        "session_id": session,
+    });
+    if message.steers {
+        frame["priority"] = json!(if compacting { "next" } else { "now" });
+    }
+    frame
+}
+
+fn build_approval_answer(request: &Value, option: &str, words: Option<&str>) -> Value {
+    let is_plan = request["tool_name"].as_str() == Some("ExitPlanMode");
+    if option == "deny" {
+        let trimmed = words.map(str::trim).filter(|s| !s.is_empty());
+        let msg = match (is_plan, trimmed) {
+            (true, Some(fb)) => format!("The user asked you to keep planning and said:\n{fb}"),
+            (true, None) => {
+                "The user asked you to keep planning. Revise the plan and call ExitPlanMode again."
+                    .to_owned()
+            }
+            (false, Some(fb)) => format!("The user denied this action and said:\n{fb}"),
+            (false, None) => "The user does not want this. Ask them what to do instead.".to_owned(),
+        };
+        json!({ "behavior": "deny", "message": msg })
+    } else {
+        let mut answer = json!({ "behavior": "allow", "updatedInput": request["input"] });
+        if option == "allowForSession" && !is_plan {
+            let mut rules = request["permission_suggestions"].clone();
+            for rule in rules.as_array_mut().into_iter().flatten() {
+                rule["destination"] = json!("session");
+            }
+            answer["updatedPermissions"] = rules;
+        }
+        answer
+    }
+}
+
 impl Driver for Claude {
     fn send(&self, message: &Message) -> bool {
-        let mut content = Vec::new();
-        for file in &message.images {
-            if let Ok(bytes) = std::fs::read(file) {
-                content.push(json!({ "type": "image", "source": {
-                    "type": "base64", "media_type": media_type(file), "data": STANDARD.encode(bytes),
-                } }));
-            }
-        }
-        content.push(json!({ "type": "text", "text": message.text }));
-        let session = lock(&self.state).session.clone();
-        self.write(&json!({
-            "type": "user",
-            "uuid": message.id,
-            "message": { "role": "user", "content": content },
-            "parent_tool_use_id": null,
-            "session_id": session,
-        }));
+        let (session, compacting) = {
+            let state = lock(&self.state);
+            (state.session.clone(), state.compacting)
+        };
+        let frame = build_user_frame(&session, message, compacting);
+        self.write(&frame);
         false
     }
 
@@ -807,21 +887,7 @@ impl Driver for Claude {
         let Some(request) = lock(&self.asked).remove(ask) else {
             return;
         };
-        let answer = if option == "deny" {
-            let words =
-                words.unwrap_or("The user does not want this. Ask them what to do instead.");
-            json!({ "behavior": "deny", "message": words })
-        } else {
-            let mut answer = json!({ "behavior": "allow", "updatedInput": request["input"] });
-            if option == "allowForSession" {
-                let mut rules = request["permission_suggestions"].clone();
-                for rule in rules.as_array_mut().into_iter().flatten() {
-                    rule["destination"] = json!("session");
-                }
-                answer["updatedPermissions"] = rules;
-            }
-            answer
-        };
+        let answer = build_approval_answer(&request, option, words);
         self.allow(ask, answer);
     }
 
@@ -889,6 +955,7 @@ impl Driver for Claude {
             id: new_id(),
             text: text.trim().into(),
             images: Vec::new(),
+            steers: false,
         });
         true
     }
@@ -1104,5 +1171,83 @@ mod tests {
                 "end:success",
             ]
         );
+    }
+
+    #[test]
+    fn handles_plan_mode_exit_plan_file_and_steer_priority() {
+        // 1. Steer priority ("now" normally, "next" while compacting, absent when not steering).
+        let base_msg = Message {
+            id: "u1".into(),
+            text: "hi".into(),
+            images: Vec::new(),
+            steers: false,
+        };
+        assert!(build_user_frame("s1", &base_msg, false)["priority"].is_null());
+        let steer_msg = Message {
+            steers: true,
+            ..base_msg
+        };
+        assert_eq!(build_user_frame("s1", &steer_msg, false)["priority"], "now");
+        assert_eq!(build_user_frame("s1", &steer_msg, true)["priority"], "next");
+
+        // 2. ExitPlanMode reads planFilePath when inline `plan` is empty, omits updatedPermissions,
+        //    and uses plan-specific keep-planning feedback copy.
+        let tmp = std::env::temp_dir().join(format!("gugugaga-plan-test-{}.md", new_id()));
+        std::fs::write(&tmp, "# Implementation Plan\n1. Fix it").unwrap();
+        let subj = read_plan_subject(&json!({ "planFilePath": tmp.to_string_lossy() }));
+        assert_eq!(subj["kind"], "plan");
+        assert_eq!(subj["text"], "# Implementation Plan\n1. Fix it");
+        assert_eq!(subj["filePath"], tmp.to_string_lossy().as_ref());
+        let _ = std::fs::remove_file(&tmp);
+
+        let exit_req = json!({
+            "tool_name": "ExitPlanMode",
+            "input": { "plan": "Step 1" },
+            "permission_suggestions": [{ "type": "addRules" }]
+        });
+        let allow = build_approval_answer(&exit_req, "allowForSession", None);
+        assert_eq!(allow["behavior"], "allow");
+        assert!(allow["updatedPermissions"].is_null());
+
+        let deny_plain = build_approval_answer(&exit_req, "deny", None);
+        assert_eq!(
+            deny_plain["message"],
+            "The user asked you to keep planning. Revise the plan and call ExitPlanMode again."
+        );
+        let deny_fb = build_approval_answer(&exit_req, "deny", Some("Change step 2"));
+        assert_eq!(
+            deny_fb["message"],
+            "The user asked you to keep planning and said:\nChange step 2"
+        );
+
+        // 3. EnterPlanMode tool & system/init permissionMode=plan emit PlanMode(true).
+        let plan_events: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let own = Arc::clone(&plan_events);
+        let claude = Claude {
+            process: Mutex::default(),
+            resuming: Mutex::new(Resuming::No),
+            hear: Arc::new(move |said| {
+                if let Said::PlanMode(on) = said {
+                    lock(&own).push(on);
+                }
+            }),
+            asked: Mutex::default(),
+            next: AtomicU64::new(1),
+            state: Mutex::default(),
+        };
+        claude.receive(&json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s1",
+            "permissionMode": "plan"
+        }));
+        claude.receive(&json!({
+            "type": "assistant",
+            "message": {
+                "id": "m2",
+                "content": [{ "type": "tool_use", "id": "t9", "name": "EnterPlanMode", "input": {} }]
+            }
+        }));
+        assert_eq!(*lock(&plan_events), vec![true, true]);
     }
 }

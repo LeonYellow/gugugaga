@@ -224,6 +224,23 @@ impl Desk {
                 if remote_host.is_none() && is_picture(path) && spot.is_none() {
                     return self.view_picture(path, vec![path.clone()], None);
                 }
+                if self.mode == Mode::Chat {
+                    if let Some(cid) = self.active_chat.clone() {
+                        if self.chat_home(&cid).is_some() {
+                            self.promote_global_chat_to_workspace(
+                                &cid,
+                                Some((
+                                    path.clone(),
+                                    FileOpening {
+                                        spot: *spot,
+                                        ..FileOpening::default()
+                                    },
+                                )),
+                            );
+                            return;
+                        }
+                    }
+                }
                 if self.mode != Mode::Workspace {
                     if let Some(ws) = self.space_at(path) {
                         self.enter_workspace(&ws);
@@ -350,7 +367,7 @@ impl Desk {
                 if remote_host.is_none() {
                     let l_alt = link.clone();
                     let alt_label = if workspace.is_some() {
-                        self.say("在 Finder 中打开", "Open in Finder")
+                        self.reveal_in_files()
                     } else {
                         self.say("用默认应用打开", "Open with default app")
                     };
@@ -378,12 +395,9 @@ impl Desk {
                 if remote_host.is_none() && workspace.is_none() {
                     let p_reveal = path.clone();
                     items.push(
-                        item(
-                            self.say("在 Finder 中显示", "Reveal in Finder"),
-                            move |desk| {
-                                desk.client.tell("shell:openInFileManager", json!(p_reveal));
-                            },
-                        )
+                        item(self.reveal_in_files(), move |desk| {
+                            desk.client.tell("shell:openInFileManager", json!(p_reveal));
+                        })
                         .symbol("folder")
                         .into(),
                     );

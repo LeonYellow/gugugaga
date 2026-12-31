@@ -291,7 +291,7 @@ impl Desk {
     }
 
     pub(super) fn look_at_repo_again(&mut self) {
-        if let Some(home) = self.here().and_then(|it| self.repo_home(&it)) {
+        if let Some(home) = self.effective_home().and_then(|it| self.repo_home(&it)) {
             self.look_at_repo_now(&home);
         }
     }

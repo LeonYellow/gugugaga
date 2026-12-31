@@ -449,13 +449,10 @@ impl Desk {
                 title: self.say("打开方式", "Open With").into(),
                 items: self.open_with_menu(&space.path),
             },
-            item(
-                self.say("在访达中显示", "Reveal in Finder"),
-                move |desk| {
-                    desk.client
-                        .tell("shell:openInFileManager", json!(reveal.path));
-                },
-            )
+            item(self.reveal_in_files(), move |desk| {
+                desk.client
+                    .tell("shell:openInFileManager", json!(reveal.path));
+            })
             .symbol("folder")
             .into(),
             item(self.say("复制路径", "Copy Path"), move |_| {

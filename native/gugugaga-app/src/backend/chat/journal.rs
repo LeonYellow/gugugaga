@@ -463,6 +463,35 @@ impl Journal {
         self.mark(id);
     }
 
+    /// Lets the text of a plan document grow during streaming without rewriting disk on every token.
+    pub fn grow_plan(&mut self, id: &str, text: &str, turn: Option<&str>) {
+        if self.get(id).is_none() {
+            let body = json!({
+                "kind": "status",
+                "presentation": "plan-document",
+                "text": text,
+                "state": "running",
+            });
+            self.put(id, body, turn, None);
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        let Some(at) = self.places.get(id).copied() else {
+            return;
+        };
+        self.head += 1;
+        let item = &mut self.items[at];
+        if let Some(Value::String(whole)) = item.body.get_mut("text") {
+            whole.push_str(text);
+            item.revision += 1;
+            item.changed = self.head;
+            item.unsaved = true;
+        }
+        self.mark(id);
+    }
+
     /// Appends live tool stdout in memory without re-hashing or writing the whole file on every chunk.
     pub fn grow_tool_output(&mut self, id: &str, chunk: &str, max_bytes: usize) -> bool {
         if chunk.is_empty() {

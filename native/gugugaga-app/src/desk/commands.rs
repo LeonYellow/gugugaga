@@ -20,6 +20,8 @@ const RECENT: &str = "tab.previousRecent";
 pub enum Needs {
     Nothing,
     Workspace,
+    /// A workspace OR a project/folder-bound global chat.
+    Home,
     Tab,
     /// A pane with a terminal.
     Pane,
@@ -140,7 +142,7 @@ pub const COMMANDS: &[Command] = &[
     command("editor.goToDocumentSymbol", "number", ("转到文件中的符号…", "Go to Symbol in File…"),
         &["Mod+Shift+O"], Needs::Writing, Desk::open_document_symbols),
     command("tab.openMarkdown", "doc.richtext", ("打开 Markdown 文件…", "Open a Markdown File…"),
-        &["Mod+Shift+O"], Needs::Workspace, Desk::open_markdown_files),
+        &["Mod+Alt+O"], Needs::Workspace, Desk::open_markdown_files),
     command("editor.goToWorkspaceSymbol", "magnifyingglass", ("转到工作区符号…", "Go to Symbol in Workspace…"),
         &["Mod+Shift+S"], Needs::Workspace, Desk::open_workspace_symbols),
     command("editor.goToLine", "arrow.right.to.line", ("转到行…", "Go to Line…"),
@@ -162,9 +164,9 @@ pub const COMMANDS: &[Command] = &[
     command("folder.new", "folder.badge.plus", ("新建文件夹…", "New Folder…"),
         &[], Needs::Workspace, Desk::new_folder_here),
     command("sidebar.explorer.toggle", "folder", ("文件列表", "File List"),
-        &["Mod+Shift+E"], Needs::Workspace, Desk::show_tree),
+        &["Mod+Shift+E"], Needs::Home, Desk::show_tree),
     command("sidebar.sourceControl.toggle", "plus.forwardslash.minus", ("改动", "Changes"),
-        &["Mod+Shift+G"], Needs::Workspace, Desk::show_changes),
+        &["Mod+Shift+G"], Needs::Home, Desk::show_changes),
     command("changes.all", "rectangle.stack", ("查看所有改动", "Show All Changes"),
         &[], Needs::Workspace, Desk::look_at_all_changes),
     command("changes.graph", "point.3.connected.trianglepath.dotted", ("Git 图谱", "Git Graph"),
@@ -230,7 +232,7 @@ pub const COMMANDS: &[Command] = &[
     command("fileExplorer.copyRelativePath", "doc.on.doc", ("复制相对路径", "Copy Relative Path"),
         &["Mod+Alt+Shift+C"], Needs::Files, |desk| desk.copy_paths(true)),
     command("fileExplorer.toggleDotfiles", "eye", ("显示或隐藏点文件", "Show or Hide Dotfiles"),
-        &["Mod+Shift+Period"], Needs::Workspace, Desk::toggle_dotfiles),
+        &["Mod+Shift+Period"], Needs::Home, Desk::toggle_dotfiles),
     command("terminal.search", "magnifyingglass", ("在终端中查找…", "Find in Terminal…"),
         &["Mod+F"], Needs::Pane, Desk::open_find),
     command("chat.find", "magnifyingglass", ("在聊天中查找…", "Find in Chat…"),
@@ -315,7 +317,7 @@ pub const COMMANDS: &[Command] = &[
     command("view.toggleStatusBar", "menubar.dock.rectangle", ("显示或隐藏状态栏", "Toggle Status Bar"),
         &[], Needs::Nothing, Desk::toggle_status_bar),
     command("sidebar.right.toggle", "sidebar.right", ("显示或隐藏右侧栏", "Toggle Right Sidebar"),
-        &["Mod+L"], Needs::Workspace, Desk::toggle_side),
+        &["Mod+L"], Needs::Home, Desk::toggle_side),
     command("sidebar.projects.toggleCollapse", "rectangle.compress.vertical",
         ("折叠或展开所有项目", "Collapse or Expand All Projects"),
         &["Mod+Alt+P"], Needs::Nothing, Desk::fold_everything),
@@ -403,6 +405,11 @@ impl Desk {
     }
 
     pub(super) fn can(&self, command: &Command) -> bool {
+        if let Some(agent) = command.id.strip_prefix("tab.newAgent.") {
+            if self.agents_known && !self.installed.iter().any(|it| it == agent) {
+                return false;
+            }
+        }
         self.can_be(command.needs)
     }
 
@@ -411,6 +418,7 @@ impl Desk {
         match needs {
             Needs::Nothing => true,
             Needs::Workspace => self.mode == super::Mode::Workspace && self.workspace.is_some(),
+            Needs::Home => self.effective_home().is_some(),
             Needs::Tab => pane().is_some(),
             Needs::Pane => pane().is_some_and(|it| it.1.is_some()),
             Needs::AgentPane => self.can_read_pane(),
@@ -428,6 +436,9 @@ impl Desk {
 
     /// Whether a key is a shortcut of the app. Everything else goes to whatever has the keyboard.
     pub(super) fn shortcut(&mut self, chord: &Chord) -> bool {
+        if gugugaga_kit::chrome::is_composing(&self.window) {
+            return false;
+        }
         if self.switch_by_key(chord) || self.draw_by_key(chord) || self.view_by_key(chord) {
             return true;
         }

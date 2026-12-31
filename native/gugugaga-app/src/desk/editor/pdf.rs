@@ -208,6 +208,7 @@ impl Desk {
                 edited: None,
                 caret: None,
                 chosen: None,
+                enter_mode: None,
             })
             .width(36.0)])
             .height(22.0)

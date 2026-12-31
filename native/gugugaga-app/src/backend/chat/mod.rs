@@ -502,6 +502,10 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
             let folder = params["folderPath"].as_str();
             chat.set_context(ws, folder).map(|value| chat.did(value))
         }
+        "moveToWorkspace" => {
+            let ws = params["workspaceId"].as_str().unwrap_or_default();
+            chat.move_to_workspace(ws).map(|value| chat.did(value))
+        }
         "setGoal" => chat.set_goal(params).map(|value| chat.did(value)),
         "stopGoal" => chat.stop_goal().map(|value| chat.did(value)),
         "previewRewind" => chat.preview_rewind(params),

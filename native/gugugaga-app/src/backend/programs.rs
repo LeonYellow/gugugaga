@@ -733,22 +733,6 @@ fn unix_extra_bin_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBu
         vers.sort_by(|a, b| semver_key(&b.0).cmp(&semver_key(&a.0)).then(b.0.cmp(&a.0)));
         dirs.extend(vers.into_iter().map(|(_, p)| p));
     }
-    // Official macOS Desktop App embedded CLI folders (`/Applications` & `~/Applications`).
-    for apps_root in [PathBuf::from("/Applications"), home.join("Applications")] {
-        for sub in [
-            "Antigravity.app/Contents/Resources/app/bin",
-            "Codex.app/Contents/Resources/codex-cli/bin",
-            "Codex.app/Contents/Resources",
-            "ChatGPT.app/Contents/Resources/codex-cli/bin",
-            "ChatGPT.app/Contents/Resources",
-            "Cursor.app/Contents/Resources/app/bin",
-            "Claude.app/Contents/Resources/app/bin",
-            "Trae.app/Contents/Resources/app/bin",
-            "Kiro.app/Contents/Resources/app/bin",
-        ] {
-            push_if_dir(&mut dirs, apps_root.join(sub));
-        }
-    }
     dirs.extend(unix_system_path_dirs());
     for sys in [
         "/opt/homebrew/bin",
@@ -764,6 +748,24 @@ fn unix_extra_bin_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBu
         "/sbin",
     ] {
         dirs.push(PathBuf::from(sys));
+    }
+    // Official macOS Desktop App embedded CLI folders (`/Applications` & `~/Applications`) are
+    // appended AFTER standalone/Homebrew/system CLI bins so user installs always take precedence
+    // over bundled desktop-app copies (e.g. `Codex.app` / `ChatGPT.app`).
+    for apps_root in [home.join("Applications"), PathBuf::from("/Applications")] {
+        for sub in [
+            "Antigravity.app/Contents/Resources/app/bin",
+            "Codex.app/Contents/Resources/codex-cli/bin",
+            "Codex.app/Contents/Resources",
+            "ChatGPT.app/Contents/Resources/codex-cli/bin",
+            "ChatGPT.app/Contents/Resources",
+            "Cursor.app/Contents/Resources/app/bin",
+            "Claude.app/Contents/Resources/app/bin",
+            "Trae.app/Contents/Resources/app/bin",
+            "Kiro.app/Contents/Resources/app/bin",
+        ] {
+            push_if_dir(&mut dirs, apps_root.join(sub));
+        }
     }
     dirs.extend(companion_managed_bin_dirs(home, false));
     dirs
@@ -1701,7 +1703,16 @@ fn probe_shell(shell_bin: &str, flags: &str, timeout: Duration) -> Option<HashMa
     // Uses POSIX `command env` instead of `/usr/bin/env -0` because BSD `env` on macOS 13–15
     // rejects `-0` (`env: illegal option -- 0`).
     let script = "printf '__GUGUGAGA_%s_START__\\n' ENV; command env; printf '\\n__GUGUGAGA_%s_END__\\n' ENV; exit 0";
+    let shell_name = Path::new(shell_bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
     let mut cmd = Command::new(shell_bin);
+    // Disable monitor mode (`+m`) for interactive zsh/bash probes so job control never attempts
+    // `tcsetpgrp` and stops on `SIGTTOU` when invoked from a background process group.
+    if matches!(shell_name, "zsh" | "bash") && flags.contains('i') {
+        cmd.arg("+m");
+    }
     cmd.args([flags, script])
         .env("GUGUGAGA_READING_ENVIRONMENT", "1")
         .env("DISABLE_AUTO_UPDATE", "true")
@@ -1710,7 +1721,7 @@ fn probe_shell(shell_bin: &str, flags: &str, timeout: Duration) -> Option<HashMa
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    crate::platform::own_group(&mut cmd);
+    crate::platform::detached_session(&mut cmd);
     let child = cmd.spawn().ok()?;
     let started = Instant::now();
     // A start-up file that waits for something must not keep the app waiting too.
@@ -1948,19 +1959,76 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Whether `path` points to an embedded desktop-app CLI fallback (such as `ChatGPT.app` /
+/// `Codex.app` on macOS or `WindowsApps\OpenAI.Codex...` on Windows).
+pub fn is_desktop_app_cli(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm.contains(".app/contents/resources/")
+        || norm.contains("windowsapps/openai.codex")
+        || norm.contains("windowsapps/openai.chatgpt")
+}
+
+/// Detects orphaned Unix shell shims (e.g. `/usr/local/bin/codex` created by `ChatGPT.app`) whose
+/// sole `exec "/abs/path/..."` target no longer exists on disk, so PATH scanning continues to a
+/// working installation instead of failing at spawn time with `ENOENT`.
+#[cfg(unix)]
+fn is_broken_shell_wrapper(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 4096 {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if !bytes.starts_with(b"#!") {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let mut exec_targets: Vec<&str> = Vec::new();
+    for line in text.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("exec ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let target = if let Some(after) = rest.strip_prefix('"') {
+            after.split('"').next().unwrap_or_default()
+        } else if let Some(after) = rest.strip_prefix('\'') {
+            after.split('\'').next().unwrap_or_default()
+        } else {
+            rest.split_whitespace().next().unwrap_or_default()
+        };
+        if target.starts_with('/') && !target.contains(['$', '`', '*', '?']) && !target.is_empty() {
+            exec_targets.push(target);
+        }
+    }
+    exec_targets.len() == 1 && !is_executable_file(Path::new(exec_targets[0]))
+}
+
 fn find_in_path_str(program: &str, path_val: &str, home: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         if program.contains('/') || program.starts_with('~') {
             let direct = expand_tilde_dir(program, home);
-            return is_executable_file(&direct).then_some(direct);
+            return (is_executable_file(&direct) && !is_broken_shell_wrapper(&direct))
+                .then_some(direct);
         }
         path_val
             .split(':')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|folder| expand_tilde_dir(folder, home).join(program))
-            .find(|file| is_executable_file(file))
+            .find(|file| is_executable_file(file) && !is_broken_shell_wrapper(file))
     }
     #[cfg(windows)]
     {
@@ -2332,6 +2400,39 @@ fn has_own_ssh(folder: &Path) -> bool {
         || git(folder, ["config", "--get", "core.sshCommand"]).is_ok()
 }
 
+/// Returns a fast-path `git` command using inherited env + standard system `git` paths when the
+/// login shell environment has not finished hydrating yet, avoiding startup blocking on read-only
+/// git probes.
+fn fast_local_git() -> Option<(Command, HashMap<String, String>)> {
+    if lock(&ENVIRONMENT).is_some() {
+        return None;
+    }
+    let inherited: HashMap<String, String> = std::env::vars()
+        .filter(|(name, _)| !name.starts_with("GUGUGAGA_"))
+        .collect();
+    let home = home_from_env(&inherited);
+    let path_val = env_get_ci(&inherited, "PATH").unwrap_or_default();
+    let resolved = find_in_path_str("git", path_val, &home).or_else(|| {
+        #[cfg(not(windows))]
+        {
+            [
+                "/opt/homebrew/bin/git",
+                "/usr/local/bin/git",
+                "/usr/bin/git",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| is_executable_file(p))
+        }
+        #[cfg(windows)]
+        {
+            None
+        }
+    })?;
+    let cmd = build_raw_command(&resolved, path_val, &inherited);
+    Some((cmd, inherited))
+}
+
 /// git in a folder, which may be on another computer. Nobody is there to answer a prompt, and messages
 /// are read by us.
 pub fn git_command<S: AsRef<OsStr>>(
@@ -2349,15 +2450,38 @@ pub fn git_command<S: AsRef<OsStr>>(
         // Without the index lock it never gets in the way of the user's own git.
         settings.push(("GIT_OPTIONAL_LOCKS", "0"));
     }
-    let mut git = command("git");
-    let own = environment();
-    let silence = SILENCE.iter().filter(|it| !own.contains_key(it.0));
-    git.current_dir(folder)
-        .envs(settings)
-        .envs(silence.copied());
-    let talks = words(&args)
+    let parsed_words = words(&args);
+    let talks = parsed_words
         .first()
         .is_some_and(|it| NETWORK.contains(&it.as_str()));
+    let is_read = reads || only_reads(&parsed_words);
+    let (mut git, env_has_silence): (Command, Vec<(&str, &str)>) = if is_read && !talks {
+        if let Some((cmd, env)) = fast_local_git() {
+            let silence = SILENCE
+                .iter()
+                .filter(|it| !env.contains_key(it.0))
+                .copied()
+                .collect();
+            (cmd, silence)
+        } else {
+            let own = environment();
+            let silence = SILENCE
+                .iter()
+                .filter(|it| !own.contains_key(it.0))
+                .copied()
+                .collect();
+            (command("git"), silence)
+        }
+    } else {
+        let own = environment();
+        let silence = SILENCE
+            .iter()
+            .filter(|it| !own.contains_key(it.0))
+            .copied()
+            .collect();
+        (command("git"), silence)
+    };
+    git.current_dir(folder).envs(settings).envs(env_has_silence);
     if talks && !has_own_ssh(folder) {
         git.env("GIT_SSH_COMMAND", SSH);
     }
@@ -2614,5 +2738,59 @@ mod tests {
         assert!(p20 < p24);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_broken_desktop_app_wrapper_shims_in_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("gugugaga-shim-skip-{}", super::super::new_id()));
+        let first_dir = root.join("first");
+        let second_dir = root.join("second");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+
+        let broken_shim = first_dir.join("codex");
+        std::fs::write(
+            &broken_shim,
+            "#!/bin/sh\nexec \"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex-does-not-exist\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&broken_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let working = second_dir.join("codex");
+        std::fs::write(&working, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&working, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_val = format!("{}:{}", first_dir.display(), second_dir.display());
+        assert_eq!(find_in_path_str("codex", &path_val, &root), Some(working));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn interactive_shell_probe_completes_without_sigttou_hang() {
+        let shell = if Path::new("/bin/zsh").is_file() {
+            "/bin/zsh"
+        } else {
+            "/bin/sh"
+        };
+        let flags = if shell.ends_with("zsh") {
+            "-ilc"
+        } else {
+            "-lc"
+        };
+        let started = Instant::now();
+        let env = probe_shell(shell, flags, Duration::from_secs(4));
+        let elapsed = started.elapsed();
+        assert!(
+            env.is_some_and(|e| e.contains_key("PATH")),
+            "probe_shell({shell}, {flags}) should return PATH (took {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "probe_shell hung too long: {elapsed:?}"
+        );
     }
 }

@@ -596,12 +596,9 @@ impl Desk {
                             })
                             .symbol("doc.on.doc")
                             .into(),
-                            item(
-                                desk.say("在访达中显示", "Reveal in Finder"),
-                                move |desk| {
-                                    desk.client.tell("shell:openInFileManager", json!(p3));
-                                },
-                            )
+                            item(desk.reveal_in_files(), move |desk| {
+                                desk.client.tell("shell:openInFileManager", json!(p3));
+                            })
                             .symbol("folder")
                             .into(),
                         ]
@@ -742,7 +739,21 @@ impl Desk {
             rgb: self.theme.terminal.background,
             alpha: 1.0,
         };
-        let mut parts = vec![self.pane_header(tab, leaf, (several, current), area)];
+        let pane_key = format!("{}:{leaf}", tab.id);
+        let has_custom_title = pane.title.is_some();
+        let is_naming = self
+            .pane_naming
+            .as_ref()
+            .is_some_and(|(t, l, _)| t == &tab.id && l == leaf);
+        let has_images = self.settings["terminalDroppedImagesPreview"] != false
+            && !self.terminals.recent_images(leaf).is_empty();
+        let has_agent = self.agents.contains_key(&pane_key);
+        let show_header = several || has_custom_title || is_naming || has_images || has_agent;
+        let mut parts = if show_header {
+            vec![self.pane_header(tab, leaf, (several, current), area)]
+        } else {
+            Vec::new()
+        };
         parts.push(match pane.status.as_deref() {
             Some("failed") => self.ended_pane(tab, leaf, pane, "failed").grow(),
             // Keep exited terminal output visible behind a bottom banner so crash logs stay readable.
@@ -868,8 +879,16 @@ impl Desk {
                     "shell:openPath",
                 ),
                 (
-                    "在访达中显示",
-                    "Reveal in Finder",
+                    if cfg!(windows) {
+                        "在文件资源管理器中显示"
+                    } else {
+                        "在访达中显示"
+                    },
+                    if cfg!(windows) {
+                        "Show in File Explorer"
+                    } else {
+                        "Reveal in Finder"
+                    },
                     "shell:openInFileManager",
                 ),
             ] {
@@ -895,14 +914,18 @@ impl Desk {
         .justify(Align::Center)
     }
 
-    /// A few shortcuts for a page that has nothing else to show.
-    fn hints(&self) -> Element {
-        let mut all = Vec::new();
-        for (id, zh, en) in [
+    /// Shortcut hints for empty states. `with_workspace` includes file-open shortcuts.
+    fn hints(&self, with_workspace: bool) -> Element {
+        let mut items: Vec<(&str, &str, &str)> = vec![
+            ("chat.new", "新聊天", "New chat"),
             ("worktree.palette", "命令面板", "Commands"),
             ("workspace.create", "新建工作区", "New workspace"),
-            ("worktree.quickOpen", "打开文件", "Go to file"),
-        ] {
+        ];
+        if with_workspace {
+            items.push(("worktree.quickOpen", "打开文件", "Go to file"));
+        }
+        let mut all = Vec::new();
+        for (id, zh, en) in items {
             let keys = self.keymap.of(id);
             if !keys.is_empty() {
                 all.push(format!("{keys} {}", self.say(zh, en)));
@@ -913,16 +936,41 @@ impl Desk {
 
     fn nothing_open(&self) -> Element {
         let theme = &self.theme;
+        let actions = row([
+            button(
+                theme,
+                self.say("新聊天", "New Chat"),
+                Kind::Primary,
+                on(Desk::new_global_chat),
+            ),
+            button(
+                theme,
+                self.say("打开项目文件夹…", "Open Project Folder…"),
+                Kind::Secondary,
+                on(Desk::add_project),
+            ),
+            button(
+                theme,
+                self.say("克隆仓库…", "Clone Repository…"),
+                Kind::Secondary,
+                on(Desk::clone_project),
+            ),
+        ])
+        .gap(8.0);
         column([
             words(self.say("咕咕嘎嘎", "GuguGaga"), 24.0, theme.foreground).semibold(),
             words(
-                self.say("从侧栏选一个工作区开始", "Choose a workspace to begin"),
+                self.say(
+                    "直接开始新聊天，或打开一个项目文件夹进入工作区",
+                    "Start a new chat, or open a project folder to enter a workspace",
+                ),
                 13.0,
                 theme.muted_foreground,
             ),
-            self.hints(),
+            actions,
+            self.hints(false),
         ])
-        .gap(8.0)
+        .gap(12.0)
         .align(Align::Center)
         .justify(Align::Center)
         .background(theme.background)
@@ -931,7 +979,9 @@ impl Desk {
     fn empty_workspace(&self, workspace: &str) -> Element {
         let theme = &self.theme;
         let space = self.space(workspace);
-        let name = space.map(|it| it.name.clone()).unwrap_or_default();
+        let name = space
+            .map(|it| self.space_display_name(it).to_owned())
+            .unwrap_or_default();
         let agents = self.installed.iter().take(3).map(|kind| {
             let (own, title) = (kind.clone(), agents::name(kind));
             row([
@@ -970,7 +1020,7 @@ impl Desk {
                 theme.muted_foreground,
             ),
             row([session].into_iter().chain(agents).chain([terminal])).gap(8.0),
-            self.hints(),
+            self.hints(true),
         ])
         .gap(10.0)
         .align(Align::Center)

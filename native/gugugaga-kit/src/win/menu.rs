@@ -92,14 +92,15 @@ fn format_shortcut(shortcut: &str) -> String {
     if shortcut.is_empty() {
         return String::new();
     }
-    let mut parts: Vec<String> = Vec::new();
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
     let mut rest = String::new();
     for ch in shortcut.chars() {
         match ch {
-            '⌘' => parts.push("Ctrl".into()),
-            '⌃' => parts.push("Ctrl".into()),
-            '⌥' => parts.push("Alt".into()),
-            '⇧' => parts.push("Shift".into()),
+            '⌘' | '⌃' => ctrl = true,
+            '⌥' => alt = true,
+            '⇧' => shift = true,
             '↩' => rest.push_str("Enter"),
             '⌫' => rest.push_str("Backspace"),
             '⎋' => rest.push_str("Esc"),
@@ -107,8 +108,18 @@ fn format_shortcut(shortcut: &str) -> String {
             other => rest.push(other),
         }
     }
+    let mut parts: Vec<&str> = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
     if !rest.is_empty() {
-        parts.push(rest);
+        parts.push(&rest);
     }
     parts.join("+")
 }

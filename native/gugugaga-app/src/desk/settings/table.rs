@@ -11,6 +11,7 @@ pub enum Page {
     Look,
     Usage,
     Agents,
+    Models,
     Chat,
     Skills,
     Terminal,
@@ -101,7 +102,7 @@ pub const GROUPS: &[(Said, &[Page])] = &[
     (NONE, &[Page::General, Page::Look, Page::Usage]),
     (
         ("智能体", "Agents"),
-        &[Page::Agents, Page::Chat, Page::Skills],
+        &[Page::Agents, Page::Models, Page::Chat, Page::Skills],
     ),
     (
         ("工作区", "Workspaces"),
@@ -175,8 +176,13 @@ pub const SHEETS: &[Sheet] = &[
     },
     Sheet { page: Page::Usage, symbol: "chart.bar", title: ("用量", "Usage"), words: "费用 token cost 额度 limit", parts: &[] },
     Sheet {
-        page: Page::Agents, symbol: "sparkles", title: ("Agent", "Agents"),
-        words: "claude codex antigravity 默认 default 权限 permission 命令 command 参数 arguments 环境变量 env",
+        page: Page::Agents, symbol: "sparkles", title: ("智能体", "Agents"),
+        words: "agent claude codex antigravity opencode kimi 默认 default 权限 permission 思考 额度 自动更新 模型替换 命令 command 参数 arguments 环境变量 env",
+        parts: &[],
+    },
+    Sheet {
+        page: Page::Models, symbol: "square.stack.3d.up", title: ("模型", "Models"),
+        words: "model provider api key openai anthropic base url 扫描 校验 模型接口 自定义 中转 智谱 glm",
         parts: &[],
     },
     Sheet {
@@ -192,8 +198,8 @@ pub const SHEETS: &[Sheet] = &[
                     ("enter", ("Enter", "Enter")), ("mod-enter", ("⌘ Enter", "⌘ Enter")), ("shift-enter", ("⇧ Enter", "⇧ Enter")),
                 ])),
                 row("nativeChatQueueFollowUps", ("干活时发的消息先排队", "Queue What You Send While It Works"),
-                    ("关掉则默认直接引导（不支持回合内注入的 ACP 模型按 Enter 仍先排队，可点「引导」或按 ⌘↩ 中断并发送）",
-                     "Otherwise Enter steers immediately (ACP agents without mid-turn injection still queue on Enter; click Steer or press ⌘↩ to interrupt & steer)"), Kind::Switch),
+                    ("默认开启：按回车安全排队，按住 ⌘/Ctrl 或 ⌘↩/Ctrl+Enter 立即引导（不支持注入的 ACP 模型将中断并发送）",
+                     "On by default: Enter queues safely while working; hold ⌘/Ctrl or press ⌘↩/Ctrl+Enter to steer immediately"), Kind::Switch),
                 row("nativeChatScrollToLatestOnSend", ("发送时滚动到最新消息", "Scroll to Latest When Sending"),
                     ("发送消息时跟随回复，即使你已向上滚动", "Follow the reply when you send a message, even if you’ve scrolled up"), Kind::Switch),
                 row("nativeChatComposerSpellcheck", ("拼写检查和自动更正", "Spellcheck and Autocorrect"),

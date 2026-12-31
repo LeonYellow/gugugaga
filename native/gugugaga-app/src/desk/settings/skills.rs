@@ -252,7 +252,7 @@ impl Desk {
                     let show = "shell:openInFileManager";
                     desk.client.tell(show, json!(shown));
                 });
-                let hint = self.say("在访达中显示", "Reveal in Finder");
+                let hint = self.reveal_in_files();
                 controls.push(symbol(theme, "folder", hint, show));
             }
             let label = written(&source["label"]);
@@ -356,12 +356,9 @@ impl Desk {
             })
             .symbol("doc.text")
             .into(),
-            item(
-                self.say("在访达中显示", "Reveal in Finder"),
-                move |desk| {
-                    desk.client.tell("shell:openInFileManager", json!(shown));
-                },
-            )
+            item(self.reveal_in_files(), move |desk| {
+                desk.client.tell("shell:openInFileManager", json!(shown));
+            })
             .symbol("folder")
             .into(),
             item(self.say("复制路径", "Copy Path"), move |desk| {

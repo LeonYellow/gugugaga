@@ -140,7 +140,7 @@ export async function chatPlusFlow({ act, tree, folder }, did) {
       await act({ press: 'enter' })
       await see((seen) => seen.includes('[停止]'), '开始发送')
       await act({ type: '第一条排队' })
-      await act({ press: 'cmd+enter' })
+      await act({ press: 'enter' })
       await see((seen) => seen.includes('[queued message]'), '进入队列')
       await act({ click: '编辑消息' })
       await see((seen) => seen.includes('[edit queued]'), '内联编辑队列消息')

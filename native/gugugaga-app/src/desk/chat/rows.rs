@@ -42,6 +42,8 @@ pub enum Row {
     Report(usize),
     /// What was asked, and what the user said.
     Asked(usize),
+    /// A structured plan document card (never folded away).
+    Plan(usize),
     Note(usize),
     /// The files a turn changed (from tool input JSON fallback).
     Changed(Vec<usize>),
@@ -70,6 +72,7 @@ impl Row {
             Self::Order(at) => format!("order {}", id(at)),
             Self::Report(at) => format!("report {}", id(at)),
             Self::Asked(at) => format!("asked {}", id(at)),
+            Self::Plan(at) => format!("plan {}", id(at)),
             Self::Note(at) => format!("note {}", id(at)),
             Self::Changed(all) => format!("changed {}", id(&all[0])),
             Self::TurnChanged(turn) => format!("turn-changed {}", id(turn)),
@@ -91,6 +94,7 @@ impl Row {
             | Self::Order(at)
             | Self::Report(at)
             | Self::Asked(at)
+            | Self::Plan(at)
             | Self::Note(at) => Some(*at),
             Self::Run { items: all, .. }
             | Self::Changed(all)
@@ -167,20 +171,22 @@ pub fn of_helper(
 }
 
 /// What the user wrote right before a turn belongs to that, and not to the one before.
+/// Steered messages injected into a running turn stay scoped to their own turn.
 fn is_question(items: &[Item], at: usize) -> bool {
-    let is_user = |it: &Item| {
+    let is_fresh_user = |it: &Item| {
         matches!(
             it.body,
             Body::Said {
                 role: Role::User,
                 ..
             }
-        )
+        ) && !it.steered
+            && it.turn.is_none()
     };
-    is_user(&items[at])
+    is_fresh_user(&items[at])
         && items[at + 1..]
             .iter()
-            .find(|it| !is_user(it))
+            .find(|it| !is_fresh_user(it))
             .is_some_and(|it| matches!(it.body, Body::Turn(_)))
 }
 
@@ -230,8 +236,44 @@ fn section(
             open: unfolded,
         });
     }
-    // Once it is done, only what it says at the end is worth reading; the rest is a click away.
-    let hides = |place: usize| folds && !unfolded && last_deed.is_some_and(|last| place <= last);
+    // Preserve the last assistant explanation before every mid-turn steer (`Row::User`) and before
+    // every settled prompt (`Row::Asked`), so folding a finished turn never hides context the user
+    // replied to.
+    let mut kept_answers: HashSet<usize> = HashSet::new();
+    if folds && !unfolded {
+        let mut last_agent_place: Option<usize> = None;
+        for (place, at) in all.iter().enumerate() {
+            match &items[*at].body {
+                Body::Said {
+                    role: Role::Agent, ..
+                } => last_agent_place = Some(place),
+                Body::Said {
+                    role: Role::User, ..
+                } => {
+                    if let Some(prev) = last_agent_place.take() {
+                        kept_answers.insert(prev);
+                    }
+                }
+                Body::Ask(ask)
+                    if ask["resolution"]["state"] != "pending"
+                        && ask["resolution"]["cancelCause"] != "superseded" =>
+                {
+                    if let Some(prev) = last_agent_place.take() {
+                        kept_answers.insert(prev);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Once it is done, only what it says at the end (and context right before steers/asks) is shown;
+    // the rest is a click away.
+    let hides = |place: usize| {
+        folds
+            && !unfolded
+            && !kept_answers.contains(&place)
+            && last_deed.is_some_and(|last| place <= last)
+    };
     let mut run: Vec<usize> = Vec::new();
     let mut last_answer = None;
     for (place, at) in all.iter().enumerate() {
@@ -270,6 +312,7 @@ fn section(
             {
                 rows.push(Row::Asked(*at));
             }
+            Body::Plan { .. } => rows.push(Row::Plan(*at)),
             Body::Note { .. } => rows.push(Row::Note(*at)),
             _ => {}
         }
@@ -491,5 +534,48 @@ mod tests {
         );
         // The page may begin in the middle of a turn.
         assert_eq!(told("xa", &[]), "run1, a1");
+    }
+
+    #[test]
+    fn preserves_pre_steer_and_pre_question_prose_and_keeps_plan_cards_visible() {
+        // Pre-steer prose (`a3`) before a mid-turn steer (`u4`) is kept even when folded.
+        assert_eq!(
+            told("utxauxa", &[]),
+            "user u0, worked t1, a3, user u4, a6, ending t1"
+        );
+        // Pre-question prose (`a3`) before a settled question (`q4`) is kept even when folded.
+        assert_eq!(
+            told("utxaqxa", &[]),
+            "user u0, worked t1, a3, asked q4, a6, ending t1"
+        );
+        // Steered user message right before a new turn is NOT stolen by the next turn.
+        let mut all = items("utxt");
+        all.insert(
+            3,
+            Item::read(&json!({
+                "itemId": "s3",
+                "turnScope": { "kind": "turn", "turnItemId": "t1" },
+                "body": { "kind": "message", "role": "user", "via": "steer", "blocks": [] }
+            }))
+            .unwrap(),
+        );
+        // Also insert a plan document card before a tool inside the turn: never folded away.
+        all.insert(
+            2,
+            Item::read(&json!({
+                "itemId": "p2",
+                "body": { "kind": "status", "presentation": "plan-document", "text": "# Plan" }
+            }))
+            .unwrap(),
+        );
+        let open = HashSet::new();
+        let keys: Vec<String> = rows(&all, &open, true, |_| 1)
+            .iter()
+            .map(|r| r.key(&all))
+            .collect();
+        assert_eq!(
+            keys.join(", "),
+            "user u0, worked t1, plan p2, user s3, worked t3"
+        );
     }
 }

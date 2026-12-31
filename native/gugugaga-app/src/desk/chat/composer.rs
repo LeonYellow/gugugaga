@@ -219,17 +219,46 @@ impl SendMode {
     }
 
     fn primary_key(self) -> &'static str {
-        match self {
-            Self::Enter => "↩",
-            Self::ModEnter => "⌘↩",
-            Self::ShiftEnter => "⇧↩",
+        if cfg!(windows) {
+            match self {
+                Self::Enter => "Enter",
+                Self::ModEnter => "Ctrl+Enter",
+                Self::ShiftEnter => "Shift+Enter",
+            }
+        } else {
+            match self {
+                Self::Enter => "↩",
+                Self::ModEnter => "⌘↩",
+                Self::ShiftEnter => "⇧↩",
+            }
         }
     }
 
     fn alternate_key(self) -> &'static str {
-        match self {
-            Self::ModEnter => "⌥⌘↩",
-            Self::Enter | Self::ShiftEnter => "⌘↩",
+        if cfg!(windows) {
+            match self {
+                Self::ModEnter => "Ctrl+Alt+Enter",
+                Self::Enter | Self::ShiftEnter => "Ctrl+Enter",
+            }
+        } else {
+            match self {
+                Self::ModEnter => "⌥⌘↩",
+                Self::Enter | Self::ShiftEnter => "⌘↩",
+            }
+        }
+    }
+
+    fn alternate_hold_modifier(self) -> &'static str {
+        if cfg!(windows) {
+            match self {
+                Self::ModEnter => "Ctrl+Alt",
+                Self::Enter | Self::ShiftEnter => "Ctrl",
+            }
+        } else {
+            match self {
+                Self::ModEnter => "⌥⌘",
+                Self::Enter | Self::ShiftEnter => "⌘",
+            }
         }
     }
 }
@@ -1383,13 +1412,15 @@ impl Desk {
     }
 
     /// Whether default send (Enter / configured send key) queues while this chat is working.
-    /// ACP models without mid-turn injection always default to queueing on Enter to avoid accidental interruption.
+    /// Defaults to safe queueing (`nativeChatQueueFollowUps != false`), and ACP models without
+    /// mid-turn injection always default to queueing on Enter to avoid accidental interruption.
     fn default_send_queues(&self, chat: &Chat) -> bool {
-        !chat.can_inject_steer() || self.settings["nativeChatQueueFollowUps"] == true
+        !chat.can_inject_steer() || self.settings["nativeChatQueueFollowUps"] != false
     }
 
     /// Sends what is written. While the agent works it steers or queues according to `delivery`.
     pub(in crate::desk) fn send_chat(&mut self, id: &str, delivery: SendDelivery) {
+        self.cancel_steer_preview();
         let Some(chat) = self.chats.get(id) else {
             return;
         };
@@ -1810,6 +1841,16 @@ impl Desk {
         let has_offers = self
             .offered(chat)
             .is_some_and(|(_, items)| !items.is_empty());
+        let send_mode = SendMode::from_settings(&self.settings);
+        text.enter_mode = Some(if has_offers {
+            "enter"
+        } else {
+            match send_mode {
+                SendMode::Enter => "enter",
+                SendMode::ModEnter => "mod-enter",
+                SendMode::ShiftEnter => "shift-enter",
+            }
+        });
         let state = State {
             offers: has_offers,
             offer_menu_open: self.asked_in(&chat.id).is_some() && writing.focused,
@@ -1818,7 +1859,7 @@ impl Desk {
             empty: writing.is_empty(),
             back: recalling || writing.is_blank() && has_sent(),
             forward: recalling,
-            send_mode: SendMode::from_settings(&self.settings),
+            send_mode,
         };
         let own = id();
         text.key = Some(Rc::new(move |key| chat_key(&own, key, state)));
@@ -2785,32 +2826,47 @@ impl Desk {
             .hover(theme.accent)
             .opens(menu(move |desk| desk.composer_plus_menu(&own)));
         let mut parts = vec![attach, self.permission_chooser(chat)];
-        // Separate Plan-mode chip right after the permission chooser whenever in plan mode.
-        if chat.options["current"]["interactionMode"] == "plan" {
-            let own_plan = id();
-            let tip = self.say("退出计划模式", "Exit plan mode");
-            parts.push(
-                row([
-                    icon("map", 12.0, theme.primary),
-                    words(self.say("规划", "Plan"), 12.0, theme.primary).medium(),
-                    icon("xmark", 9.0, theme.primary),
-                ])
-                .name("plan mode chip")
-                .hint(tip)
-                .gap(5.0)
-                .height(26.0)
-                .pad_x(8.0)
-                .radius(7.0)
-                .background(theme.primary.alpha(0.14))
-                .hover(theme.primary.alpha(0.24))
-                .on_click(on(move |desk| {
-                    desk.set_chat_option(&own_plan, "interactionMode", "default");
-                    desk.tree.focus("composer");
-                })),
+        // Always-accessible Plan Mode toggle chip beside the permission chooser (also Shift+Tab / /plan).
+        let in_plan = chat.options["current"]["interactionMode"] == "plan";
+        let own_plan = id();
+        let plan_chip = if in_plan {
+            let tip = self.say("退出计划模式 (Shift+Tab)", "Exit Plan mode (Shift+Tab)");
+            row([
+                icon("map", 12.0, theme.primary),
+                words(self.say("计划", "Plan"), 12.0, theme.primary).medium(),
+                icon("xmark", 9.0, theme.primary),
+            ])
+            .name("plan mode chip")
+            .hint(tip)
+            .gap(5.0)
+            .height(26.0)
+            .pad_x(8.0)
+            .radius(7.0)
+            .background(theme.primary.alpha(0.16))
+            .hover(theme.primary.alpha(0.26))
+            .on_click(on(move |desk| desk.toggle_plan_mode(&own_plan)))
+        } else {
+            let tip = self.say(
+                "进入计划模式，先商量方案再执行 (Shift+Tab 或 /plan)",
+                "Enter Plan mode to agree on a plan first (Shift+Tab or /plan)",
             );
-        }
+            row([
+                icon("map", 12.0, theme.muted_foreground),
+                words(self.say("计划", "Plan"), 12.0, theme.muted_foreground),
+            ])
+            .name("plan mode chip")
+            .hint(tip)
+            .gap(5.0)
+            .height(26.0)
+            .pad_x(8.0)
+            .radius(7.0)
+            .hover(theme.accent.alpha(0.6))
+            .on_click(on(move |desk| desk.toggle_plan_mode(&own_plan)))
+        };
+        parts.push(plan_chip);
         parts.push(space());
         parts.push(self.model_pill(chat));
+        parts.extend(self.effort_pill(chat));
         parts.extend(self.context_ring(chat));
         let empty = chat.writing.is_empty();
         let round = |sign: &str, hint: &str, back, front, act| {
@@ -2823,133 +2879,165 @@ impl Desk {
                 .background(back)
                 .on_click(act)
         };
-        if chat.working && empty {
+        let stop_button = |small: bool| {
             let own = id();
-            let hint = self.say("停止", "Stop");
-            let act = on(move |desk: &mut Self| desk.stop_chat(&own));
-            parts.push(round(
-                "stop.fill",
-                hint,
-                theme.secondary,
-                theme.foreground,
-                act,
-            ));
-        } else if chat.working && chat.waiting.is_empty() {
-            let own_stop = id();
-            let stop_hint = self.say("停止", "Stop");
-            let stop_act = on(move |desk: &mut Self| desk.stop_chat(&own_stop));
-            parts.push(round(
-                "stop.fill",
-                stop_hint,
-                theme.secondary,
-                theme.foreground,
-                stop_act,
-            ));
-
-            let send_mode = SendMode::from_settings(&self.settings);
-            let queues_default = self.default_send_queues(chat);
-            let can_inject = chat.can_inject_steer();
-            let (queue_key, steer_key) = if queues_default {
-                (send_mode.primary_key(), send_mode.alternate_key())
-            } else {
-                (send_mode.alternate_key(), send_mode.primary_key())
-            };
-            let queue_tip = format!(
-                "{}  {queue_key}",
+            let hint = if chat.stopping {
                 self.say(
-                    "等当前回合结束后再发送",
-                    "Queue until the current turn finishes"
-                )
-            );
-            let steer_tip = if can_inject {
-                format!(
-                    "{}  {steer_key}",
-                    self.say(
-                        "在智能体工作时立即引导",
-                        "Steer now while the agent keeps working"
-                    )
+                    "正在停止… 再点一次立刻结束",
+                    "Stopping… Click once more to force stop",
                 )
             } else {
-                format!(
-                    "{}  {steer_key}",
-                    self.say(
-                        "中断当前回合并立即发送以引导",
-                        "Interrupt the current turn and steer immediately"
+                self.say("停止 (Esc)", "Stop (Esc)")
+            };
+            let act = on(move |desk: &mut Self| desk.stop_chat(&own));
+            let side = if small { 28.0 } else { 30.0 };
+            row([icon(
+                "stop.fill",
+                if small { 12.0 } else { 13.5 },
+                theme.foreground,
+            )
+            .semibold()])
+            .name(self.say("停止", "Stop"))
+            .hint(hint)
+            .justify(Align::Center)
+            .size(side, side)
+            .radius(side / 2.0)
+            .background(theme.secondary)
+            .hover(theme.accent)
+            .opacity(if chat.stopping { 0.55 } else { 1.0 })
+            .on_click(act)
+        };
+        let send_mode = SendMode::from_settings(&self.settings);
+        let queues_default = self.default_send_queues(chat);
+        let can_inject = chat.can_inject_steer();
+        let preview = self.steer_preview && chat.working && chat.waiting.is_empty();
+        if chat.working && empty {
+            if preview && chat.queued_count() > 0 {
+                parts.push(stop_button(true));
+                let own_q = id();
+                let (sign, label, tip, bg, fg) = if can_inject {
+                    (
+                        "arrow.turn.down.right",
+                        self.say("引导排队消息", "Steer queued"),
+                        self.say(
+                            "立即将首条排队消息送入当前回合",
+                            "Steer the active turn with the first queued message",
+                        ),
+                        theme.primary,
+                        theme.primary_foreground,
                     )
-                )
-            };
-            let pill = |label: &str, key: &str, tip: String, primary: bool, act: Handler<Click>| {
-                let fg = if primary {
-                    theme.primary_foreground
                 } else {
-                    theme.foreground
+                    (
+                        "stop.circle",
+                        self.say("中断并发送排队", "Interrupt & send"),
+                        self.say(
+                            "中断当前回合并立即发送首条排队消息",
+                            "Interrupt the active turn and send the first queued message",
+                        ),
+                        theme.warning,
+                        theme.primary_foreground,
+                    )
                 };
-                let key_fg = if primary {
-                    theme.primary_foreground.alpha(0.72)
-                } else {
-                    theme.muted_foreground
-                };
-                let bg = if primary {
-                    theme.primary
-                } else {
-                    theme.secondary
-                };
-                let hover_bg = if primary {
-                    theme.primary.alpha(0.88)
-                } else {
-                    theme.accent
-                };
-                let btn = row([words(label, 12.0, fg).medium(), words(key, 10.5, key_fg)])
-                    .name(label)
-                    .hint(tip)
-                    .gap(4.0)
-                    .height(28.0)
-                    .pad_x(10.0)
-                    .radius(14.0)
-                    .background(bg)
-                    .hover(hover_bg)
-                    .on_click(act);
-                if primary {
-                    btn
-                } else {
-                    btn.border(theme.border)
-                }
-            };
-            let own_q = id();
-            let queue_btn = pill(
-                self.say("排队", "Queue"),
-                queue_key,
-                queue_tip,
-                queues_default,
-                on(move |desk: &mut Self| desk.send_chat(&own_q, SendDelivery::Queue)),
-            );
-            let own_s = id();
-            let steer_btn = pill(
-                self.say("引导", "Steer"),
-                steer_key,
-                steer_tip,
-                !queues_default,
-                on(move |desk: &mut Self| desk.send_chat(&own_s, SendDelivery::Steer)),
-            );
-            if queues_default {
-                parts.push(steer_btn);
-                parts.push(queue_btn);
+                parts.push(
+                    row([icon(sign, 12.0, fg), words(label, 12.0, fg).medium()])
+                        .name(label)
+                        .hint(tip)
+                        .gap(5.0)
+                        .height(28.0)
+                        .pad_x(10.0)
+                        .radius(14.0)
+                        .background(bg)
+                        .on_click(on(move |desk: &mut Self| desk.send_first_queued(&own_q))),
+                );
             } else {
-                parts.push(queue_btn);
-                parts.push(steer_btn);
+                parts.push(stop_button(false));
             }
+        } else if chat.working && chat.waiting.is_empty() {
+            parts.push(stop_button(true));
+            let effective_queue = if preview {
+                !queues_default
+            } else {
+                queues_default
+            };
+            let primary_key = send_mode.primary_key();
+            let alt_key = send_mode.alternate_key();
+            let hold_mod = send_mode.alternate_hold_modifier();
+            let own_act = id();
+            let (sign, label, tip, bg, fg, delivery) = if effective_queue {
+                let tip = if self.chinese {
+                    let alt_action = if can_inject {
+                        "立即引导"
+                    } else {
+                        "中断并发送"
+                    };
+                    format!("当前回合结束后发送 ({primary_key}) · 按住 {hold_mod} 或 {alt_key} {alt_action}")
+                } else {
+                    let alt_action = if can_inject {
+                        "steer now"
+                    } else {
+                        "interrupt & send"
+                    };
+                    format!("Queue until turn finishes ({primary_key}) · Hold {hold_mod} or {alt_key} to {alt_action}")
+                };
+                (
+                    "text.line.first.and.arrowtriangle.forward",
+                    self.say("排队", "Queue"),
+                    tip,
+                    theme.primary,
+                    theme.primary_foreground,
+                    SendDelivery::Queue,
+                )
+            } else if can_inject {
+                let tip = if self.chinese {
+                    format!(
+                        "在智能体工作时立即引导 ({}) · 按住 {hold_mod} 切换动作",
+                        if queues_default { alt_key } else { primary_key }
+                    )
+                } else {
+                    format!(
+                        "Steer now while the agent works ({}) · Hold {hold_mod} to switch",
+                        if queues_default { alt_key } else { primary_key }
+                    )
+                };
+                (
+                    "arrow.turn.down.right",
+                    self.say("引导", "Steer"),
+                    tip,
+                    theme.primary,
+                    theme.primary_foreground,
+                    SendDelivery::Steer,
+                )
+            } else {
+                let tip = if self.chinese {
+                    format!("中断当前回合并立即发送 ({alt_key}) · 此模型不支持无损回合内注入")
+                } else {
+                    format!("Interrupt active turn and send now ({alt_key}) · This agent cannot inject mid-turn")
+                };
+                (
+                    "stop.circle",
+                    self.say("中断并发送", "Interrupt & send"),
+                    tip,
+                    theme.warning,
+                    theme.primary_foreground,
+                    SendDelivery::Steer,
+                )
+            };
+            let primary_pill = row([icon(sign, 12.0, fg), words(label, 12.0, fg).medium()])
+                .name(label)
+                .hint(tip)
+                .gap(5.0)
+                .height(28.0)
+                .pad_x(11.0)
+                .radius(14.0)
+                .background(bg)
+                .hover(bg.alpha(0.88))
+                .on_click(on(move |desk: &mut Self| {
+                    desk.send_chat(&own_act, delivery)
+                }));
+            parts.push(primary_pill);
         } else {
             if chat.working {
-                let own_stop = id();
-                let stop_hint = self.say("停止", "Stop");
-                let stop_act = on(move |desk: &mut Self| desk.stop_chat(&own_stop));
-                parts.push(round(
-                    "stop.fill",
-                    stop_hint,
-                    theme.secondary,
-                    theme.foreground,
-                    stop_act,
-                ));
+                parts.push(stop_button(true));
             }
             let own = id();
             let hint = self.say("发送", "Send");
@@ -3088,11 +3176,11 @@ impl Desk {
         if plans {
             let mode_name = self.say(known.2 .0, known.2 .1);
             let tip = if self.chinese {
-                format!("计划模式生效中，退出后恢复「{mode_name}」")
+                format!("计划模式生效中，批准或退出后自动恢复「{mode_name}」")
             } else {
-                format!("Plan mode active — {mode_name} resumes after exiting")
+                format!("Plan mode active — {mode_name} resumes after approval or exit")
             };
-            el.opacity(0.55).hint(tip)
+            el.hint(tip)
         } else {
             el
         }
@@ -3127,9 +3215,13 @@ impl Desk {
             words(title, 12.5, theme.foreground).shrink(),
         ];
         let effort = current["effort"].as_str().unwrap_or_default();
-        let has_effort = known
+        let efforts_count = known
             .and_then(|it| it["efforts"].as_array())
-            .is_some_and(|e| e.iter().any(|it| it["value"] == effort));
+            .map_or(0, Vec::len);
+        let has_effort = efforts_count == 1
+            && known
+                .and_then(|it| it["efforts"].as_array())
+                .is_some_and(|e| e.iter().any(|it| it["value"] == effort));
         if has_effort {
             shown.push(words(
                 effort_name(self, effort),
@@ -3159,6 +3251,77 @@ impl Desk {
                     desk.open_model_picker(&cid, false);
                 }
             }))
+    }
+
+    /// Standalone one-click Effort pill shown next to the model pill when the model supports
+    /// multiple reasoning effort levels.
+    fn effort_pill(&self, chat: &Chat) -> Option<Element> {
+        let theme = &self.theme;
+        let current = &chat.options["current"];
+        let chosen = current["model"].as_str().unwrap_or_default();
+        let models = chat.options["models"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| self.known_models(&chat.agent));
+        let known = models
+            .iter()
+            .find(|it| it["id"] == chosen || it["resolvedModel"] == chosen)
+            .or_else(|| models.iter().find(|it| it["isDefault"] == true))?;
+        let efforts = known["efforts"].as_array().filter(|e| e.len() > 1)?;
+        let effort_raw = current["effort"].as_str().unwrap_or_default();
+        let active_effort = if !effort_raw.is_empty() {
+            effort_raw
+        } else {
+            known["defaultEffort"]
+                .as_str()
+                .or_else(|| efforts.first().and_then(|e| e["value"].as_str()))
+                .unwrap_or_default()
+        };
+        if active_effort.is_empty() {
+            return None;
+        }
+        let values: Vec<String> = efforts
+            .iter()
+            .filter_map(|e| e["value"].as_str().map(ToOwned::to_owned))
+            .collect();
+        if values.len() < 2 {
+            return None;
+        }
+        let cur_val = active_effort.to_owned();
+        let cid = chat.id.clone();
+        let label = effort_name(self, active_effort);
+        let tip = self.say("切换推理强度", "Change reasoning effort");
+        Some(
+            row([
+                icon("gauge.medium", 11.5, theme.muted_foreground),
+                words(label, 12.0, theme.muted_foreground).medium(),
+                icon("chevron.down", 8.5, theme.muted_foreground),
+            ])
+            .name("effort")
+            .hint(tip)
+            .gap(4.0)
+            .height(26.0)
+            .pad_x(7.0)
+            .radius(7.0)
+            .background(theme.muted.alpha(0.45))
+            .hover(theme.accent.alpha(0.7))
+            .opens(menu(move |desk| {
+                values
+                    .iter()
+                    .map(|val| {
+                        let cid_pick = cid.clone();
+                        let v_pick = val.clone();
+                        let title = effort_name(desk, val);
+                        item(title, move |desk| {
+                            desk.set_chat_option(&cid_pick, "effort", &v_pick);
+                        })
+                        .checked(cur_val == *val)
+                        .into()
+                    })
+                    .collect()
+            })),
+        )
     }
 
     fn context_ring(&self, chat: &Chat) -> Option<Element> {
@@ -3372,6 +3535,7 @@ impl Desk {
         }
         let panel = column([scroll(content).up_to(OFFER_MAX_H)])
             .name("offers")
+            .key("offers card")
             .width(width)
             .padding(6.0)
             .radius(12.0)
@@ -3453,6 +3617,7 @@ fn chat_key(chat: &str, key: Key, state: State) -> bool {
             command: false,
         } if offers => crate::desk::enter(move |desk| desk.settle_offer(&own, None)),
         Key::Tab if offers => crate::desk::enter(move |desk| desk.take_offer(&own, None)),
+        Key::BackTab => crate::desk::enter(move |desk| desk.toggle_plan_mode(&own)),
         Key::Escape if offer_menu_open => crate::desk::enter(move |desk| {
             let start = desk.asked_in(&own).map(|it| it.start);
             desk.write_in(&own, |it| it.declined = start);

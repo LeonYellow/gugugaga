@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::super::web::{escaped, Request};
 use super::super::{document::write_whole, finish, now, programs, shell::VERSION};
+use super::driver::Own;
 use super::models::run_jsonrpc_until;
 use crate::host::lock;
 
@@ -30,6 +31,8 @@ const NOTES: &str = "codex-models-basis.json";
 
 static PLACE: OnceLock<PathBuf> = OnceLock::new();
 static KNOWN: Mutex<Option<Basis>> = Mutex::new(None);
+/// Last configured Codex command/env override so background provider probes use the user's binary.
+static CUSTOM: Mutex<Option<Own>> = Mutex::new(None);
 /// Only one looks at the settings at a time.
 static TURN: Mutex<()> = Mutex::new(());
 /// The provider is being asked, and has not said yet what its models are called.
@@ -224,9 +227,32 @@ fn printed(mut command: Command) -> Option<Vec<u8>> {
     ended.status.filter(|it| it.success()).map(|_| ended.stdout)
 }
 
+fn remember_own(own: Option<&Own>) {
+    if let Some(own) = own {
+        *lock(&CUSTOM) = Some(Own {
+            command: own.command.clone(),
+            env: own.env.clone(),
+            codex_extra_args: own.codex_extra_args.clone(),
+        });
+    }
+}
+
 fn program(arguments: &[&str]) -> Command {
-    let mut command = programs::command("codex");
+    let custom = lock(&CUSTOM);
+    let (bin, extra) = match custom.as_ref().and_then(|it| it.command.split_first()) {
+        Some((first, rest)) => (first.as_str(), rest),
+        None => ("codex", [].as_slice()),
+    };
+    let mut command = programs::command(bin);
+    command.args(extra);
     command.args(arguments);
+    if let Some(own) = custom.as_ref() {
+        command.envs(
+            own.env
+                .iter()
+                .filter_map(|(name, value)| Some((name, value.as_str()?))),
+        );
+    }
     command
 }
 
@@ -474,6 +500,13 @@ pub fn settle(folder: &Path) {
 /// `folder` is where it is going to work. Nobody waits for the provider here: what it said last does,
 /// while it is asked again when that was long ago.
 pub fn codex_arguments(folder: Option<&str>) -> Vec<String> {
+    codex_arguments_for(folder, None)
+}
+
+/// Same as [`codex_arguments`], also recording the user's custom Codex command/environment so
+/// background provider probes invoke the configured binary.
+pub fn codex_arguments_for(folder: Option<&str>, own: Option<&Own>) -> Vec<String> {
+    remember_own(own);
     if PLACE.get().is_none() || folder.is_some_and(|it| decides_itself(it, &settings_file())) {
         return Vec::new();
     }

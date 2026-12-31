@@ -50,18 +50,28 @@ const OTHERS: &[(Page, Said, &str)] = &[
     ),
     (
         Page::Agents,
-        ("默认 Agent", "Default Agent"),
-        "claude codex 智能体",
+        ("默认智能体", "Default Agent"),
+        "claude codex antigravity 智能体 agent",
     ),
     (
         Page::Agents,
-        ("它们能做什么", "What They May Do"),
-        "权限 permission 批准 approve 自动 auto",
+        ("自动更新", "Auto Update"),
+        "智能体 升级 upgrade agent",
     ),
     (
         Page::Agents,
-        ("已安装", "Installed"),
-        "模型 model 命令 参数 环境变量 command arguments env",
+        ("模型被替换时中断本轮", "Abort Turn on Model Substitution"),
+        "模型 替换 中断 mismatch abort",
+    ),
+    (
+        Page::Agents,
+        ("默认权限", "Default Permissions"),
+        "权限 permission 批准 approve 自动 auto bypass",
+    ),
+    (
+        Page::Models,
+        ("+ 添加接口", "+ Add Provider"),
+        "模型 接口 openai anthropic api key base url 扫描 校验 智谱 glm",
     ),
     (
         Page::Terminal,
@@ -218,6 +228,7 @@ mod tests {
             ]
             .concat(),
             Page::Agents => include_str!("agents.rs").to_owned(),
+            Page::Models => include_str!("models.rs").to_owned(),
             Page::Terminal => [include_str!("look.rs"), include_str!("general.rs")].concat(),
             Page::Chat => include_str!("mod.rs").to_owned(),
             Page::Git => [include_str!("agents.rs"), include_str!("mod.rs")].concat(),

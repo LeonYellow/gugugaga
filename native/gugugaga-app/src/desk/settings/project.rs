@@ -289,12 +289,7 @@ impl Desk {
         let title = self.say("名称", "Name");
         let name = line_field("displayName", title, written(&about["displayName"]), "");
         let place = self.say("位置", "Location");
-        let reveal = button(
-            theme,
-            self.say("在访达中显示", "Reveal in Finder"),
-            Kind::Secondary,
-            reveal,
-        );
+        let reveal = button(theme, self.reveal_in_files(), Kind::Secondary, reveal);
         let mut parts = vec![self.settings_part(
             "",
             vec![

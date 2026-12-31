@@ -14,6 +14,8 @@ pub struct Message {
     pub text: String,
     /// Files of pictures.
     pub images: Vec<String>,
+    /// True when dispatched while a turn is already running (mid-turn steering).
+    pub steers: bool,
 }
 
 /// The user's choices for a chat, by the names the interface uses.
@@ -56,6 +58,8 @@ pub struct Own {
     /// Their command for it, in words. Empty when it is the usual one.
     pub command: Vec<String>,
     pub env: Map<String, Value>,
+    /// Extra `-c ...` arguments injected when Codex is bound to a custom model provider.
+    pub codex_extra_args: Vec<String>,
 }
 
 pub struct Start<'a> {
@@ -74,12 +78,28 @@ pub struct Start<'a> {
 
 impl Start<'_> {
     /// The agent's program, which is called `usual` unless the user has a command of their own.
+    /// Re-probes PATH once if the resolved executable is missing on disk, and falls back from a
+    /// stale custom command override to `usual` when `usual` is installed on this machine.
     pub fn program(&self, usual: &str) -> Command {
         let (program, args) = match self.own.command.split_first() {
             Some((first, rest)) => (first.as_str(), rest),
             None => (usual, [].as_slice()),
         };
         let mut command = programs::command(program);
+        let found_on_disk = |cmd: &Command| {
+            let prog = std::path::Path::new(cmd.get_program());
+            programs::is_executable_file(prog)
+        };
+        if !found_on_disk(&command) {
+            programs::read_again();
+            command = programs::command(program);
+            if !found_on_disk(&command) && program != usual {
+                let fallback = programs::command(usual);
+                if found_on_disk(&fallback) {
+                    command = fallback;
+                }
+            }
+        }
         command.args(args);
         let env = self.own.env.iter();
         command.envs(env.filter_map(|(name, value)| Some((name, value.as_str()?))));
@@ -160,6 +180,13 @@ pub enum Said {
     AskEnded(String),
     /// The interface's `AgentSessionContextUsage`.
     Context(Value),
+    /// A structured plan document (streamed delta when `done == false`, or complete when `done == true`).
+    Plan {
+        id: String,
+        text: String,
+        file_path: Option<String>,
+        done: bool,
+    },
     /// A line in the chat that nobody wrote.
     Note(String),
     Ended {

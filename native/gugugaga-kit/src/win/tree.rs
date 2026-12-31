@@ -146,6 +146,19 @@ impl Tree {
         self.inner.borrow_mut().window = window;
     }
 
+    /// Tears down mounted state and resets the tree after an unexpected panic.
+    pub fn reset(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        for (nid, nat) in inner.reg.natives.drain() {
+            nat.shown(false);
+            if let Some(surf) = get_native(nid) {
+                surf.set_mounted(None);
+            }
+        }
+        inner.root = None;
+        inner.reg = Registry::default();
+    }
+
     /// Reconciles `element` into the tree and pushes the serialized DOM description to WebView2.
     pub fn show(&mut self, element: Element) {
         let mut inner = self.inner.borrow_mut();
@@ -682,6 +695,9 @@ impl<'a> Builder<'a> {
                 }
                 if field.key.is_some() {
                     fd.insert("hk".into(), json!(true));
+                }
+                if let Some(em) = field.enter_mode {
+                    fd.insert("em".into(), json!(em));
                 }
                 if field.pasted.is_some() {
                     fd.insert("hp".into(), json!(true));

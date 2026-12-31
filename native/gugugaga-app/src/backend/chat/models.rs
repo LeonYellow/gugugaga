@@ -289,7 +289,11 @@ fn program_of(backend: &Backend, agent: &str) -> Option<PathBuf> {
 }
 
 fn can_probe(backend: &Backend, agent: &str) -> bool {
-    program_of(backend, agent).is_some()
+    backend
+        .model_providers
+        .catalog_models_for(backend, agent)
+        .is_some()
+        || program_of(backend, agent).is_some()
 }
 
 /// Stands for all the models of an agent depend on: its program (and any command/env override),
@@ -333,10 +337,35 @@ fn basis_of(backend: &Backend, agent: &str) -> String {
         }
         _ => String::new(),
     };
-    format!("{} {} {custom_sig} {more}", program.0, program.1)
+    let bound_sig = backend
+        .model_providers
+        .bound_for(backend, agent)
+        .map(|b| {
+            format!(
+                "bound:{}:{}:{}:{}",
+                b.id,
+                b.base_url,
+                b.pinned_models.join(","),
+                b.available_models.len()
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "{} {} {custom_sig} {bound_sig} {more}",
+        program.0, program.1
+    )
 }
 
 fn probe_agent(backend: &Backend, agent: &str) -> Result<Value, String> {
+    if let Some(bound_models) = backend.model_providers.catalog_models_for(backend, agent) {
+        return Ok(json!({
+            "origin": "bound-provider",
+            "models": bound_models,
+            "fetchedAt": now(),
+            "basis": basis_of(backend, agent),
+            "listingNamesConfiguredModel": true,
+        }));
+    }
     let (models, names_configured) = match agent {
         "claude" => (probe_claude(backend)?, false),
         "codex" => (probe_codex(backend)?, true),
@@ -643,10 +672,13 @@ fn strip_claude_vendor(label: &str) -> String {
 }
 
 fn probe_codex(backend: &Backend) -> Result<Vec<Value>, String> {
+    let own = super::super::installed::own(backend, "codex");
     let mut cmd = super::super::installed::command_for(backend, "codex", "codex");
     cmd.args(["app-server", "-c", "project_root_markers=[]"]);
     // With these it also lists what its provider serves and it was not told of.
-    cmd.args(served::codex_arguments(None));
+    if !own.env.contains_key("CODEX_HOME") {
+        cmd.args(served::codex_arguments_for(None, Some(&own)));
+    }
     let requests = [
         json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",

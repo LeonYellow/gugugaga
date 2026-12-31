@@ -1,6 +1,6 @@
 //! The menu bar and context menus, built from the backend's description.
 
-use muda::accelerator::Accelerator;
+use muda::accelerator::{Accelerator, Key, KeyAccelerator, Modifiers};
 use muda::{
     AboutMetadata, CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuItem, PredefinedMenuItem,
     Submenu,
@@ -146,16 +146,37 @@ fn entry(item: &Value) -> Option<Box<dyn IsMenuItem>> {
     let accelerator = item["accelerator"].as_str().and_then(accelerator);
     if matches!(item["type"].as_str(), Some("checkbox" | "radio")) {
         let checked = item["checked"].as_bool().unwrap_or(false);
-        Some(Box::new(CheckMenuItem::with_id(
-            id,
-            text,
-            enabled,
-            checked,
-            accelerator,
-        )))
+        let menu_item = CheckMenuItem::with_id(id, text, enabled, checked, None);
+        if let Some(accel) = accelerator {
+            let _ = menu_item.set_key_accelerator(Some(key_accelerator(accel)));
+        }
+        Some(Box::new(menu_item))
     } else {
-        Some(Box::new(MenuItem::with_id(id, text, enabled, accelerator)))
+        let menu_item = MenuItem::with_id(id, text, enabled, None);
+        if let Some(accel) = accelerator {
+            let _ = menu_item.set_key_accelerator(Some(key_accelerator(accel)));
+        }
+        Some(Box::new(menu_item))
     }
+}
+
+/// Converts a parsed `Accelerator` into a `KeyAccelerator`, uppercasing shifted ASCII letters on
+/// macOS so AppKit's `NSMenu.performKeyEquivalent:` does not spuriously match unshifted `Cmd+x`
+/// against `Shift+Cmd+X` menu items (such as `Shift+Cmd+K` when `Cmd+K` is unbound).
+fn key_accelerator(accel: Accelerator) -> KeyAccelerator {
+    let key_accel = KeyAccelerator::from(accel);
+    #[cfg(target_os = "macos")]
+    if key_accel.modifiers().contains(Modifiers::SHIFT) {
+        if let Key::Character(ch) = key_accel.key() {
+            if ch.len() == 1 && ch.as_bytes()[0].is_ascii_lowercase() {
+                return KeyAccelerator::new(
+                    Some(key_accel.modifiers()),
+                    Key::Character(ch.to_ascii_uppercase()),
+                );
+            }
+        }
+    }
+    key_accel
 }
 
 /// The backend writes shortcuts as `CmdOrCtrl+Shift+P`; a few key names differ here.

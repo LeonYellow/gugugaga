@@ -181,14 +181,14 @@ impl Desk {
     /// Whether changes are picked where the user is.
     pub(in crate::desk) fn has_picked_changes(&self) -> bool {
         let is_shown = self.side_is_open() && self.is_on_changes();
-        let home = self.here().filter(|_| is_shown);
+        let home = self.effective_home().filter(|_| is_shown);
         let home = home.and_then(|it| self.repo_home(&it));
         let work = home.and_then(|it| self.side.work.get(&it.folder));
         work.is_some_and(|it| it.picks.any)
     }
 
     pub(in crate::desk) fn pick_no_changes(&mut self) {
-        if let Some(home) = self.here().and_then(|it| self.repo_home(&it)) {
+        if let Some(home) = self.effective_home().and_then(|it| self.repo_home(&it)) {
             self.work_mut(&home).picks.clear();
         }
     }

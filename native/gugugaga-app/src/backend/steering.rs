@@ -401,7 +401,11 @@ fn plan(
     }
     let settings = backend.preferences.settings();
     let prompt = prompt.unwrap_or_default();
-    Ok(recipe::launch(&settings, agent, &setup, prompt))
+    let mut launched = recipe::launch(&settings, agent, &setup, prompt);
+    for (k, v) in backend.model_providers.env_for_agent(backend, agent) {
+        launched.env.entry(k).or_insert(json!(v));
+    }
+    Ok(launched)
 }
 
 /// Codex on this computer, as the user starts it usually, is told of the models its provider has
@@ -411,8 +415,13 @@ fn with_models(backend: &Backend, workspace: &str, command: &str) -> String {
     let Some(rest) = rest.filter(|it| it.is_empty() || it.starts_with(' ')) else {
         return command.to_owned();
     };
-    let folder = backend.workspace_folder(workspace).unwrap_or_default();
-    let more = Chats::codex_arguments(&folder);
+    let bound_args = backend.model_providers.codex_args_for(backend);
+    let more = if !bound_args.is_empty() {
+        bound_args
+    } else {
+        let folder = backend.workspace_folder(workspace).unwrap_or_default();
+        Chats::codex_arguments(&folder)
+    };
     let words: Vec<String> = more
         .iter()
         .map(|it| format!("'{}'", it.replace('\'', r"'\''")))

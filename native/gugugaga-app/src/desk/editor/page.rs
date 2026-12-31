@@ -561,7 +561,7 @@ impl Desk {
                     ),
                     button(
                         theme,
-                        self.say("在访达中显示", "Reveal in Finder"),
+                        self.reveal_in_files(),
                         Kind::Secondary,
                         on(move |desk| {
                             desk.client.tell("shell:openInFileManager", json!(reveal));
@@ -855,12 +855,9 @@ impl Desk {
         if document.home.host.is_none() {
             let (reveal, open) = (path(), path());
             items.push(
-                item(
-                    self.say("在访达中显示", "Reveal in Finder"),
-                    move |desk| {
-                        desk.client.tell("shell:openInFileManager", json!(reveal));
-                    },
-                )
+                item(self.reveal_in_files(), move |desk| {
+                    desk.client.tell("shell:openInFileManager", json!(reveal));
+                })
                 .symbol("folder")
                 .into(),
             );

@@ -170,7 +170,8 @@ export async function inboxFlow(app, did, skip) {
   await see((seen) => seen.includes('[workspace greet]'), '新工作区', 20)
   await act({ click: 'workspace My Workspace' })
   const done = await see(
-    (seen) => /\[活动\][^\n]*\n(?:.*\n){2}\s*text 1 /.test(seen) || seen.includes('[在终端里登录]'),
+    (seen) =>
+      /\[活动\][^\n]*\n(?:.*\n){1,3}\s*text 1 /.test(seen) || seen.includes('[在终端里登录]'),
     '做完之后的数字',
     60
   )

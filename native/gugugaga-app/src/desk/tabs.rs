@@ -898,12 +898,9 @@ impl Desk {
                 )
                 .symbol("list.bullet.indent")
                 .into(),
-                item(
-                    self.say("在访达中显示", "Reveal in Finder"),
-                    move |desk| {
-                        desk.client.tell("shell:openInFileManager", json!(reveal));
-                    },
-                )
+                item(self.reveal_in_files(), move |desk| {
+                    desk.client.tell("shell:openInFileManager", json!(reveal));
+                })
                 .symbol("folder")
                 .into(),
                 item(self.say("复制路径", "Copy Path"), move |desk| {

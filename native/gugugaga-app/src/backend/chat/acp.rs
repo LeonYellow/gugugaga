@@ -27,8 +27,12 @@ struct Program {
     /// Its own names for asking about everything, for editing freely, for deciding itself, and for
     /// asking about nothing. Empty where it has none; then this driver answers for the user.
     modes: [&'static str; 4],
+    /// Dialect-specific `(default_mode, plan_mode)` IDs when the agent exposes a mode switcher.
+    interaction_modes: Option<(&'static str, &'static str)>,
 }
 
+const COPILOT_AGENT_MODE_ID: &str = "https://agentclientprotocol.com/protocol/session-modes#agent";
+const COPILOT_PLAN_MODE_ID: &str = "https://agentclientprotocol.com/protocol/session-modes#plan";
 const NONE: [&str; 4] = ["", "", "", ""];
 
 /// Whether an agent can decide by itself what it has to ask about.
@@ -43,6 +47,7 @@ const PROGRAMS: [Program; 22] = [
         line: &["agy", "acp"],
         env: &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
         modes: ["default", "accept-edits", "auto", "default"],
+        interaction_modes: Some(("default", "plan")),
     },
     Program {
         agent: "opencode",
@@ -52,6 +57,7 @@ const PROGRAMS: [Program; 22] = [
             ("OPENCODE_ENABLE_QUESTION_TOOL", "false"),
         ],
         modes: NONE,
+        interaction_modes: Some(("build", "plan")),
     },
     Program {
         agent: "opencode2",
@@ -61,36 +67,42 @@ const PROGRAMS: [Program; 22] = [
             ("OPENCODE_ENABLE_QUESTION_TOOL", "false"),
         ],
         modes: NONE,
+        interaction_modes: Some(("build", "plan")),
     },
     Program {
         agent: "grok",
         line: &["grok", "agent", "stdio"],
         env: &[],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "copilot",
         line: &["copilot", "--acp"],
         env: &[],
         modes: ["off", "", "auto", "on"],
+        interaction_modes: Some((COPILOT_AGENT_MODE_ID, COPILOT_PLAN_MODE_ID)),
     },
     Program {
         agent: "kimi",
         line: &["kimi", "acp"],
         env: &[("KIMI_CODE_NO_AUTO_UPDATE", "1")],
         modes: ["default", "", "yolo", "auto"],
+        interaction_modes: None,
     },
     Program {
         agent: "cursor",
         line: &["cursor-agent", "--disable-auto-update", "acp"],
         env: &[],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "hermes",
         line: &["hermes", "acp"],
         env: &[],
         modes: ["ask", "workspace_session", "", "session"],
+        interaction_modes: None,
     },
     Program {
         agent: "kiro",
@@ -104,84 +116,98 @@ const PROGRAMS: [Program; 22] = [
         ],
         env: &[],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "goose",
         line: &["goose", "acp"],
         env: &[],
         modes: ["approve", "", "smart_approve", "auto"],
+        interaction_modes: None,
     },
     Program {
         agent: "aug",
         line: &["auggie", "--acp"],
         env: &[],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "kilo",
         line: &["kilo", "acp"],
         env: &[("KILO_ENABLE_QUESTION_TOOL", "false")],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "mimo-code",
         line: &["mimo", "acp"],
         env: &[("MIMOCODE_ENABLE_QUESTION_TOOL", "false")],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "droid",
         line: &["droid", "exec", "--output-format", "acp"],
         env: &[("DROID_DISABLE_AUTO_UPDATE", "true")],
         modes: ["normal", "", "auto-medium", "auto-high"],
+        interaction_modes: None,
     },
     Program {
         agent: "qwen-code",
         line: &["qwen", "--acp"],
         env: &[],
         modes: ["default", "auto-edit", "auto", "yolo"],
+        interaction_modes: None,
     },
     Program {
         agent: "cline",
         line: &["cline", "--acp"],
         env: &[("CLINE_SESSION_BACKEND_MODE", "local")],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "devin",
         line: &["devin", "acp", "--process-model", "in-process"],
         env: &[],
         modes: ["ask", "accept-edits", "smart", "bypass"],
+        interaction_modes: None,
     },
     Program {
         agent: "codebuddy",
         line: &["codebuddy", "--acp"],
         env: &[],
         modes: ["", "", "", "fullAccess"],
+        interaction_modes: None,
     },
     Program {
         agent: "muse",
         line: &["muse", "acp"],
         env: &[("MUSE_DISABLE_APPROVAL_JUDGE", "1")],
         modes: ["promptUnmatched", "", "", "allowAll"],
+        interaction_modes: None,
     },
     Program {
         agent: "omp",
         line: &["omp", "acp"],
         env: &[("PI_NO_PTY", "1")],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "dsh",
         line: &["dsh", "--profile", "acp"],
         env: &[],
         modes: NONE,
+        interaction_modes: None,
     },
     Program {
         agent: "qoder-cn",
         line: &["qoderclicn", "--acp"],
         env: &[],
         modes: NONE,
+        interaction_modes: None,
     },
 ];
 
@@ -236,6 +262,18 @@ struct PendingQuestion {
     awaiting_reply: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SteeringKind {
+    #[default]
+    None,
+    /// Advertised via `initialize._meta.steering.supported == true` (Copilot 1.0.125+, OMP).
+    Extension,
+    /// CodeBuddy `session/steer` RPC with cancel fallback on older CLIs.
+    SessionSteer,
+    /// Antigravity concurrent `session/prompt` mid-turn steering.
+    PromptSteers,
+}
+
 #[derive(Default)]
 struct State {
     session: String,
@@ -255,6 +293,12 @@ struct State {
     /// Goes ahead of the first message: the protocol has no other place for it.
     instructions: Option<String>,
     resumes: bool,
+    /// How mid-turn follow-ups are injected for this live ACP session.
+    steering_kind: SteeringKind,
+    /// Number of concurrent `session/prompt` RPC calls currently in flight.
+    active_prompts: usize,
+    /// Monotonic counter invalidating stale `_session/steering` `promptRequired` grace timers.
+    steer_grace_gen: u64,
     /// The helpers that did something, each with the call it came from, and calls of which nothing
     /// was heard yet.
     helpers: HashMap<String, String>,
@@ -266,10 +310,8 @@ struct State {
     wanted_mode: Option<String>,
     /// In-flight mode writes so startup/own updates do not override the user's `interactionMode`.
     mode_writes: u64,
-    /// Prompts waiting for an in-flight `mode` change to land before starting the turn.
-    queued_prompts: VecDeque<Value>,
-    /// Whether the current turn produced a plan artifact while in plan mode.
-    planned: bool,
+    /// Prompts waiting for an in-flight `mode` change or prompt fallback: `(optional client id, params)`.
+    queued_prompts: VecDeque<(Option<String>, Value)>,
     /// Pending `ask_question` tool call presented as a clickable question card.
     pending_question: Option<PendingQuestion>,
     /// Tool call keys suppressed from the normal tool stream because they are shown as question cards.
@@ -327,6 +369,18 @@ fn begin(acp: &Acp, rpc: &Rpc, start: &Start) -> Result<(), String> {
         PATIENCE,
     )?;
     let abilities = &about["agentCapabilities"];
+    let ext_steer = about["_meta"]["steering"]["supported"] == true
+        || abilities["_meta"]["steering"]["supported"] == true;
+    let steering_kind = if ext_steer {
+        SteeringKind::Extension
+    } else if acp.program.agent == "antigravity" {
+        SteeringKind::PromptSteers
+    } else if acp.program.agent == "codebuddy" {
+        SteeringKind::SessionSteer
+    } else {
+        SteeringKind::None
+    };
+    lock(&acp.state).steering_kind = steering_kind;
     let reaches_web = abilities["mcpCapabilities"]["http"] == true;
     let servers = servers::acp(start.servers, reaches_web);
     let place = json!({ "cwd": start.folder, "mcpServers": servers });
@@ -427,17 +481,33 @@ impl Acp {
         }
     }
 
+    fn plan_mode_id(&self) -> &'static str {
+        self.program
+            .interaction_modes
+            .map_or("plan", |(_, plan)| plan)
+    }
+
+    fn default_mode_id(&self) -> Option<&'static str> {
+        self.program.interaction_modes.map(|(default, _)| default)
+    }
+
+    fn is_plan_mode_id(&self, mode: &str) -> bool {
+        mode == self.plan_mode_id() || mode == "plan" || mode.ends_with("#plan")
+    }
+
     fn observe_mode(&self, mode: &str, initial: bool) {
+        let is_plan = self.is_plan_mode_id(mode);
         let emit = {
             let mut state = lock(&self.state);
-            if mode != "plan" && state.default_mode.is_none() {
+            if !is_plan && state.default_mode.is_none() {
                 state.default_mode = Some(mode.to_owned());
             }
             let prev = state.remote_mode.replace(mode.to_owned());
             if !initial && state.mode_writes == 0 {
-                if prev.as_deref() == Some("plan") && mode != "plan" {
+                let was_plan = prev.as_deref().is_some_and(|p| self.is_plan_mode_id(p));
+                if was_plan && !is_plan {
                     Some(false)
-                } else if prev.as_deref().is_some_and(|p| p != "plan") && mode == "plan" {
+                } else if prev.is_some() && !was_plan && is_plan {
                     Some(true)
                 } else {
                     None
@@ -487,14 +557,14 @@ impl Acp {
         let sent = value.to_owned();
         let model_value = (what == "model").then(|| sent.clone());
         self.rpc().ask(method, params, move |answer| {
-            let to_send: Vec<Value> = if is_mode {
+            let to_send: Vec<(Option<String>, Value)> = if is_mode {
                 if let Some(acp) = own.upgrade() {
                     let mut state = lock(&acp.state);
                     state.mode_writes = state.mode_writes.saturating_sub(1);
                     if let Ok(ref body) = answer {
                         let reported = mode_from_config(body);
                         let confirmed = reported.unwrap_or(sent.as_str());
-                        if confirmed != "plan" && state.default_mode.is_none() {
+                        if !acp.is_plan_mode_id(confirmed) && state.default_mode.is_none() {
                             state.default_mode = Some(confirmed.to_owned());
                         }
                         state.remote_mode = Some(confirmed.to_owned());
@@ -518,7 +588,10 @@ impl Acp {
             }
             if !to_send.is_empty() {
                 if let Some(acp) = own.upgrade() {
-                    for params in to_send {
+                    for (took_id, params) in to_send {
+                        if let Some(id) = took_id {
+                            (acp.hear)(Said::Took(id));
+                        }
                         acp.dispatch_prompt(params);
                     }
                 }
@@ -528,6 +601,7 @@ impl Acp {
 
     fn dispatch_prompt(&self, params: Value) {
         if let Some(own) = self.own.upgrade() {
+            lock(&own.state).active_prompts += 1;
             self.rpc()
                 .ask("session/prompt", params, move |answer| own.ended(answer));
         }
@@ -541,27 +615,45 @@ impl Acp {
             } else {
                 state.remote_mode.clone()
             };
+            let perm = state.options.permission().to_owned();
             (
-                state.options.permission().to_owned(),
+                perm.clone(),
                 current,
-                state.default_mode.clone(),
-                state.selectors.contains_key("mode") || state.remote_mode.is_some(),
+                state
+                    .default_mode
+                    .clone()
+                    .or_else(|| self.default_mode_id().map(ToOwned::to_owned)),
+                state.selectors.contains_key("mode")
+                    || state.remote_mode.is_some()
+                    || (perm == "plan" && self.program.interaction_modes.is_some()),
             )
         };
         if !has_mode {
             return;
         }
         let [ask, edits, auto, full] = self.program.modes;
+        let plan_id = self.plan_mode_id();
         let mapped = match permission.as_str() {
             "full-access" => full,
             "auto" => auto,
             "accept-edits" => edits,
-            "plan" => "plan",
+            "plan" => plan_id,
             _ => ask,
         };
-        let mode = if !mapped.is_empty() {
+        // Dialects with dedicated `interaction_modes` (e.g. Copilot uses a separate permission
+        // config and URI-based interaction modes) restore their dialect default when leaving plan.
+        let leaving_plan = current.as_deref().is_some_and(|m| self.is_plan_mode_id(m));
+        let mode = if permission == "plan" {
+            Some(plan_id.to_owned())
+        } else if leaving_plan && self.program.interaction_modes.is_some() {
+            if !mapped.is_empty() && self.program.agent == "antigravity" {
+                Some(mapped.to_owned())
+            } else {
+                fallback
+            }
+        } else if !mapped.is_empty() {
             Some(mapped.to_owned())
-        } else if current.as_deref() == Some("plan") {
+        } else if leaving_plan {
             fallback
         } else {
             None
@@ -639,6 +731,7 @@ impl Acp {
                     let mut state = lock(&self.state);
                     state.queued_prompts.clear();
                     state.mode_writes = 0;
+                    state.active_prompts = 0;
                     state.wanted_mode = None;
                     state.pending_question = None;
                     state.suppressed_tools.clear();
@@ -895,22 +988,25 @@ impl Acp {
             }
         }
         let ended = matches!(whole["status"].as_str(), Some("completed" | "failed"));
-        let exit_plan = if is_root {
-            let mut state = lock(&self.state);
-            if is_plan_artifact(&whole) && state.options.permission() == "plan" {
-                state.planned = true;
-            }
-            if is_exit_plan_tool(&whole)
-                && whole["status"] == "completed"
-                && state.options.permission() == "plan"
-            {
-                state.planned = false;
-                true
+        let (plan_doc, exit_plan) = if is_root {
+            let state = lock(&self.state);
+            let plan_doc = if whole["status"] == "completed" && is_plan_artifact(&whole) {
+                extract_plan_artifact(&whole).map(|(text, file_path)| {
+                    (
+                        format!("acp-plan-doc:{}:{key}", state.start),
+                        text,
+                        file_path,
+                    )
+                })
             } else {
-                false
-            }
+                None
+            };
+            let exit_plan = is_exit_plan_tool(&whole)
+                && whole["status"] == "completed"
+                && state.options.permission() == "plan";
+            (plan_doc, exit_plan)
         } else {
-            false
+            (None, false)
         };
         if ended {
             let failed = whole["status"] == "failed";
@@ -918,6 +1014,14 @@ impl Acp {
                 id,
                 output: printed(&whole),
                 failed,
+            });
+        }
+        if let Some((doc_id, text, file_path)) = plan_doc {
+            (self.hear)(Said::Plan {
+                id: doc_id,
+                text,
+                file_path,
+                done: true,
             });
         }
         if exit_plan {
@@ -964,12 +1068,7 @@ impl Acp {
             options.collect(),
         );
         if exit_plan {
-            let plan_text = input["plan"]
-                .as_str()
-                .or_else(|| input["planContent"].as_str())
-                .or_else(|| tool["title"].as_str())
-                .unwrap_or_default();
-            item["subject"] = json!({ "kind": "plan", "text": plan_text });
+            item["subject"] = extract_plan_subject(tool, &input);
         }
         let key = id.to_string();
         lock(&self.state).asked.insert(key.clone(), (id, params));
@@ -989,6 +1088,7 @@ impl Acp {
                         .take()
                         .filter(|(msg, already_text)| !already_text && !msg.images.is_empty());
                     if let Some((msg, _)) = next {
+                        state.active_prompts = state.active_prompts.saturating_sub(1);
                         let text = append_image_paths_text(&msg.text, &msg.images);
                         let params = json!({
                             "sessionId": state.session,
@@ -1008,6 +1108,11 @@ impl Acp {
         }
         let next_queued = {
             let mut state = lock(&self.state);
+            state.active_prompts = state.active_prompts.saturating_sub(1);
+            // Concurrent promptSteers (Antigravity) supersedes an earlier prompt without ending the turn.
+            if state.active_prompts > 0 {
+                return;
+            }
             state.in_flight_prompt = None;
             let is_clean_end = answer.as_ref().is_ok_and(|it| {
                 !matches!(
@@ -1020,37 +1125,34 @@ impl Acp {
                     pq.awaiting_reply = true;
                     return;
                 }
-                if state.mode_writes == 0 && !state.queued_prompts.is_empty() {
-                    Some(state.queued_prompts.drain(..).collect::<Vec<Value>>())
-                } else {
-                    None
-                }
             } else {
                 let cancelled_ask = state.pending_question.take().map(|pq| pq.ask_key);
-                drop(state);
                 if let Some(ask_key) = cancelled_ask {
+                    drop(state);
                     (self.hear)(Said::AskEnded(ask_key));
+                    state = lock(&self.state);
                 }
+            }
+            if state.mode_writes == 0 && !state.queued_prompts.is_empty() {
+                Some(state.queued_prompts.drain(..).collect::<Vec<_>>())
+            } else {
                 None
             }
         };
         if let Some(queued) = next_queued {
-            for params in queued {
+            for (took_id, params) in queued {
+                if let Some(id) = took_id {
+                    (self.hear)(Said::Took(id));
+                }
                 self.dispatch_prompt(params);
             }
             return;
         }
-        let (began, helpers, exit_plan) = {
+        let (began, helpers) = {
             let mut state = lock(&self.state);
             state.tools.clear();
             state.called.clear();
-            let exit_plan =
-                std::mem::take(&mut state.planned) && state.options.permission() == "plan";
-            (
-                state.began.take(),
-                std::mem::take(&mut state.helpers),
-                exit_plan,
-            )
+            (state.began.take(), std::mem::take(&mut state.helpers))
         };
         // Nothing tells when they are done, but the agent does not end before they are.
         let stopped = answer
@@ -1071,9 +1173,6 @@ impl Acp {
             },
             Err(error) => ("failure", Some(error.clone())),
         };
-        if exit_plan && outcome == "success" {
-            (self.hear)(Said::PlanMode(false));
-        }
         (self.hear)(Said::Ended {
             outcome,
             error,
@@ -1244,7 +1343,70 @@ fn is_exit_plan_tool(tool: &Value) -> bool {
     ) || matches!(
         tool["title"].as_str(),
         Some("ExitPlanMode" | "exit_plan_mode")
-    )
+    ) || tool["_meta"]["codebuddy.ai/plan"].is_string()
+        || tool["_meta"]["x.ai/tool"]["kind"].as_str() == Some("exit_plan")
+        || tool["rawInput"]["variant"].as_str() == Some("ExitPlanMode")
+}
+
+fn extract_plan_subject(tool: &Value, input: &Value) -> Value {
+    let file_path = tool["_meta"]["codebuddy.ai/planFilePath"]
+        .as_str()
+        .or_else(|| input["planFilePath"].as_str())
+        .or_else(|| input["plan_file_path"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let inline = tool["_meta"]["codebuddy.ai/plan"]
+        .as_str()
+        .or_else(|| input["plan"].as_str())
+        .or_else(|| input["planContent"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text = match inline {
+        Some(t) => t.to_owned(),
+        None => file_path
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| tool["title"].as_str().map(ToOwned::to_owned))
+            .unwrap_or_default(),
+    };
+    let mut subject = json!({ "kind": "plan", "text": text });
+    if let Some(p) = file_path {
+        subject["filePath"] = json!(p);
+    }
+    subject
+}
+
+fn extract_plan_artifact(tool: &Value) -> Option<(String, Option<String>)> {
+    let file_path = [
+        &tool["rawInput"]["Path"],
+        &tool["args"]["Path"],
+        &tool["locations"][0]["path"],
+    ]
+    .iter()
+    .filter_map(|v| v.as_str())
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(ToOwned::to_owned);
+    let inline = tool["rawInput"]["Content"]
+        .as_str()
+        .or_else(|| tool["args"]["Content"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let text = inline
+        .or_else(|| {
+            file_path
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    if text.is_empty() && file_path.is_none() {
+        return None;
+    }
+    Some((text, file_path))
 }
 
 fn is_plan_artifact(tool: &Value) -> bool {
@@ -1391,13 +1553,28 @@ fn printed(tool: &Value) -> Option<String> {
 
 impl Driver for Acp {
     fn send(&self, message: &Message) -> bool {
-        let (params, defer) = {
+        enum Dispatch {
+            Prompt(Value),
+            ExtensionSteer {
+                params: Value,
+                msg_id: String,
+                fallback_prompt: Value,
+            },
+            SessionSteer {
+                params: Value,
+                msg_id: String,
+                fallback_prompt: Value,
+            },
+            Deferred,
+        }
+        let dispatch = {
             let mut state = lock(&self.state);
             let pending = state.pending_question.take();
             let answering_question = pending.is_some();
             let waiting_for_turn_end = pending.as_ref().is_some_and(|pq| !pq.awaiting_reply);
-            state.began = Some(Instant::now());
-            state.planned = false;
+            if state.began.is_none() {
+                state.began = Some(Instant::now());
+            }
             let session = state.session.clone();
             let instructions = state.instructions.take();
             let about = instructions.map(|it| format!("<instructions>\n{it}\n</instructions>"));
@@ -1418,19 +1595,149 @@ impl Driver for Acp {
                     }
                 }
             }
-            let params = json!({ "sessionId": session, "prompt": prompt });
-            state.in_flight_prompt = Some((message.clone(), answering_question));
-            if state.mode_writes > 0 || waiting_for_turn_end {
-                state.queued_prompts.push_back(params.clone());
-                (params, true)
+            let prompt_params = json!({ "sessionId": session, "prompt": prompt });
+            let active_steer = message.steers && state.active_prompts > 0 && !answering_question;
+            if active_steer {
+                match state.steering_kind {
+                    SteeringKind::Extension => Dispatch::ExtensionSteer {
+                        params: prompt_params.clone(),
+                        msg_id: message.id.clone(),
+                        fallback_prompt: prompt_params,
+                    },
+                    SteeringKind::SessionSteer => {
+                        let mut steer_params = prompt_params.clone();
+                        steer_params["clientMessageId"] = json!(message.id);
+                        Dispatch::SessionSteer {
+                            params: steer_params,
+                            msg_id: message.id.clone(),
+                            fallback_prompt: prompt_params,
+                        }
+                    }
+                    SteeringKind::PromptSteers => {
+                        state.in_flight_prompt = Some((message.clone(), false));
+                        Dispatch::Prompt(prompt_params)
+                    }
+                    SteeringKind::None => {
+                        state
+                            .queued_prompts
+                            .push_back((Some(message.id.clone()), prompt_params));
+                        Dispatch::Deferred
+                    }
+                }
             } else {
-                (params, false)
+                state.in_flight_prompt = Some((message.clone(), answering_question));
+                if state.mode_writes > 0 || waiting_for_turn_end {
+                    state.queued_prompts.push_back((None, prompt_params));
+                    Dispatch::Deferred
+                } else {
+                    Dispatch::Prompt(prompt_params)
+                }
             }
         };
-        if !defer {
-            self.dispatch_prompt(params);
+        match dispatch {
+            Dispatch::Prompt(params) => {
+                self.dispatch_prompt(params);
+                true
+            }
+            Dispatch::Deferred => true,
+            Dispatch::ExtensionSteer {
+                params,
+                msg_id,
+                fallback_prompt,
+            } => {
+                let own = self.own.clone();
+                let hear = Arc::clone(&self.hear);
+                self.rpc().ask("_session/steering", params, move |answer| {
+                    let injected = answer
+                        .as_ref()
+                        .is_ok_and(|res| res["outcome"] == "injected" || res["steered"] == true);
+                    if injected {
+                        hear(Said::Took(msg_id));
+                        return;
+                    }
+                    // `promptRequired` or transient error: wait up to 1.5s for the active
+                    // turn to end naturally before cancelling, then dispatch as next prompt.
+                    let Some(acp) = own.upgrade() else {
+                        return;
+                    };
+                    let (run_now, grace_gen, session_id) = {
+                        let mut state = lock(&acp.state);
+                        if state.active_prompts == 0 {
+                            (true, 0, state.session.clone())
+                        } else {
+                            state.steer_grace_gen += 1;
+                            state
+                                .queued_prompts
+                                .push_back((Some(msg_id.clone()), fallback_prompt.clone()));
+                            (false, state.steer_grace_gen, state.session.clone())
+                        }
+                    };
+                    if run_now {
+                        hear(Said::Took(msg_id));
+                        acp.dispatch_prompt(fallback_prompt);
+                    } else {
+                        let weak = Arc::downgrade(&acp);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1500));
+                            if let Some(acp) = weak.upgrade() {
+                                let needs_cancel = {
+                                    let state = lock(&acp.state);
+                                    state.active_prompts > 0
+                                        && state.steer_grace_gen == grace_gen
+                                        && !state.queued_prompts.is_empty()
+                                };
+                                if needs_cancel {
+                                    acp.rpc()
+                                        .tell("session/cancel", json!({ "sessionId": session_id }));
+                                }
+                            }
+                        });
+                    }
+                });
+                false
+            }
+            Dispatch::SessionSteer {
+                params,
+                msg_id,
+                fallback_prompt,
+            } => {
+                let own = self.own.clone();
+                let hear = Arc::clone(&self.hear);
+                self.rpc().ask("session/steer", params, move |answer| {
+                    let injected = answer.as_ref().is_ok_and(|res| res["steered"] == true);
+                    if injected {
+                        hear(Said::Took(msg_id));
+                        return;
+                    }
+                    let Some(acp) = own.upgrade() else {
+                        return;
+                    };
+                    let (run_now, session_id) = {
+                        let mut state = lock(&acp.state);
+                        if state.active_prompts == 0 {
+                            (true, state.session.clone())
+                        } else {
+                            state
+                                .queued_prompts
+                                .push_back((Some(msg_id.clone()), fallback_prompt.clone()));
+                            (false, state.session.clone())
+                        }
+                    };
+                    if run_now {
+                        hear(Said::Took(msg_id));
+                        acp.dispatch_prompt(fallback_prompt);
+                    } else {
+                        acp.rpc()
+                            .tell("session/cancel", json!({ "sessionId": session_id }));
+                    }
+                });
+                false
+            }
         }
-        true
+    }
+
+    fn steers(&self) -> bool {
+        lock(&self.state).steering_kind != SteeringKind::None
     }
 
     fn interrupt(&self) {
@@ -1505,11 +1812,12 @@ impl Driver for Acp {
                     id: ask.to_owned(),
                     text,
                     images: Vec::new(),
+                    steers: false,
                 },
                 true,
             ));
             if state.mode_writes > 0 || !pq.awaiting_reply {
-                state.queued_prompts.push_back(params);
+                state.queued_prompts.push_back((None, params));
                 None
             } else {
                 Some(params)
@@ -1611,6 +1919,7 @@ done"#;
                 id: "m".into(),
                 text: "hello".into(),
                 images: Vec::new(),
+                steers: false,
             });
             let _ = sent.send(taken);
         });
@@ -1945,7 +2254,8 @@ done"#;
     }
 
     #[test]
-    fn exits_plan_after_antigravity_artifact_or_exit_tool_and_protects_interactive_asks() {
+    fn emits_plan_document_for_antigravity_artifact_without_premature_exit_and_protects_interactive_asks(
+    ) {
         let events: Arc<Mutex<Vec<Value>>> = Arc::default();
         let own = Arc::clone(&events);
         let mut opts = Options::default();
@@ -1957,23 +2267,34 @@ done"#;
             rpc: OnceLock::new(),
             hear: Arc::new(move |said| match said {
                 Said::PlanMode(on) => lock(&own).push(json!(["plan_mode", on])),
+                Said::Plan {
+                    text,
+                    file_path,
+                    done,
+                    ..
+                } => lock(&own).push(json!(["plan", text, file_path, done])),
                 Said::Ended { outcome, .. } => lock(&own).push(json!(["ended", outcome])),
                 Said::Asks { item, .. } => lock(&own).push(json!(["ask", item])),
                 _ => {}
             }),
             state: Mutex::new(State {
                 options: opts.clone(),
+                active_prompts: 1,
                 ..State::default()
             }),
         };
 
-        // 1. Artifact write + end_turn exits plan before Said::Ended.
+        // 1. Artifact write + end_turn emits a structured Plan card and stays in Plan Mode until approved.
         acp.tool(
             &json!({
                 "toolCallId": "c1",
                 "name": "write_file",
                 "status": "completed",
-                "args": { "ArtifactMetadata": { "RequestFeedback": true } },
+                "args": {
+                    "Path": "/tmp/brain/implementation_plan.md",
+                    "Content": "# Plan\n1. Step one",
+                    "ArtifactMetadata": { "RequestFeedback": true }
+                },
                 "title": "File ../../brain/implementation_plan.md"
             }),
             None,
@@ -1981,25 +2302,25 @@ done"#;
         acp.ended(Ok(json!({ "stopReason": "end_turn" })));
         assert_eq!(
             *lock(&events),
-            [json!(["plan_mode", false]), json!(["ended", "success"])]
+            [
+                json!([
+                    "plan",
+                    "# Plan\n1. Step one",
+                    "/tmp/brain/implementation_plan.md",
+                    true
+                ]),
+                json!(["ended", "success"]),
+            ]
         );
         lock(&events).clear();
 
         // 2. Cancelled turn does NOT exit plan mode.
-        acp.tool(
-            &json!({
-                "toolCallId": "c2",
-                "name": "write_file",
-                "status": "completed",
-                "args": { "Path": "/tmp/x/implementation_plan.md" }
-            }),
-            None,
-        );
+        lock(&acp.state).active_prompts = 1;
         acp.ended(Ok(json!({ "stopReason": "cancelled" })));
         assert_eq!(*lock(&events), [json!(["ended", "cancellation"])]);
         lock(&events).clear();
 
-        // 3. Mid-turn exit_plan_mode tool completing exits plan immediately.
+        // 3. Mid-turn exit_plan_mode tool completing (after approval) exits plan immediately.
         acp.tool(
             &json!({
                 "toolCallId": "c3",
@@ -2012,7 +2333,26 @@ done"#;
         assert_eq!(*lock(&events), [json!(["plan_mode", false])]);
         lock(&events).clear();
 
-        // 4. Full-access must still surface interaction_ questions and exit_plan_mode approvals.
+        // 4. Full-access must still surface interaction_ questions and exit_plan_mode approvals
+        //    (including CodeBuddy `_meta["codebuddy.ai/plan"]` and Grok `_meta["x.ai/tool"]`).
+        assert!(is_exit_plan_tool(
+            &json!({ "_meta": { "codebuddy.ai/plan": "Step A" } })
+        ));
+        assert!(is_exit_plan_tool(
+            &json!({ "_meta": { "x.ai/tool": { "kind": "exit_plan" } } })
+        ));
+        assert!(is_exit_plan_tool(
+            &json!({ "rawInput": { "variant": "ExitPlanMode" } })
+        ));
+        let cb_subj = extract_plan_subject(
+            &json!({ "_meta": { "codebuddy.ai/plan": "CB plan", "codebuddy.ai/planFilePath": "/tmp/p.md" } }),
+            &json!({}),
+        );
+        assert_eq!(
+            cb_subj,
+            json!({ "kind": "plan", "text": "CB plan", "filePath": "/tmp/p.md" })
+        );
+
         let mut full_opts = Options::default();
         full_opts
             .0
@@ -2102,6 +2442,84 @@ done"#;
     }
 
     #[test]
+    fn copilot_extension_steering_injects_mid_turn() {
+        let log = std::env::temp_dir().join(format!("gugugaga-acp-steer-{}", new_id()));
+        let script = r#"
+while read -r line; do
+  id=$(printf %s "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"initialize"'*) result='{"protocolVersion":1,"_meta":{"steering":{"supported":true}},"agentCapabilities":{}}' ;;
+    *'"session/new"'*) result='{"sessionId":"s"}' ;;
+    *'"session/prompt"'*)
+      printf 'prompt\n' >> "$0"
+      # Wait until steering arrives before completing the turn
+      ( sleep 0.25; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ) &
+      continue ;;
+    *'"_session/steering"'*)
+      printf 'steer\n' >> "$0"
+      result='{"outcome":"injected"}' ;;
+    *) continue ;;
+  esac
+  echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+done"#;
+        let copilot = PROGRAMS.iter().find(|it| it.agent == "copilot").unwrap();
+        let (took_tx, took_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let options = Options::default();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]).arg(&log);
+        let driver = open(
+            copilot,
+            cmd,
+            &Start {
+                agent: "copilot",
+                own: &Own::default(),
+                folder: "/",
+                options: &options,
+                instructions: None,
+                servers: &[],
+                resume: None,
+                hear: Arc::new(move |said| match said {
+                    Said::Took(id) => {
+                        let _ = took_tx.send(id);
+                    }
+                    Said::Ended { outcome, .. } => {
+                        let _ = done_tx.send(outcome);
+                    }
+                    _ => {}
+                }),
+            },
+        )
+        .unwrap();
+        assert!(driver.steers());
+        assert!(driver.send(&Message {
+            id: "m1".into(),
+            text: "work".into(),
+            images: Vec::new(),
+            steers: false,
+        }));
+        assert!(!driver.send(&Message {
+            id: "m2".into(),
+            text: "adjust".into(),
+            images: Vec::new(),
+            steers: true,
+        }));
+        assert_eq!(
+            took_rx.recv_timeout(Duration::from_secs(3)),
+            Ok("m2".into())
+        );
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(3)), Ok("success"));
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(lines, ["prompt", "steer"]);
+        driver.stop();
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
     fn defers_prompt_until_mode_write_finishes() {
         let log = std::env::temp_dir().join(format!("gugugaga-acp-defer-{}", new_id()));
         let script = r#"
@@ -2150,6 +2568,7 @@ done"#;
             id: "m1".into(),
             text: "hi".into(),
             images: Vec::new(),
+            steers: false,
         }));
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok("success"));
         let lines: Vec<String> = std::fs::read_to_string(&log)
@@ -2229,6 +2648,7 @@ done"#;
             id: "m1".into(),
             text: "ask me".into(),
             images: Vec::new(),
+            steers: false,
         });
         let ask_key = ask_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         // Wait briefly for turn 1's end_turn to settle; Said::Ended must NOT fire yet.
@@ -2332,6 +2752,7 @@ done"#;
             id: "m1".into(),
             text: "look at this".into(),
             images: vec![img_str.clone()],
+            steers: false,
         });
         assert_eq!(
             done_rx.recv_timeout(Duration::from_secs(5)),
@@ -2414,6 +2835,7 @@ done"#;
             id: "m1".into(),
             text: "start".into(),
             images: Vec::new(),
+            steers: false,
         });
         let _ = ask_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         std::thread::sleep(Duration::from_millis(120));
@@ -2423,6 +2845,7 @@ done"#;
             id: "m2".into(),
             text: "choose A and check screenshot".into(),
             images: vec![img_str.clone()],
+            steers: false,
         });
         assert_eq!(
             done_rx.recv_timeout(Duration::from_secs(5)),
@@ -2491,6 +2914,7 @@ done"#;
             id: "m1".into(),
             text: "go".into(),
             images: Vec::new(),
+            steers: false,
         });
         let ask_key = ask_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         std::thread::sleep(Duration::from_millis(120));
