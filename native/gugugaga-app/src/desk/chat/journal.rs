@@ -47,6 +47,12 @@ pub struct Turn {
     /// Which provider and model answered this turn (empty on legacy records).
     pub agent: String,
     pub model: String,
+    /// The originating user message item id for this turn (if present).
+    pub user_item_id: Option<String>,
+    /// Context tokens used at the end of this turn (`input + cache + output`), if reported.
+    pub context_used: Option<u64>,
+    /// Context window size for this turn, if reported.
+    pub context_window: Option<u64>,
     pub checkpoint: Option<TurnCheckpoint>,
 }
 
@@ -183,6 +189,24 @@ impl Item {
                         files,
                     }
                 });
+                let (context_used, context_window) = {
+                    let cu = &body["contextUsage"];
+                    let used_obj = &cu["used"];
+                    let usage = &used_obj["usage"];
+                    let sum = usage["inputTokens"].as_u64().unwrap_or(0)
+                        + usage["cacheCreationInputTokens"].as_u64().unwrap_or(0)
+                        + usage["cacheReadInputTokens"].as_u64().unwrap_or(0)
+                        + usage["outputTokens"].as_u64().unwrap_or(0);
+                    let used = used_obj["usedTokens"]
+                        .as_u64()
+                        .or((sum > 0).then_some(sum))
+                        .filter(|&n| n > 0);
+                    let win = cu["window"]["tokens"]
+                        .as_u64()
+                        .or_else(|| used_obj["windowTokens"].as_u64())
+                        .filter(|&n| n > 0);
+                    (used, win)
+                };
                 Body::Turn(Turn {
                     id: text(&body["turnId"]),
                     running: state == State::Running,
@@ -193,6 +217,12 @@ impl Item {
                     outcome: text(&body["outcome"]),
                     agent: text(&body["agent"]),
                     model: text(&body["model"]),
+                    user_item_id: body["userItemId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    context_used,
+                    context_window,
                     checkpoint,
                 })
             }

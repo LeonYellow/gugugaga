@@ -1664,7 +1664,7 @@ impl Desk {
                             let target = whole.clone();
                             item(&label, move |desk| {
                                 desk.client.tell(
-                                    "shell:openInCustomApp",
+                                    "shell:openInExternalEditor",
                                     json!({ "path": target, "command": cmd }),
                                 );
                             })

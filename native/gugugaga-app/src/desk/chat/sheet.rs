@@ -24,7 +24,7 @@ pub struct Watched {
 }
 
 impl Desk {
-    pub(super) fn helpers_of(&self, chat: &Chat) -> Rc<Vec<Helper>> {
+    pub(in crate::desk) fn helpers_of(&self, chat: &Chat) -> Rc<Vec<Helper>> {
         let book = chat.book.borrow();
         let root = self.chat_folder(&chat.id);
         Rc::new(helpers(&book.journal.items, &root, self.chinese))
@@ -60,23 +60,58 @@ impl Desk {
         }
     }
 
-    /// Tells that helpers are at work, which they can be while the agent itself is not.
+    /// Subagent Fleet summary strip (`子代理 done/total` + active helper quick-inspect).
     pub(super) fn helpers_line(&self, chat: &Chat, all: &[Helper]) -> Option<Element> {
+        if all.is_empty() {
+            return None;
+        }
         let theme = &self.theme;
-        let works = |it: &&Helper| it.way == Way::Works;
-        let first = all.iter().find(works)?;
-        let count = all.iter().filter(works).count();
-        let told = match (count, self.chinese) {
-            (1, true) => "1 个助手在工作".to_owned(),
-            (1, false) => "1 helper is at work".to_owned(),
-            (_, true) => format!("{count} 个助手在工作"),
-            (_, false) => format!("{count} helpers are at work"),
+        let working: Vec<&Helper> = all.iter().filter(|it| it.way == Way::Works).collect();
+        let done_cnt = all.iter().filter(|it| it.way == Way::Done).count();
+        let failed_cnt = all.iter().filter(|it| it.way == Way::Failed).count();
+        let total = all.len();
+        // When no helper is actively running, only show the fleet strip if 2+ helpers ran.
+        if working.is_empty() && total < 2 {
+            return None;
+        }
+        let focus = working.first().copied().or_else(|| all.last())?;
+        let fleet_lbl = if !working.is_empty() {
+            if self.chinese {
+                format!(
+                    "子代理编队 · {done_cnt}/{total} 完成 · {} 运行中",
+                    working.len()
+                )
+            } else {
+                format!(
+                    "Subagent Fleet · {done_cnt}/{total} done · {} running",
+                    working.len()
+                )
+            }
+        } else if failed_cnt > 0 {
+            if self.chinese {
+                format!("子代理编队 · {done_cnt}/{total} 完成 · {failed_cnt} 失败")
+            } else {
+                format!("Subagent Fleet · {done_cnt}/{total} done · {failed_cnt} failed")
+            }
+        } else if self.chinese {
+            format!("子代理编队 · {done_cnt}/{total} 全部完成")
+        } else {
+            format!("Subagent Fleet · {done_cnt}/{total} completed")
         };
-        let (own, id) = (chat.id.clone(), first.id.clone());
+        let (own, id) = (chat.id.clone(), focus.id.clone());
+        let lead = if !working.is_empty() {
+            spinner(12.0)
+        } else if failed_cnt > 0 {
+            icon("exclamationmark.triangle.fill", 12.0, theme.destructive)
+        } else {
+            icon("checkmark.circle.fill", 12.0, theme.success)
+        };
         let line = row([
-            spinner(12.0),
-            words(told, 12.5, theme.foreground).medium(),
-            words(&first.title, 12.5, theme.muted_foreground).grow(),
+            lead,
+            words(fleet_lbl, 12.0, theme.foreground).medium(),
+            words(&focus.title, 12.0, theme.muted_foreground)
+                .shrink()
+                .grow(),
             icon("chevron.up", 10.0, theme.muted_foreground),
         ]);
         let look = on(move |desk: &mut Self| desk.look_at_helper(&own, &id));
@@ -84,10 +119,14 @@ impl Desk {
             line.key("helpers at work")
                 .name("helpers at work")
                 .gap(8.0)
-                .height(32.0)
+                .height(30.0)
                 .pad_x(12.0)
-                .radius(14.0)
-                .border(theme.border)
+                .radius(12.0)
+                .border(if !working.is_empty() {
+                    theme.primary.alpha(0.35)
+                } else {
+                    theme.border
+                })
                 .background(theme.card)
                 .hover(theme.accent.alpha(0.5))
                 .on_click(look),

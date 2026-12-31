@@ -5,11 +5,12 @@ use gugugaga_kit::element::*;
 use gugugaga_kit::menu::Item;
 use gugugaga_kit::thumb::Thumb;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
 use super::drafts::Draft;
+use super::extras::{MentionTab, SchedulePreset};
 use super::journal::message;
 use super::page::ChatLook;
 use super::quotes::{with_quotes, Quote};
@@ -72,6 +73,10 @@ impl Picture {
             path: path.to_owned(),
             thumb: Thumb::open(path, 56.0),
         }
+    }
+
+    pub(super) fn of_path(path: &str) -> Self {
+        Self::of(path)
     }
 }
 
@@ -711,12 +716,15 @@ impl Desk {
         let agent = chat.agent.as_str();
         match asked.offer {
             Offers::Files => {
-                let paths = chat.files.1.best(q, 24);
-                let items: Vec<Offered> = paths
-                    .into_iter()
-                    .map(|path| {
+                let mut items: Vec<Offered> = Vec::new();
+                let tab = chat.mention_tab;
+                let ql = q.to_lowercase();
+                if matches!(tab, MentionTab::All | MentionTab::Files) {
+                    let cap = if tab == MentionTab::All { 14 } else { 24 };
+                    let paths = chat.files.1.best(q, cap);
+                    for path in paths {
                         let (folder, name) = path.rsplit_once('/').unwrap_or(("", &path));
-                        Offered {
+                        items.push(Offered {
                             group: OfferGroup::File,
                             title: name.to_owned(),
                             hint: String::new(),
@@ -726,10 +734,75 @@ impl Desk {
                             sign: None,
                             becomes: format!("@{path} "),
                             rank: 0,
+                        });
+                    }
+                }
+                if matches!(tab, MentionTab::All | MentionTab::Sessions) {
+                    let cap = if tab == MentionTab::All { 5 } else { 15 };
+                    let mut added = 0usize;
+                    let mut seen_cids: HashSet<String> = HashSet::new();
+                    let cur_ws = self
+                        .chat_home(&chat.id)
+                        .map(|h| h.workspace)
+                        .filter(|w| !w.is_empty());
+                    let mut push_chat = |cid: &str, title: String| -> bool {
+                        if added >= cap {
+                            return true;
                         }
-                    })
-                    .collect();
-                (!items.is_empty()).then_some((asked, items))
+                        if cid == chat.id || !seen_cids.insert(cid.to_owned()) {
+                            return false;
+                        }
+                        if !ql.is_empty() && !title.to_lowercase().contains(&ql) {
+                            return false;
+                        }
+                        let short: String = title.chars().take(42).collect();
+                        let tok = if self.chinese {
+                            format!("[参考会话: {short} (id: {cid})] ")
+                        } else {
+                            format!("[Ref chat: {short} (id: {cid})] ")
+                        };
+                        items.push(Offered {
+                            group: OfferGroup::File,
+                            title: short,
+                            hint: String::new(),
+                            about: self
+                                .say("会话上下文引用", "Reference conversation")
+                                .to_owned(),
+                            badge: Some(self.say("会话", "Chat").to_owned()),
+                            extra: None,
+                            sign: Some("bubble.left.and.bubble.right"),
+                            becomes: tok,
+                            rank: 1,
+                        });
+                        added += 1;
+                        added >= cap
+                    };
+                    let mut full = false;
+                    for g in self.listed_global_chats() {
+                        if g.has_messages && push_chat(&g.id, g.display_title(self.chinese)) {
+                            full = true;
+                            break;
+                        }
+                    }
+                    if !full {
+                        for (sid, (ws, _, _)) in &self.chat_of {
+                            if cur_ws.as_deref().is_some_and(|w| ws != w) {
+                                continue;
+                            }
+                            if let Some(name) =
+                                self.chat_names.get(sid).filter(|s| !s.trim().is_empty())
+                            {
+                                if push_chat(sid, name.clone()) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches!(tab, MentionTab::All | MentionTab::Todos) {
+                    let _ = &ql;
+                }
+                Some((asked, items))
             }
             Offers::Skills => {
                 // Codex `$` skills only (matched by name, not description).
@@ -850,6 +923,16 @@ impl Desk {
                     .into(),
                     self.say("[验收命令]", "[verify command]").into(),
                     None,
+                ));
+                builtin.push((
+                    "btw".into(),
+                    self.say(
+                        "不打断当前对话的旁路快速提问",
+                        "Ask a quick non-interrupting side question",
+                    )
+                    .into(),
+                    self.say("<问题>", "<question>").into(),
+                    Some("side"),
                 ));
 
                 let reserved = [
@@ -1445,13 +1528,16 @@ impl Desk {
                 .to_owned();
             return self.tell(msg, None);
         }
-        if chat.writing.is_empty() {
+        let code_draft = chat.code_block.code.trim().to_owned();
+        if chat.writing.is_empty() && code_draft.is_empty() {
             if delivery == SendDelivery::Alternate {
                 self.send_first_queued(id);
             }
             return;
         }
         let mut text = chat.writing.text.trim().to_owned();
+        let pinned_skills = chat.pinned_skills.clone();
+        let code_lang = chat.code_block.language.trim().to_owned();
         let pictures = chat.writing.paths();
         let pasted_texts = chat.writing.pasted_texts.clone();
         let quotes = chat.writing.quotes.clone();
@@ -1555,6 +1641,11 @@ impl Desk {
                         });
                     return;
                 }
+                "btw" | "side" => {
+                    self.write_in(id, Writing::clear);
+                    self.send_btw(id, &rest);
+                    return;
+                }
                 "goal" if !multiline => {
                     self.write_in(id, Writing::clear);
                     let arg = rest.trim();
@@ -1605,8 +1696,30 @@ impl Desk {
             }
         }
 
-        // Append `@path` tokens for long pasted texts.
-        let mut full_text = text.clone();
+        // Prepend pinned skills and append dedicated code-block drawer content if present.
+        let mut full_text = String::new();
+        if !pinned_skills.is_empty() {
+            let prefix = if agent == "codex" { "$" } else { "/" };
+            let tags: Vec<String> = pinned_skills
+                .iter()
+                .map(|s| format!("{prefix}{s}"))
+                .collect();
+            full_text.push_str(&tags.join(" "));
+            if !text.is_empty() {
+                full_text.push(' ');
+            }
+        }
+        full_text.push_str(&text);
+        if !code_draft.is_empty() {
+            if !full_text.is_empty() {
+                full_text.push_str("\n\n");
+            }
+            full_text.push_str(&format!("```{code_lang}\n{code_draft}\n```"));
+            if let Some(c) = self.chats.get_mut(id) {
+                c.code_block.code.clear();
+                c.code_block.open = false;
+            }
+        }
         if !pasted_texts.is_empty() {
             let tokens: Vec<String> = pasted_texts.iter().map(|p| format_at_path(p)).collect();
             if !full_text.is_empty() {
@@ -1738,7 +1851,7 @@ impl Desk {
             });
     }
 
-    pub(super) fn stop_chat(&mut self, id: &str) {
+    pub(in crate::desk) fn stop_chat(&mut self, id: &str) {
         let turn = self.chats.get(id).and_then(|it| {
             let book = it.book.borrow();
             book.journal.running().map(|it| it.id.clone())
@@ -1865,6 +1978,72 @@ impl Desk {
         text.key = Some(Rc::new(move |key| chat_key(&own, key, state)));
 
         let mut parts: Vec<Element> = Vec::new();
+        // Top-edge draggable resize handle (double-click resets to auto height).
+        let cid_drag = id();
+        let cid_reset = id();
+        let cur_h = chat.composer_height.unwrap_or(56.0);
+        let resize_handle = row([row([]).size(32.0, 3.0).radius(2.0).background(theme.border)])
+            .name("composer resize handle")
+            .hint(self.say(
+                "上下拖动调整输入框高度（双击恢复自动高度）",
+                "Drag vertically to resize composer (double-click to reset height)",
+            ))
+            .justify(Align::Center)
+            .height(8.0)
+            .cursor(Cursor::ResizeRows)
+            .on_drag(hears(move |desk: &mut Self, drag: Drag| {
+                if let Some(c) = desk.chats.get_mut(&cid_drag) {
+                    let from = *c.composer_drag_from.get_or_insert(cur_h);
+                    // Dragging upward (negative y) increases composer height.
+                    c.composer_height = Some((from - drag.y).clamp(44.0, 420.0));
+                    if drag.ended {
+                        c.composer_drag_from = None;
+                    }
+                }
+            }))
+            .on_click(hears(move |desk: &mut Self, click: Click| {
+                if click.count >= 2 {
+                    if let Some(c) = desk.chats.get_mut(&cid_reset) {
+                        c.composer_height = None;
+                        c.composer_drag_from = None;
+                    }
+                }
+            }));
+        parts.push(resize_handle);
+
+        // Pinned skills strip (auto-prepended to messages until unpinned).
+        if !chat.pinned_skills.is_empty() {
+            let prefix = if chat.agent == "codex" { "$" } else { "/" };
+            let chips: Vec<Element> = chat
+                .pinned_skills
+                .iter()
+                .map(|sk| {
+                    let (cid_rm, sk_rm) = (id(), sk.clone());
+                    row([
+                        icon("pin.fill", 10.0, theme.primary),
+                        words(format!("{prefix}{sk}"), 11.5, theme.primary)
+                            .mono()
+                            .medium(),
+                        symbol(
+                            theme,
+                            "xmark",
+                            self.say("取消常驻技能", "Unpin skill"),
+                            on(move |desk| desk.toggle_pin_skill(&cid_rm, &sk_rm)),
+                        )
+                        .size(16.0, 16.0),
+                    ])
+                    .name(format!("pinned skill {sk}"))
+                    .gap(4.0)
+                    .height(22.0)
+                    .pad(0.0, 3.0, 0.0, 7.0)
+                    .radius(6.0)
+                    .border(theme.primary.alpha(0.35))
+                    .background(theme.primary.alpha(0.10))
+                })
+                .collect();
+            parts.push(row(chips).gap(5.0).wrap().pad(0.0, 0.0, 4.0, 0.0));
+        }
+
         if let Some(target) = &chat.reply_to {
             let who = if target.is_user {
                 self.say("正在回复你的消息", "Replying to your message")
@@ -1907,6 +2086,7 @@ impl Desk {
             let mut chips = Vec::new();
             for p in &writing.pasted_texts {
                 let p_open = p.clone();
+                let (own_restore, p_restore) = (id(), p.clone());
                 let (own_rm, p_rm) = (id(), p.clone());
                 chips.push(
                     row([
@@ -1917,6 +2097,15 @@ impl Desk {
                             theme.foreground,
                         )
                         .medium(),
+                        symbol(
+                            theme,
+                            "arrow.uturn.down",
+                            self.say("转回正文", "Restore as text"),
+                            on(move |desk| {
+                                desk.restore_pasted_text_to_composer(&own_restore, &p_restore)
+                            }),
+                        )
+                        .size(16.0, 16.0),
                         symbol(
                             theme,
                             "xmark",
@@ -1961,11 +2150,265 @@ impl Desk {
             parts.push(row(chips).gap(6.0).wrap().pad(0.0, 0.0, 6.0, 0.0));
         }
         if !writing.pictures.is_empty() {
+            let total_img_bytes: u64 = writing
+                .pictures
+                .iter()
+                .map(|p| std::fs::metadata(&p.path).map(|m| m.len()).unwrap_or(0))
+                .sum();
+            if total_img_bytes > 3 * 1024 * 1024 {
+                let cid_sh = id();
+                let mb = total_img_bytes as f64 / 1_048_576.0;
+                parts.push(
+                    row([
+                        icon("photo.badge.arrow.down", 12.0, theme.warning),
+                        words(
+                            if self.chinese {
+                                format!("图片总计 {mb:.1} MB，可能超出部分模型上限")
+                            } else {
+                                format!("Images total {mb:.1} MB — may exceed model limits")
+                            },
+                            11.5,
+                            theme.foreground,
+                        )
+                        .grow(),
+                        button(
+                            theme,
+                            self.say("一键压缩（保留原图）", "Auto-Shrink (Keep Originals)"),
+                            Kind::Secondary,
+                            on(move |desk| desk.shrink_chat_images(&cid_sh)),
+                        )
+                        .height(22.0),
+                    ])
+                    .name("image shrink banner")
+                    .gap(6.0)
+                    .pad(5.0, 8.0, 5.0, 8.0)
+                    .radius(8.0)
+                    .background(theme.warning.alpha(0.12)),
+                );
+            } else if let Some((from_b, to_b)) = chat.image_shrink_report {
+                parts.push(
+                    row([
+                        icon("checkmark.circle.fill", 11.5, theme.success),
+                        words(
+                            if self.chinese {
+                                format!(
+                                    "已压缩至 {:.2} MB（原 {:.2} MB）",
+                                    to_b as f64 / 1_048_576.0,
+                                    from_b as f64 / 1_048_576.0
+                                )
+                            } else {
+                                format!(
+                                    "Shrunk to {:.2} MB (from {:.2} MB)",
+                                    to_b as f64 / 1_048_576.0,
+                                    from_b as f64 / 1_048_576.0
+                                )
+                            },
+                            11.0,
+                            theme.muted_foreground,
+                        ),
+                    ])
+                    .gap(5.0)
+                    .pad(0.0, 0.0, 4.0, 0.0),
+                );
+            }
             let shown = writing.pictures.iter().map(|it| self.attached(chat, it));
             parts.push(row(shown).gap(8.0).wrap().pad(0.0, 0.0, 8.0, 0.0));
         }
         let text = field(text).name("composer").key("composer");
-        parts.push(text.min_height(40.0).max_height(220.0));
+        let text_el = if let Some(h) = chat.composer_height {
+            text.height(h)
+        } else {
+            text.min_height(40.0).max_height(220.0)
+        };
+        parts.push(text_el);
+
+        // Dedicated monospace Code Block composer drawer.
+        if chat.code_block.open {
+            let langs = ["rust", "ts", "python", "sql", "bash", "json", "text"];
+            let mut lang_chips: Vec<Element> = langs
+                .iter()
+                .map(|lang| {
+                    let active = chat.code_block.language.eq_ignore_ascii_case(lang);
+                    let cid_l = id();
+                    let l_val = (*lang).to_owned();
+                    row([words(
+                        *lang,
+                        10.5,
+                        if active {
+                            theme.primary_foreground
+                        } else {
+                            theme.muted_foreground
+                        },
+                    )
+                    .mono()
+                    .medium()])
+                    .height(20.0)
+                    .pad_x(6.0)
+                    .radius(5.0)
+                    .background(if active {
+                        theme.primary
+                    } else {
+                        theme.muted.alpha(0.6)
+                    })
+                    .hover(if active { theme.primary } else { theme.accent })
+                    .on_click(on(move |desk| {
+                        if let Some(c) = desk.chats.get_mut(&cid_l) {
+                            c.code_block.language = l_val.clone();
+                        }
+                    }))
+                })
+                .collect();
+            let line_count = chat.code_block.code.lines().count().max(1);
+            let lines_lbl = if self.chinese {
+                format!("{line_count} 行")
+            } else {
+                format!("{line_count} lines")
+            };
+            let cid_ins = id();
+            let cid_cls = id();
+            lang_chips.push(space());
+            lang_chips.push(words(lines_lbl, 10.5, theme.muted_foreground).mono());
+            lang_chips.push(
+                button(
+                    theme,
+                    self.say("插入正文", "Insert"),
+                    Kind::Quiet,
+                    on(move |desk| desk.insert_code_block_to_composer(&cid_ins)),
+                )
+                .height(20.0),
+            );
+            lang_chips.push(
+                symbol(
+                    theme,
+                    "xmark",
+                    self.say("收起代码块", "Close code block"),
+                    on(move |desk| desk.toggle_code_block_composer(&cid_cls)),
+                )
+                .size(18.0, 18.0),
+            );
+            let cid_code = id();
+            let cid_tab = id();
+            let mut code_f = typed(
+                theme,
+                &chat.code_block.code,
+                self.say(
+                    "输入或粘贴代码（Tab 缩进 2 空格，发送时自动包裹为代码块）…",
+                    "Write or paste code (Tab inserts 2 spaces, auto-fenced on send)…",
+                ),
+            );
+            code_f.multiline = true;
+            code_f.size = look.code_size;
+            code_f.changed = Some(hears(move |desk: &mut Self, txt| {
+                if let Some(c) = desk.chats.get_mut(&cid_code) {
+                    c.code_block.code = txt;
+                }
+            }));
+            code_f.key = Some(Rc::new(move |key| match key {
+                Key::Tab => {
+                    let cid = cid_tab.clone();
+                    crate::desk::enter(move |desk| {
+                        if let Some(c) = desk.chats.get_mut(&cid) {
+                            c.code_block.code.push_str("  ");
+                        }
+                    });
+                    true
+                }
+                _ => false,
+            }));
+            parts.push(
+                column([
+                    row(lang_chips).gap(4.0).wrap(),
+                    boxed(
+                        theme,
+                        field(code_f)
+                            .name("code block drawer")
+                            .min_height(64.0)
+                            .max_height(180.0),
+                    ),
+                ])
+                .name("code block composer")
+                .gap(6.0)
+                .pad(7.0, 8.0, 7.0, 8.0)
+                .radius(10.0)
+                .border(theme.border)
+                .background(theme.muted.alpha(0.35)),
+            );
+        }
+
+        // Inline automation schedule creation bar.
+        if chat.schedule.open {
+            let mut sched_row: Vec<Element> = vec![
+                icon("clock.arrow.2.circlepath", 12.0, theme.primary),
+                words(self.say("定时周期", "Schedule"), 11.5, theme.foreground).medium(),
+            ];
+            for preset in SchedulePreset::ALL {
+                let active = chat.schedule.preset == preset;
+                let cid_p = id();
+                sched_row.push(
+                    row([words(
+                        preset.label(self.chinese),
+                        11.0,
+                        if active {
+                            theme.primary_foreground
+                        } else {
+                            theme.muted_foreground
+                        },
+                    )
+                    .medium()])
+                    .height(22.0)
+                    .pad_x(7.0)
+                    .radius(6.0)
+                    .background(if active {
+                        theme.primary
+                    } else {
+                        theme.muted.alpha(0.6)
+                    })
+                    .hover(if active { theme.primary } else { theme.accent })
+                    .on_click(on(move |desk| {
+                        if let Some(c) = desk.chats.get_mut(&cid_p) {
+                            c.schedule.preset = preset;
+                        }
+                    })),
+                );
+            }
+            sched_row.push(space());
+            let cid_go = id();
+            let cid_x = id();
+            sched_row.push(
+                button(
+                    theme,
+                    if chat.schedule.saving {
+                        self.say("创建中…", "Creating…")
+                    } else {
+                        self.say("创建自动化", "Create Automation")
+                    },
+                    Kind::Primary,
+                    on(move |desk| desk.submit_inline_schedule(&cid_go)),
+                )
+                .name("create inline schedule")
+                .height(24.0),
+            );
+            sched_row.push(
+                symbol(
+                    theme,
+                    "xmark",
+                    self.say("取消定时", "Close schedule bar"),
+                    on(move |desk| desk.toggle_inline_schedule(&cid_x)),
+                )
+                .size(18.0, 18.0),
+            );
+            parts.push(
+                row(sched_row)
+                    .name("inline schedule bar")
+                    .gap(6.0)
+                    .wrap()
+                    .pad(6.0, 8.0, 6.0, 8.0)
+                    .radius(10.0)
+                    .border(theme.primary.alpha(0.35))
+                    .background(theme.primary.alpha(0.08)),
+            );
+        }
+
         parts.push(self.composer_foot(chat));
         let own = id();
         let box_el = column(parts)
@@ -2695,23 +3138,20 @@ impl Desk {
     }
 
     fn composer_plus_menu(&self, chat_id: &str) -> Vec<Item> {
-        let is_plan = self
-            .chats
-            .get(chat_id)
-            .is_some_and(|c| c.options["current"]["interactionMode"] == "plan");
-        let (c_attach, c_at, c_slash, c_plan, c_goal) = (
+        let (c_attach, c_at, c_slash, c_sched, c_goal) = (
             chat_id.to_owned(),
             chat_id.to_owned(),
             chat_id.to_owned(),
             chat_id.to_owned(),
             chat_id.to_owned(),
         );
+        let sched_open = self.chats.get(chat_id).is_some_and(|c| c.schedule.open);
         let goal_active = self
             .chats
             .get(chat_id)
             .and_then(|c| c.goal.as_ref())
             .is_some_and(|g| g["enabled"] == true);
-        let mut items: Vec<Item> = vec![
+        vec![
             item(
                 self.say("添加图片或文件…", "Add Pictures or Files…"),
                 move |desk| desk.pick_files(&c_attach),
@@ -2719,7 +3159,7 @@ impl Desk {
             .symbol("paperclip")
             .into(),
             item(
-                self.say("引用文件 (@)", "Mention File (@)"),
+                self.say("引用文件/会话/待办 (@)", "Mention File / Chat / Todo (@)"),
                 move |desk| desk.trigger_composer_token(&c_at, "@"),
             )
             .symbol("at")
@@ -2731,13 +3171,12 @@ impl Desk {
             .symbol("slash.circle")
             .into(),
             Item::Line,
-            item(self.say("计划模式", "Plan Mode"), move |desk| {
-                let next = if is_plan { "default" } else { "plan" };
-                desk.set_chat_option(&c_plan, "interactionMode", next);
-                desk.tree.focus("composer");
-            })
-            .symbol("map")
-            .checked(is_plan)
+            item(
+                self.say("设为定时自动化任务", "Schedule as Automation"),
+                move |desk| desk.toggle_inline_schedule(&c_sched),
+            )
+            .symbol("clock.arrow.2.circlepath")
+            .checked(sched_open)
             .into(),
             item(
                 self.say("目标自动验收续跑 (/goal)…", "Goal Auto-Verify (/goal)…"),
@@ -2746,66 +3185,7 @@ impl Desk {
             .symbol("target")
             .checked(goal_active)
             .into(),
-        ];
-
-        // Collect up to 5 recent conversations to reference via `[参考会话: <title> (id: <id>)]`.
-        let mut refs: Vec<(String, String)> = Vec::new();
-        for g in self.listed_global_chats() {
-            if g.id != chat_id && g.has_messages {
-                refs.push((g.id.clone(), g.display_title(self.chinese)));
-                if refs.len() >= 5 {
-                    break;
-                }
-            }
-        }
-        if refs.len() < 5 {
-            let cur_ws = self
-                .chat_home(chat_id)
-                .map(|h| h.workspace)
-                .filter(|w| !w.is_empty());
-            for (sid, (ws, _, _)) in &self.chat_of {
-                if sid == chat_id
-                    || refs.iter().any(|(r, _)| r == sid)
-                    || cur_ws.as_deref().is_some_and(|w| ws != w)
-                {
-                    continue;
-                }
-                if let Some(name) = self.chat_names.get(sid).filter(|s| !s.trim().is_empty()) {
-                    refs.push((sid.clone(), name.clone()));
-                    if refs.len() >= 5 {
-                        break;
-                    }
-                }
-            }
-        }
-        if !refs.is_empty() {
-            let sub: Vec<Item> = refs
-                .into_iter()
-                .map(|(sid, title)| {
-                    let cid = chat_id.to_owned();
-                    let short: String = title.chars().take(42).collect();
-                    let token = if self.chinese {
-                        format!("[参考会话: {short} (id: {sid})]")
-                    } else {
-                        format!("[Ref chat: {short} (id: {sid})]")
-                    };
-                    item(short, move |desk| {
-                        desk.insert_in_chat(&cid, &token);
-                        desk.tree.focus("composer");
-                    })
-                    .symbol("bubble.left.and.bubble.right")
-                    .into()
-                })
-                .collect();
-            items.push(Item::Line);
-            items.push(Item::Group {
-                title: self
-                    .say("引用最近会话", "Reference Recent Session")
-                    .to_owned(),
-                items: sub,
-            });
-        }
-        items
+        ]
     }
 
     fn composer_foot(&self, chat: &Chat) -> Element {
@@ -2864,11 +3244,35 @@ impl Desk {
             .on_click(on(move |desk| desk.toggle_plan_mode(&own_plan)))
         };
         parts.push(plan_chip);
+        // Quick Code Block toggle icon button (`</>`)
+        let cid_code_btn = id();
+        let code_on = chat.code_block.open;
+        parts.push(
+            row([icon(
+                "chevron.left.forwardslash.chevron.right",
+                12.0,
+                if code_on {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                },
+            )])
+            .name("code block toggle")
+            .hint(self.say("代码块编辑器", "Toggle Code Block editor"))
+            .justify(Align::Center)
+            .size(26.0, 26.0)
+            .radius(6.0)
+            .background_if(code_on, theme.primary.alpha(0.16))
+            .hover(theme.accent)
+            .on_click(on(move |desk| {
+                desk.toggle_code_block_composer(&cid_code_btn)
+            })),
+        );
         parts.push(space());
         parts.push(self.model_pill(chat));
         parts.extend(self.effort_pill(chat));
         parts.extend(self.context_ring(chat));
-        let empty = chat.writing.is_empty();
+        let empty = chat.writing.is_empty() && chat.code_block.code.trim().is_empty();
         let round = |sign: &str, hint: &str, back, front, act| {
             row([icon(sign, 14.0, front).semibold()])
                 .name(hint)
@@ -3355,12 +3759,20 @@ impl Desk {
             },
             16.0,
         );
+        let cid_ctx = chat.id.clone();
         Some(
             row([shown])
                 .name("context")
-                .hint(hint)
+                .hint(format!(
+                    "{hint} · {}",
+                    self.say("点击查看用量明细", "Click for breakdown")
+                ))
                 .justify(Align::Center)
-                .size(26.0, 26.0),
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .background_if(chat.context_open, theme.accent.alpha(0.75))
+                .hover(theme.accent.alpha(0.6))
+                .on_click(on(move |desk| desk.toggle_context_breakdown(&cid_ctx))),
         )
     }
 
@@ -3400,6 +3812,36 @@ impl Desk {
                         .background(theme.muted),
                 );
             }
+            if offer.group == OfferGroup::Skill {
+                let raw_name = offer.title.trim_start_matches(['/', '$']).to_owned();
+                let pinned = chat
+                    .pinned_skills
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&raw_name));
+                let cid_pin = chat.id.clone();
+                top.push(
+                    row([icon(
+                        if pinned { "pin.fill" } else { "pin" },
+                        10.5,
+                        if pinned {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        },
+                    )])
+                    .name(format!("pin skill {raw_name}"))
+                    .hint(if pinned {
+                        self.say("取消常驻技能", "Unpin skill")
+                    } else {
+                        self.say("常驻到输入框顶部", "Pin skill to composer")
+                    })
+                    .justify(Align::Center)
+                    .size(20.0, 20.0)
+                    .radius(4.0)
+                    .hover(theme.accent)
+                    .on_click(on(move |desk| desk.toggle_pin_skill(&cid_pin, &raw_name))),
+                );
+            }
             let mut col = vec![row(top).gap(6.0)];
             if !offer.about.is_empty() {
                 col.push(
@@ -3427,8 +3869,55 @@ impl Desk {
 
         match asked.offer {
             Offers::Files => {
-                for (idx, offer) in offered.iter().enumerate() {
-                    content.push(make_row(idx, offer));
+                // Multi-category `@` mention tabs (`全部 | 文件 | 会话 | 待办`).
+                let tab_btns: Vec<Element> = MentionTab::ALL
+                    .iter()
+                    .map(|tab| {
+                        let active = chat.mention_tab == *tab;
+                        let cid_t = chat.id.clone();
+                        let t_val = *tab;
+                        row([words(
+                            tab.label(self.chinese),
+                            11.0,
+                            if active {
+                                theme.primary_foreground
+                            } else {
+                                theme.muted_foreground
+                            },
+                        )
+                        .medium()])
+                        .name(format!("mention tab {:?}", tab))
+                        .height(22.0)
+                        .pad_x(8.0)
+                        .radius(6.0)
+                        .background(if active {
+                            theme.primary
+                        } else {
+                            theme.muted.alpha(0.55)
+                        })
+                        .hover(if active { theme.primary } else { theme.accent })
+                        .on_click(on(move |desk| {
+                            if let Some(c) = desk.chats.get_mut(&cid_t) {
+                                c.mention_tab = t_val;
+                                c.writing.at = 0;
+                            }
+                        }))
+                    })
+                    .collect();
+                content.push(row(tab_btns).gap(4.0).pad(2.0, 6.0, 6.0, 6.0));
+                if offered.is_empty() {
+                    content.push(
+                        words(
+                            self.say("当前分类下没有匹配项", "No matches in this category"),
+                            11.5,
+                            theme.muted_foreground,
+                        )
+                        .pad(6.0, 10.0, 8.0, 10.0),
+                    );
+                } else {
+                    for (idx, offer) in offered.iter().enumerate() {
+                        content.push(make_row(idx, offer));
+                    }
                 }
             }
             Offers::Commands { .. } | Offers::Skills => {

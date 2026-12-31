@@ -3,11 +3,15 @@
 
 mod asks;
 mod composer;
+pub(super) mod distribute;
 mod drafts;
+pub(super) mod export;
+pub(super) mod extras;
 pub(super) mod global;
-mod helpers;
+pub(super) mod helpers;
 pub(super) mod journal;
 pub(in crate::desk) mod models;
+pub(super) mod overview;
 pub(super) mod page;
 pub(super) mod quotes;
 pub(super) mod rail;
@@ -20,6 +24,7 @@ pub mod tools;
 
 pub(super) use composer::{effort_name, PastedPreview};
 pub(super) use drafts::Drafts;
+pub(super) use extras::ForkPromptModal;
 pub(super) use global::GlobalChat;
 use gugugaga_kit::element::*;
 use gugugaga_kit::list::{Landing, List, Place, RowHeight, Scrolled, END};
@@ -93,6 +98,8 @@ struct Queued {
     id: String,
     text: String,
     pictures: Vec<String>,
+    locked_model: Option<String>,
+    locked_effort: Option<String>,
 }
 
 pub struct Chat {
@@ -113,7 +120,7 @@ pub struct Chat {
     pub(super) goal: Option<Value>,
     /// What it is followed by, while it is in sight.
     stream: Option<String>,
-    book: Rc<RefCell<Book>>,
+    pub(in crate::desk) book: Rc<RefCell<Book>>,
     /// Its newest page has come, or never will.
     known: bool,
     /// When it was asked for that.
@@ -175,6 +182,41 @@ pub struct Chat {
     queue_expanded: bool,
     queue_open_rows: HashSet<String>,
     editing_queued: Option<(String, String, Vec<String>)>,
+    /// `/btw` non-interrupting side-question cards floating above the composer.
+    pub(super) btw: Vec<extras::BtwEntry>,
+    /// Per-turn user rating (`1` = thumbs up, `-1` = thumbs down).
+    pub(super) turn_ratings: HashMap<String, i8>,
+    /// Per-turn inline side comments (`chatComment`) with handoff to agent.
+    pub(super) turn_comments: HashMap<String, Vec<extras::TurnComment>>,
+    pub(super) open_comment_turn: Option<String>,
+    pub(super) comment_draft: String,
+    /// Pinned skills auto-prepended to subsequent messages in this chat.
+    pub(super) pinned_skills: Vec<String>,
+    /// Optional user-resized composer height (px); `None` = auto-fit.
+    pub(super) composer_height: Option<f64>,
+    pub(super) composer_drag_from: Option<f64>,
+    /// Dedicated monospace code-block editing drawer inside the composer.
+    pub(super) code_block: extras::CodeBlockDraft,
+    /// Inline automation schedule bar inside the composer.
+    pub(super) schedule: extras::ScheduleDraft,
+    /// Whether the clickable Context Usage Breakdown popover is currently open.
+    pub(super) context_open: bool,
+    /// Active category tab inside the `@` mention popover.
+    pub(super) mention_tab: extras::MentionTab,
+    /// Draft text for adding a new task inline inside the Task Board.
+    pub(super) task_draft: String,
+    /// Compaction summary note IDs expanded by the user.
+    pub(super) expanded_compactions: HashSet<String>,
+    /// 4-facet Conversation Overview popover state.
+    pub(super) overview_open: bool,
+    pub(super) overview_tab: overview::OverviewTab,
+    /// Expanded file paths inside the Overview -> Products edit-history accordion.
+    pub(super) expanded_overview_files: HashSet<String>,
+    /// Cached live egress diagnostic probe result (`net:diagnoseEgress`).
+    pub(super) egress_probe: Option<Value>,
+    pub(super) egress_probing: bool,
+    /// Last multi-image auto-shrink savings report `(from_bytes, to_bytes)`.
+    pub(super) image_shrink_report: Option<(u64, u64)>,
 }
 
 /// A matched occurrence inside a conversation: `(item_id, block_part, occurrence_index)`.
@@ -232,6 +274,26 @@ impl Chat {
             queue_expanded: false,
             queue_open_rows: HashSet::new(),
             editing_queued: None,
+            btw: Vec::new(),
+            turn_ratings: HashMap::new(),
+            turn_comments: HashMap::new(),
+            open_comment_turn: None,
+            comment_draft: String::new(),
+            pinned_skills: Vec::new(),
+            composer_height: None,
+            composer_drag_from: None,
+            code_block: extras::CodeBlockDraft::default(),
+            schedule: extras::ScheduleDraft::default(),
+            context_open: false,
+            mention_tab: extras::MentionTab::All,
+            task_draft: String::new(),
+            expanded_compactions: HashSet::new(),
+            overview_open: false,
+            overview_tab: overview::OverviewTab::Turns,
+            expanded_overview_files: HashSet::new(),
+            egress_probe: None,
+            egress_probing: false,
+            image_shrink_report: None,
         }
     }
 
@@ -241,6 +303,10 @@ impl Chat {
 
     pub(super) fn is_working(&self) -> bool {
         self.working
+    }
+
+    pub(in crate::desk) fn waiting_ids(&self) -> &[String] {
+        &self.waiting
     }
 
     pub(super) fn is_writing_focused(&self) -> bool {
@@ -271,7 +337,7 @@ impl Chat {
         self.at_end = true;
     }
 
-    fn is_empty(&self) -> bool {
+    pub(in crate::desk) fn is_empty(&self) -> bool {
         self.book.borrow().journal.items.is_empty()
     }
 
@@ -484,7 +550,38 @@ impl Desk {
         }
         let mut displaced_edit: Option<(String, Vec<String>)> = None;
         if let Some(queue) = piece["queuedMessages"].as_array() {
-            chat.queue = queue.iter().map(read_queued).collect();
+            let cur_m = chat.options["current"]["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let cur_e = chat.options["current"]["effort"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let prev: HashMap<String, (Option<String>, Option<String>)> = chat
+                .queue
+                .iter()
+                .map(|q| {
+                    (
+                        q.id.clone(),
+                        (q.locked_model.clone(), q.locked_effort.clone()),
+                    )
+                })
+                .collect();
+            chat.queue = queue
+                .iter()
+                .map(|v| {
+                    let mut q = read_queued(v);
+                    if let Some((pm, pe)) = prev.get(&q.id) {
+                        q.locked_model = pm.clone();
+                        q.locked_effort = pe.clone();
+                    } else {
+                        q.locked_model = q.locked_model.or_else(|| cur_m.clone());
+                        q.locked_effort = q.locked_effort.or_else(|| cur_e.clone());
+                    }
+                    q
+                })
+                .collect();
             if chat.queue.is_empty() {
                 chat.queue_folded = false;
                 chat.queue_expanded = false;
@@ -530,6 +627,8 @@ impl Desk {
                 .to_owned();
             self.tell(msg, None);
         }
+        self.ensure_chat_diagrams(id);
+        self.record_chat_changelog(id);
         self.look_again(id);
     }
 
@@ -1770,6 +1869,27 @@ impl Desk {
             )
             .height(22.0),
         ];
+        if matches!(status, "circuit_broken" | "max_rounds" | "error") {
+            let obj_up = g["objective"].as_str().unwrap_or_default().to_owned();
+            let cmd_up = cmd.to_owned();
+            let title_up = self
+                .chat_names
+                .get(&chat.id)
+                .cloned()
+                .unwrap_or_else(|| self.say("升级目标空间", "Escalated Goal Room").to_owned());
+            head.push(
+                button(
+                    theme,
+                    self.say("升级为编排目标空间", "Escalate to Goal Room"),
+                    Kind::Primary,
+                    on(move |desk| {
+                        desk.escalate_chat_goal_to_room(&title_up, &obj_up, &cmd_up);
+                    }),
+                )
+                .name("escalate goal to room")
+                .height(22.0),
+            );
+        }
         if running {
             head.push(
                 button(
@@ -2396,6 +2516,8 @@ impl Desk {
         let mut dock = Vec::new();
         dock.extend(self.tasks_card(chat));
         dock.extend(self.helpers_line(chat, &helpers));
+        dock.extend(self.btw_cards(chat));
+        dock.extend(self.context_breakdown_card(chat));
         if !chat.queue.is_empty() {
             dock.push(self.queue_card(chat, high));
         }
@@ -2426,6 +2548,9 @@ impl Desk {
         if let Some(sheet) = self.helper_sheet(chat, &helpers, (across, high)) {
             layers = layers.with(sheet);
         }
+        if let Some(ov) = self.chat_overview_popover(chat) {
+            layers = layers.with(ov);
+        }
         layers
             .key(format!("chat {}", chat.id))
             .background(theme.background)
@@ -2435,6 +2560,7 @@ impl Desk {
     fn chat_corner_controls(&self, chat: &Chat) -> Element {
         let theme = &self.theme;
         let mut btns = Vec::new();
+        btns.extend(self.session_overview_pills(chat));
         if self.settings["nativeChatContinueInTerminalButton"] == true
             && matches!(chat.agent.as_str(), "claude" | "codex")
         {
@@ -2455,16 +2581,25 @@ impl Desk {
                 on(move |desk| desk.open_chat_handoff(&id)),
             ));
         }
-        let gear_hint = self.say("聊天设置", "Chat settings");
+        let cid_more = chat.id.clone();
+        let more_hint = self.say("会话操作与设置", "Session actions & settings");
         btns.push(
-            row([icon("gearshape", 13.0, theme.muted_foreground)])
-                .name(gear_hint)
-                .hint(gear_hint)
+            row([icon("ellipsis", 13.0, theme.muted_foreground)])
+                .name(more_hint)
+                .hint(more_hint)
                 .justify(Align::Center)
                 .size(24.0, 24.0)
                 .radius(6.0)
                 .hover(theme.accent)
-                .opens(menu(|desk| desk.chat_settings_menu())),
+                .opens(menu(move |desk| {
+                    let mut items = desk.session_header_extra_menu_items(&cid_more);
+                    items.push(gugugaga_kit::menu::Item::Line);
+                    items.push(gugugaga_kit::menu::Item::Heading(
+                        desk.say("聊天设置", "Chat Settings").into(),
+                    ));
+                    items.extend(desk.chat_settings_menu());
+                    items
+                })),
         );
         row(btns).gap(4.0).place(Some(8.0), Some(10.0), None, None)
     }
@@ -2509,7 +2644,7 @@ impl Desk {
             item(self.say("重置", "Reset"), |desk| {
                 desk.zoom_chat("reset");
             })
-            .shortcut("⌘0")
+            .shortcut(crate::desk::keys::shortcut("Mod+0"))
             .enabled(!match_term && (size - 13.0).abs() > 0.1)
             .into(),
             gugugaga_kit::menu::Item::Line,
@@ -2595,7 +2730,7 @@ impl Desk {
         rows: Vec<rows::Row>,
         width: f64,
     ) -> (Vec<String>, Page) {
-        let (keys, latest_plan) = {
+        let (keys, latest_plan, latest_turn_id) = {
             let book = chat.book.borrow();
             let keys = rows.iter().map(|it| it.key(&book.journal.items)).collect();
             let latest_plan = book
@@ -2605,7 +2740,14 @@ impl Desk {
                 .rev()
                 .find(|it| matches!(it.body, journal::Body::Plan { .. }))
                 .map(|it| it.id.clone());
-            (keys, latest_plan)
+            let latest_turn_id = book
+                .journal
+                .items
+                .iter()
+                .rev()
+                .find(|it| matches!(it.body, journal::Body::Turn(ref t) if !t.running))
+                .map(|it| it.id.clone());
+            (keys, latest_plan, latest_turn_id)
         };
         let needle = self
             .find
@@ -2618,6 +2760,7 @@ impl Desk {
                 .entry(gid.clone())
                 .or_insert_with(|| g.display_title(self.chinese));
         }
+        let diagrams = Rc::new(self.chat_diagram_entries(chat));
         let page = Page {
             icons: Rc::clone(&self.icons),
             theme: self.theme.clone(),
@@ -2633,6 +2776,15 @@ impl Desk {
             latest_plan,
             chat_names: Rc::new(live_titles),
             model_labels: Rc::new(self.all_model_labels()),
+            diagrams,
+            turn_ratings: Rc::new(chat.turn_ratings.clone()),
+            turn_comments: Rc::new(chat.turn_comments.clone()),
+            open_comment_turn: chat.open_comment_turn.clone(),
+            comment_draft: chat.comment_draft.clone(),
+            expanded_compactions: Rc::new(chat.expanded_compactions.clone()),
+            egress_probe: chat.egress_probe.clone(),
+            egress_probing: chat.egress_probing,
+            latest_turn_id,
             look: page::ChatLook::from_settings(&self.settings, &self.theme),
             width,
             now: now(),
@@ -2866,7 +3018,36 @@ impl Desk {
                 c.queue_folded = !c.queue_folded;
             }
         }));
-        let mut head = vec![fold_btn, space()];
+        let mut head = vec![fold_btn];
+        let cur_model = chat.options["current"]["model"]
+            .as_str()
+            .unwrap_or_default();
+        let cur_effort = chat.options["current"]["effort"]
+            .as_str()
+            .unwrap_or_default();
+        if !cur_model.is_empty() {
+            let pin_txt = if cur_effort.is_empty() {
+                cur_model.to_owned()
+            } else {
+                format!("{cur_model} · {}", effort_name(self, cur_effort))
+            };
+            head.push(
+                row([
+                    icon("pin.fill", 9.0, theme.muted_foreground),
+                    words(pin_txt, 10.5, theme.muted_foreground).shrink(),
+                ])
+                .hint(self.say(
+                    "排队消息将按当前选定的模型与推理强度发送",
+                    "Queued messages will run with the active model & effort",
+                ))
+                .gap(3.0)
+                .height(18.0)
+                .pad_x(6.0)
+                .radius(4.0)
+                .background(theme.muted.alpha(0.5)),
+            );
+        }
+        head.push(space());
         if chat.paused {
             let own = chat.id.clone();
             let clear_all = on(move |desk: &mut Self| desk.clear_queue(&own));
@@ -3137,6 +3318,23 @@ impl Desk {
                 ));
             }
             row_items.push(words(shown, 12.5, theme.foreground).grow());
+            if let Some(ref lm) = message.locked_model {
+                let badge = match message.locked_effort.as_deref() {
+                    Some(ef) if !ef.is_empty() => format!("{lm} · {}", effort_name(self, ef)),
+                    _ => lm.clone(),
+                };
+                row_items.push(
+                    row([
+                        icon("lock.fill", 8.5, theme.muted_foreground),
+                        words(badge, 10.0, theme.muted_foreground).shrink(),
+                    ])
+                    .gap(3.0)
+                    .height(17.0)
+                    .pad_x(5.0)
+                    .radius(4.0)
+                    .background(theme.muted.alpha(0.55)),
+                );
+            }
             if pics > 0 && !first_line.is_empty() {
                 row_items.push(
                     row([
@@ -3233,5 +3431,13 @@ fn read_queued(value: &Value) -> Queued {
         id: value["messageId"].as_str().unwrap_or_default().to_owned(),
         text: of("text", "text").join("\n\n"),
         pictures: of("image-ref", "path"),
+        locked_model: value["model"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        locked_effort: value["effort"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
     }
 }

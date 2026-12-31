@@ -134,6 +134,7 @@ impl GoalState {
             "lastSummary": self.last_summary,
             "lastDiffDigest": self.last_diff_digest,
             "lastErrorDigest": self.last_error_digest,
+            "stalled": self.status == "circuit_broken",
             "updatedAt": self.updated_at,
         })
     }

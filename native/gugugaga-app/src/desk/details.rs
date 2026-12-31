@@ -156,7 +156,16 @@ impl Desk {
         let save = self.say("保存", "Save");
         parts.push(
             row([
-                words(self.say("⌘↩ 保存", "⌘↩ saves"), 12.0, quiet).grow(),
+                words(
+                    if cfg!(windows) {
+                        self.say("Ctrl+Enter 保存", "Ctrl+Enter saves")
+                    } else {
+                        self.say("⌘↩ 保存", "⌘↩ saves")
+                    },
+                    12.0,
+                    quiet,
+                )
+                .grow(),
                 button(theme, cancel, Kind::Quiet, on(Self::uncover)),
                 button(theme, save, Kind::Primary, on(Self::save_details)),
             ])

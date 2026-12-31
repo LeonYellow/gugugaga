@@ -48,50 +48,7 @@ impl Desk {
         if src.trim().is_empty() {
             return;
         }
-        let dark = self.theme.dark;
-        let key = ("mermaid".to_owned(), src.clone(), dark);
-        if self.md.diagrams.contains_key(&key) {
-            return;
-        }
-        let hex = |c: gugugaga_kit::theme::Rgba| {
-            format!("#{:02x}{:02x}{:02x}", c.rgb.0, c.rgb.1, c.rgb.2)
-        };
-        let req = json!({
-            "kind": "mermaid",
-            "source": src,
-            "dark": dark,
-            "bg": hex(self.theme.editor),
-            "fg": hex(self.theme.foreground),
-            "muted": hex(self.theme.muted_foreground),
-            "border": hex(self.theme.border),
-            "surface": hex(self.theme.card),
-            "accent": hex(self.theme.info),
-            "maxWidth": 1200,
-        });
-        self.md.diagrams.insert(key.clone(), DiagramEntry::Pending);
-        self.client
-            .ask("markdown:renderDiagram", vec![req], move |desk, answer| {
-                let entry = match answer {
-                    Ok(val) if val["ok"] == true => {
-                        let bytes = val["png"]
-                            .as_str()
-                            .and_then(|s| STANDARD.decode(s).ok())
-                            .unwrap_or_default();
-                        match gugugaga_kit::thumb::Thumb::read(&bytes, 1200.0) {
-                            Some(thumb) => DiagramEntry::Ready(thumb, bytes),
-                            None => DiagramEntry::Failed("Could not decode diagram image".into()),
-                        }
-                    }
-                    Ok(val) => DiagramEntry::Failed(
-                        val["error"]
-                            .as_str()
-                            .unwrap_or("Diagram render failed")
-                            .to_owned(),
-                    ),
-                    Err(err) => DiagramEntry::Failed(err),
-                };
-                desk.md.diagrams.insert(key, entry);
-            });
+        self.ensure_diagrams(vec![("mermaid".into(), src)], 1200, self.theme.editor);
     }
 
     pub(in crate::desk) fn set_mermaid_mode(&mut self, path: &str, mode: MermaidMode) {

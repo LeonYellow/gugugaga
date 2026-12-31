@@ -2,27 +2,23 @@
 //! cached results, paged reading, and cross-window state relay.
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::super::runtime::Stream;
 use super::super::{new_id, now, Backend, Call, Document, Reply};
 use super::host;
 use crate::host::lock;
 
 const MAX_TOP_LEVEL_ITEMS: usize = 30;
 const MAX_WALK_ENTRIES: usize = 200_000;
-const PAGE_REPOS: usize = 100;
-const PAGE_WORKTREES: usize = 150;
 
 pub struct SpaceState {
     cached: Document,
     cancel: Mutex<Option<Arc<AtomicBool>>>,
-    paged: Mutex<HashMap<String, Value>>,
 }
 
 impl SpaceState {
@@ -30,7 +26,6 @@ impl SpaceState {
         Self {
             cached: Document::open(state, "workspace-space", || Value::Null),
             cancel: Mutex::default(),
-            paged: Mutex::default(),
         }
     }
 
@@ -394,93 +389,6 @@ pub fn cached_analysis(backend: &Backend) -> Value {
     backend.projects.space.cached.read().clone()
 }
 
-pub fn analysis_page(backend: &Backend, params: &Value) -> Value {
-    let repo_off = params["repoOffset"].as_u64().unwrap_or(0) as usize;
-    let wt_off = params["worktreeOffset"].as_u64().unwrap_or(0) as usize;
-    let (analysis_id, analysis) = match params["analysisId"].as_str() {
-        Some(id) => match lock(&backend.projects.space.paged).get(id).cloned() {
-            Some(a) => (id.to_owned(), a),
-            None => return json!({ "empty": true }),
-        },
-        None => {
-            let cached = cached_analysis(backend);
-            if !cached.is_object() {
-                return json!({ "empty": true });
-            }
-            let id = new_id();
-            lock(&backend.projects.space.paged).insert(id.clone(), cached.clone());
-            (id, cached)
-        }
-    };
-    let repos = analysis["repos"].as_array().cloned().unwrap_or_default();
-    let wts = analysis["worktrees"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let repo_slice: Vec<Value> = repos
-        .iter()
-        .skip(repo_off)
-        .take(PAGE_REPOS)
-        .cloned()
-        .collect();
-    let wt_slice: Vec<Value> = wts
-        .iter()
-        .skip(wt_off)
-        .take(PAGE_WORKTREES)
-        .cloned()
-        .collect();
-    let next_repo = repo_off + repo_slice.len();
-    let next_wt = wt_off + wt_slice.len();
-    let done = next_repo >= repos.len() && next_wt >= wts.len();
-    if done {
-        lock(&backend.projects.space.paged).remove(&analysis_id);
-    }
-    json!({
-        "empty": false,
-        "page": {
-            "analysisId": analysis_id,
-            "header": {
-                "scannedAt": analysis["scannedAt"],
-                "totalSizeBytes": analysis["totalSizeBytes"],
-                "reclaimableBytes": analysis["reclaimableBytes"],
-                "worktreeCount": analysis["worktreeCount"],
-                "scannedWorktreeCount": analysis["scannedWorktreeCount"],
-                "unavailableWorktreeCount": analysis["unavailableWorktreeCount"],
-                "repoCount": repos.len(),
-            },
-            "repos": repo_slice,
-            "worktrees": wt_slice,
-            "nextRepoOffset": next_repo,
-            "nextWorktreeOffset": next_wt,
-            "done": done,
-        },
-    })
-}
-
-pub fn subscribe_analyze_stream(backend: &Backend, stream: &Stream) -> Result<(), String> {
-    let own = backend.clone();
-    let stream = stream.clone();
-    std::thread::spawn(move || {
-        let scan_id = stream.params["scanId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map_or_else(new_id, str::to_owned);
-        let result = analyze(&own, &scan_id, |progress| {
-            own.runtime.send(
-                &own,
-                &stream,
-                &json!({ "kind": "progress", "progress": progress }),
-            );
-        });
-        own.runtime.send(
-            &own,
-            &stream,
-            &json!({ "kind": "result", "result": result }),
-        );
-    });
-    Ok(())
-}
-
 // ---- IPC handlers ----
 
 pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
@@ -494,52 +402,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         }),
         "workspaceSpace:getCachedAnalysis" => Reply::ok(cached_analysis(backend)),
         "workspaceSpace:cancel" => Reply::ok(json!(cancel(backend))),
-        "workspaceSpace:openWindow" => {
-            backend.emit_all("workspaceSpace:windowStateRequested", &json!([]));
-            Reply::done()
-        }
-        "workspaceSpace:publishWindowState" => {
-            backend.emit_others(
-                call.window,
-                "workspaceSpace:windowState",
-                &json!([call.arg(0)]),
-            );
-            Reply::done()
-        }
-        "workspaceSpace:requestWindowState" => {
-            backend.emit_others(
-                call.window,
-                "workspaceSpace:windowStateRequested",
-                &json!([]),
-            );
-            Reply::done()
-        }
-        "workspaceSpace:revealWorktree" => {
-            backend.emit_all(
-                "workspaceSpace:revealWorktree",
-                &json!([call.arg(0), call.arg(1), call.arg(2)]),
-            );
-            Reply::done()
-        }
-        "workspaceSpace:requestWorktreeRefresh" => {
-            backend.emit_all("workspaceSpace:worktreeRefreshRequested", &json!([]));
-            Reply::done()
-        }
-        "workspaceSpace:requestIssueRefresh" => {
-            backend.emit_all(
-                "workspaceSpace:issueRefreshRequested",
-                &json!([call.arg(0), call.arg(1)]),
-            );
-            Reply::done()
-        }
-        "workspaceSpace:publishWindowAnalysis" => {
-            backend.emit_others(
-                call.window,
-                "workspaceSpace:windowAnalysis",
-                &json!([call.arg(0)]),
-            );
-            Reply::done()
-        }
         _ => None,
     }
 }

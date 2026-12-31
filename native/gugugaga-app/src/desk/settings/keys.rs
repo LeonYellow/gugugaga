@@ -62,10 +62,17 @@ impl Desk {
         let allow_shift_only = id == "terminal.switchInputSource" && chord.shift;
         let types = chord.is_plain() && !chord.key.starts_with('F') && !allow_shift_only;
         if chord.key.is_empty() || types {
-            let said = self.say(
-                "要带上 ⌘、⌃ 或 ⌥，不然平时就打不出这个字了",
-                "Hold ⌘, ⌃ or ⌥ too, or this key could not be typed any more",
-            );
+            let said = if cfg!(windows) {
+                self.say(
+                    "要带上 Ctrl 或 Alt，不然平时就打不出这个字了",
+                    "Hold Ctrl or Alt too, or this key could not be typed any more",
+                )
+            } else {
+                self.say(
+                    "要带上 ⌘、⌃ 或 ⌥，不然平时就打不出这个字了",
+                    "Hold ⌘, ⌃ or ⌥ too, or this key could not be typed any more",
+                )
+            };
             return self.complain(said);
         }
         self.save_keys(id, json!([chord.written()]));
@@ -77,10 +84,17 @@ impl Desk {
         let mut search = typed(
             theme,
             &own.query,
-            self.say(
-                "按名字或按键找，例如 ⌘K",
-                "Find by name or keys, such as ⌘K",
-            ),
+            if cfg!(windows) {
+                self.say(
+                    "按名字或按键找，例如 Ctrl+K",
+                    "Find by name or keys, such as Ctrl+K",
+                )
+            } else {
+                self.say(
+                    "按名字或按键找，例如 ⌘K",
+                    "Find by name or keys, such as ⌘K",
+                )
+            },
         );
         search.changed = Some(hears(|desk: &mut Self, text| {
             desk.settings_view.keys.query = text
@@ -94,10 +108,17 @@ impl Desk {
                 });
             })
         };
-        let about = self.say(
-            "点按键来改。⌘K 里的命令和菜单栏也跟着变。",
-            "Click the keys to change them. The menu bar and ⌘K follow.",
-        );
+        let about = if cfg!(windows) {
+            self.say(
+                "点按键来改。Ctrl+K 里的命令和菜单栏也跟着变。",
+                "Click the keys to change them. The menu bar and Ctrl+K follow.",
+            )
+        } else {
+            self.say(
+                "点按键来改。⌘K 里的命令和菜单栏也跟着变。",
+                "Click the keys to change them. The menu bar and ⌘K follow.",
+            )
+        };
         let head = row([
             boxed(theme, field(search).name("shortcut search")).width(260.0),
             space(),

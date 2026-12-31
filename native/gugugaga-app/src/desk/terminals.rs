@@ -888,18 +888,20 @@ impl Desk {
             .get(leaf)
             .cloned()
             .unwrap_or_else(|| home.folder.clone());
-        let resolved = if let Some(rest) = raw.strip_prefix("~/") {
-            let user_home = std::env::var("HOME").unwrap_or_default();
-            if home.host.is_some() || user_home.is_empty() {
+        let resolved = if raw.starts_with("~/") || raw.starts_with("~\\") {
+            if home.host.is_some() {
                 raw.to_owned()
             } else {
-                format!("{}/{}", user_home.trim_end_matches('/'), rest)
+                crate::platform::expand_tilde_str(raw)
             }
-        } else if raw.starts_with('/') {
+        } else if std::path::Path::new(raw).is_absolute() {
             raw.to_owned()
         } else {
-            let clean = raw.strip_prefix("./").unwrap_or(raw);
-            format!("{}/{}", base.trim_end_matches('/'), clean)
+            let clean = raw
+                .strip_prefix("./")
+                .or_else(|| raw.strip_prefix(".\\"))
+                .unwrap_or(raw);
+            format!("{}/{}", base.trim_end_matches(['/', '\\']), clean)
         };
         Some((resolved, home.host))
     }

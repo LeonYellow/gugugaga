@@ -269,9 +269,8 @@ fn throw_away(path: &Path) -> Result<Option<String>, String> {
         SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
         SHFILEOPSTRUCTW,
     };
-    let raw = path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let mut wide: Vec<u16> = std::ffi::OsStr::new(stripped).encode_wide().collect();
+    let stripped = crate::platform::strip_unc(path.to_path_buf());
+    let mut wide: Vec<u16> = stripped.as_os_str().encode_wide().collect();
     wide.push(0);
     wide.push(0);
     let mut op = SHFILEOPSTRUCTW {

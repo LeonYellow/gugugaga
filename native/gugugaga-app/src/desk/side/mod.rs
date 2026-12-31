@@ -1,13 +1,13 @@
 //! The panel on the right: the files of the workspace the user is in, what changed in them, and what
 //! became of its branch.
 
-mod agents_page;
 mod changes;
 mod changes_page;
 mod explorer;
 mod history;
 mod repo;
 mod search;
+mod workspace_hub;
 
 use gugugaga_kit::element::*;
 use serde_json::{json, Value};
@@ -32,18 +32,18 @@ pub enum Page {
     #[default]
     Files,
     Changes,
-    Agents,
+    Delivered,
 }
 
 impl Page {
-    const ALL: [Self; 3] = [Self::Files, Self::Changes, Self::Agents];
+    const ALL: [Self; 3] = [Self::Files, Self::Changes, Self::Delivered];
 
     /// What it is remembered by.
     fn id(self) -> &'static str {
         match self {
             Self::Files => "explorer",
             Self::Changes => "source-control",
-            Self::Agents => "vault",
+            Self::Delivered => "delivered",
         }
     }
 }
@@ -73,6 +73,8 @@ pub struct Side {
     pub writes_message: bool,
     /// Arrows move in the list of files, and not in what has the keyboard otherwise.
     pub has_keys: bool,
+    /// Batch 5 Deliverables Gallery & Per-Turn Change Log state.
+    pub hub: workspace_hub::WorkspaceHubState,
 }
 
 impl Default for Side {
@@ -93,6 +95,7 @@ impl Default for Side {
             hovered: None,
             writes_message: false,
             has_keys: false,
+            hub: workspace_hub::WorkspaceHubState::default(),
         }
     }
 }
@@ -232,9 +235,6 @@ impl Desk {
                 self.follow_tree(&home);
                 self.follow_file_search(&home);
             }
-            if self.side.page == Page::Agents && self.side_is_open() {
-                self.ensure_panel_history();
-            }
         }
         let hides_ignored = self.settings["showGitIgnoredFiles"] == false;
         let compact = !self.side.parts_folders;
@@ -270,7 +270,7 @@ impl Desk {
         let content = match self.side.page {
             Page::Files => self.files_page(&home),
             Page::Changes => self.changes_page(&home),
-            Page::Agents => self.side_agents_page(&home),
+            Page::Delivered => self.delivered_page(&home),
         };
         let tab = |page: Page, zh, en, id: &str| {
             let shown = self.side.page == page;
@@ -308,7 +308,7 @@ impl Desk {
                 "Changes",
                 "sidebar.sourceControl.toggle",
             ),
-            tab(Page::Agents, "智能体", "Agents", ""),
+            tab(Page::Delivered, "产物", "Deliverables", ""),
         ])
         .gap(2.0)
         .align(Align::Center)
@@ -392,15 +392,15 @@ mod tests {
     fn remembers_what_it_was() {
         let mut side = Side::default();
         side.restore(&json!({
-            "rightSidebarOpen": false, "rightSidebarWidth": 9000, "desk": { "sidePage": "vault" },
+            "rightSidebarOpen": false, "rightSidebarWidth": 9000, "desk": { "sidePage": "delivered" },
         }));
         assert_eq!(
             (side.shown, side.width, side.page),
-            (false, WIDEST, Page::Agents)
+            (false, WIDEST, Page::Delivered)
         );
         let mut ui = json!({ "desk": {} });
         side.keep(&mut ui);
-        assert_eq!(ui["desk"]["sidePage"], "vault");
+        assert_eq!(ui["desk"]["sidePage"], "delivered");
         side.restore(&json!({}));
         assert_eq!((side.shown, side.page), (true, Page::Files));
     }

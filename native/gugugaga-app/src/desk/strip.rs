@@ -84,7 +84,57 @@ impl Desk {
                 .opens(self.new_tab_menu(group)),
         );
         parts.extend(self.quick_tab_bar_button(group));
-        parts.push(space().drags_window());
+        if room.groups.len() > 1 {
+            let (tab_total, active_cnt) = self.group_live_counts(room, group);
+            let mut badge = vec![words(tab_total.to_string(), 10.5, theme.muted_foreground).mono()];
+            if active_cnt > 0 {
+                badge.push(row([]).size(5.0, 5.0).radius(2.5).background(theme.info));
+            }
+            parts.push(
+                row(badge)
+                    .name("group live count")
+                    .hint(if self.chinese {
+                        format!("此分屏共 {tab_total} 个标签，{active_cnt} 个运行中")
+                    } else {
+                        format!("{tab_total} tabs in this pane, {active_cnt} active")
+                    })
+                    .gap(4.0)
+                    .height(20.0)
+                    .pad_x(6.0)
+                    .radius(5.0)
+                    .background(theme.muted.alpha(0.5)),
+            );
+            parts.push(symbol(
+                theme,
+                "arrow.left.arrow.right",
+                self.say("互换分屏", "Swap split panes"),
+                on(Desk::swap_split_groups),
+            ));
+            let is_max = self.stage.maximized_group.as_deref() == Some(group);
+            let g_max = group.to_owned();
+            parts.push(symbol(
+                theme,
+                if is_max {
+                    "arrow.down.right.and.arrow.up.left"
+                } else {
+                    "arrow.up.left.and.arrow.down.right"
+                },
+                if is_max {
+                    self.say("还原分屏", "Restore split pane")
+                } else {
+                    self.say("最大化此分屏", "Maximize this pane")
+                },
+                on(move |desk| desk.toggle_maximize_group(&g_max)),
+            ));
+        }
+        parts.push(
+            space()
+                .drags_window()
+                .on_menu(menu(|desk| desk.dock_tools_menu())),
+        );
+        if ends.1 {
+            parts.extend(self.dock_tools_buttons(group));
+        }
         if ends.1 && !self.side.shown {
             parts.push(self.side_button("显示右侧栏", "Show the panel"));
         }

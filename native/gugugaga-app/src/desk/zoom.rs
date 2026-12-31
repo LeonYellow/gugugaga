@@ -97,6 +97,14 @@ impl Desk {
 
     /// What ⌘+ means: whatever has the keyboard, if that has letters of its own.
     fn zoomed_part(&self) -> Part {
+        let as_terminal = self.settings["nativeChatAppearance"]["matchTerminalInterface"] == true;
+        if self.mode == Mode::Chat {
+            return if !as_terminal {
+                Part::Chat
+            } else {
+                Part::Everything
+            };
+        }
         if self.mode != Mode::Workspace {
             return Part::Everything;
         }
@@ -107,7 +115,6 @@ impl Desk {
         if self.current_document().is_some() || self.current_comparison().is_some() {
             return Part::Files;
         }
-        let as_terminal = self.settings["nativeChatAppearance"]["matchTerminalInterface"] == true;
         let is_chat = self.current_chat().is_some() || self.can_read_pane();
         if is_chat && !as_terminal && self.tree.has_keyboard("room") {
             return Part::Chat;
@@ -214,10 +221,17 @@ impl Desk {
         }
         self.settings_row(
             self.say("界面大小", "Interface Size"),
-            self.say(
-                "⌘+ 和 ⌘- 也能调。正在终端、聊天或文件里打字时，它们只改那里的字号",
-                "Also ⌘+ and ⌘-. While you type in a terminal, a chat or a file, they change only the text there",
-            ),
+            if cfg!(windows) {
+                self.say(
+                    "Ctrl++ 和 Ctrl+- 也能调。正在终端、聊天或文件里打字时，它们只改那里的字号",
+                    "Also Ctrl++ and Ctrl+-. While you type in a terminal, a chat or a file, they change only the text there",
+                )
+            } else {
+                self.say(
+                    "⌘+ 和 ⌘- 也能调。正在终端、聊天或文件里打字时，它们只改那里的字号",
+                    "Also ⌘+ and ⌘-. While you type in a terminal, a chat or a file, they change only the text there",
+                )
+            },
             vec![row(controls).gap(4.0)],
         )
     }

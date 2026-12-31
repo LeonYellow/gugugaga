@@ -110,72 +110,6 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub fn resolve_titles(index: &Index, args: &Value) -> Value {
-    let requests = args["requests"].as_array().cloned().unwrap_or_default();
-    if requests.is_empty() {
-        return json!({ "titles": [] });
-    }
-    let codex_titles = index.load_codex_index_titles();
-    let agy_titles = index.load_agy_metadata_titles();
-    let mut titles = Vec::new();
-
-    for req in requests.iter().take(64) {
-        let agent = req["agent"].as_str().unwrap_or_default();
-        let session_id = req["sessionId"].as_str().unwrap_or_default().trim();
-        if session_id.is_empty() {
-            continue;
-        }
-        if agent == "codex" {
-            if let Some(title) = codex_titles.get(session_id) {
-                titles.push(json!({ "agent": agent, "sessionId": session_id, "title": title, "kind": "named" }));
-                continue;
-            }
-        } else if agent == "antigravity" {
-            if let Some(title) = agy_titles.get(session_id) {
-                titles.push(json!({ "agent": agent, "sessionId": session_id, "title": title, "kind": "named" }));
-                continue;
-            }
-        }
-        let path = req["transcriptPath"]
-            .as_str()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| index.find_transcript_path(agent, session_id));
-        if let Some(path) = path {
-            if let Some(cs) = index.read_or_parse_file(agent, &path) {
-                if let Some(title) = cs.title {
-                    titles.push(json!({
-                        "agent": agent,
-                        "sessionId": session_id,
-                        "title": title,
-                        "kind": cs.title_kind.unwrap_or_else(|| "fallback".into()),
-                    }));
-                }
-            }
-        }
-    }
-    json!({ "titles": titles })
-}
-
-pub fn get_first_user_prompt(index: &Index, args: &Value) -> Value {
-    let agent = args["agent"].as_str().unwrap_or_default();
-    let file_path = args["filePath"].as_str().unwrap_or_default();
-    let session_id = args["sessionId"].as_str().unwrap_or_default();
-    if file_path.is_empty() {
-        return json!({ "prompt": null });
-    }
-    if let Some(cs) = index.find_cached_or_parse(agent, file_path, session_id) {
-        let prompt = cs.first_user_prompt.or_else(|| {
-            cs.preview_messages
-                .iter()
-                .find(|m| m.role == "user")
-                .map(|m| m.text.clone())
-        });
-        return json!({ "prompt": prompt });
-    }
-    json!({ "prompt": null })
-}
-
 pub fn list_subagents(args: &Value) -> Value {
     let agent = args["agent"].as_str().unwrap_or_default();
     let parent = Path::new(args["parentFilePath"].as_str().unwrap_or_default());
@@ -281,32 +215,6 @@ pub fn prepare_handoff(data_dir: &Path, args: &Value) -> Value {
     } else {
         json!({})
     }
-}
-
-pub fn prepare_handoff_prompt(data_dir: &Path, args: &Value) -> Value {
-    let title = args["title"].as_str().unwrap_or("Previous session");
-    let saved = prepare_handoff(data_dir, args);
-    let transcript = saved["transcriptPath"]
-        .as_str()
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            args["filePath"]
-                .as_str()
-                .filter(|p| !p.is_empty() && !p.contains('#'))
-                .map(ToOwned::to_owned)
-        });
-    let mut summary = format!("Continue from the previous conversation \"{title}\".");
-    if let Some(cwd) = args["cwd"].as_str().filter(|s| !s.is_empty()) {
-        summary.push_str(&format!("\nWorking directory: {cwd}"));
-    }
-    if let Some(last) = args["lastUserPrompt"].as_str().filter(|s| !s.is_empty()) {
-        summary.push_str(&format!("\nLast user request: {last}"));
-    }
-    let mut out = json!({ "focused": summary });
-    if let Some(path) = transcript {
-        out["full"] = json!(format!("{summary}\nFull transcript file: {path}"));
-    }
-    out
 }
 
 pub fn delete_session(index: &Index, args: &Value) -> Value {

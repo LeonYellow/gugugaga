@@ -12,10 +12,8 @@ mod groups;
 mod hooks;
 mod hooks_archive;
 mod hooks_yaml;
-mod host_setups;
 pub mod icons;
 pub mod losses;
-mod multi_repo;
 mod newcomers;
 mod rename;
 mod rpc;
@@ -602,24 +600,7 @@ fn first_project(home: &Path) -> Value {
 }
 
 pub fn expand(path: &str, home: &Path) -> PathBuf {
-    if path == "~" {
-        return home.to_path_buf();
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return home.join(rest.trim_start_matches(['/', '\\']));
-    }
-    if let Some(rest) = path.strip_prefix("~\\") {
-        let trimmed = rest.trim_start_matches(['/', '\\']);
-        #[cfg(not(windows))]
-        {
-            return home.join(trimmed.replace('\\', "/"));
-        }
-        #[cfg(windows)]
-        {
-            return home.join(trimmed);
-        }
-    }
-    path.into()
+    crate::platform::expand_tilde(path, home)
 }
 
 pub fn default_base(folder: &Path) -> Option<String> {
@@ -680,7 +661,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
     hooks::answer(backend, call)
         .or_else(|| icons::answer(backend, call))
         .or_else(|| groups::answer(backend, call))
-        .or_else(|| multi_repo::answer(backend, call))
         .or_else(|| rename::answer(backend, call))
         .or_else(|| worktrees::answer(backend, call))
         .or_else(|| cleanup::answer(backend, call))

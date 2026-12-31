@@ -11,6 +11,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use super::extras::{
+    diagnose_error, extract_reply_choices, extract_turn_deliverables, extract_turn_sources,
+    extract_viewed_images, format_tokens, is_compaction_note, TurnComment,
+};
 use super::helpers::{Helper, Way};
 use super::journal::{Body, Cause, Item, Journal, Role, State, Tool, Turn};
 use super::reply::{self, ReplyTarget};
@@ -20,6 +24,7 @@ use crate::backend::chat::activity::COMPACTING;
 use crate::backend::local_time;
 use crate::desk::agents::Start;
 use crate::desk::brought::FileIcons;
+use crate::desk::editor::DiagramEntry;
 use crate::desk::files::linked;
 use crate::desk::link_scan::{scan_chat_prose, scan_inline_code_path, LinkKind};
 use crate::desk::parts::*;
@@ -367,16 +372,17 @@ impl Book {
 }
 
 fn resolve_chat_path(root: &str, raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{}/{}", home.trim_end_matches('/'), rest);
-        }
+    if raw.starts_with("~/") || raw.starts_with("~\\") {
+        return crate::platform::expand_tilde_str(raw);
     }
-    if raw.starts_with('/') {
+    if std::path::Path::new(raw).is_absolute() {
         return raw.to_owned();
     }
-    let clean = raw.strip_prefix("./").unwrap_or(raw);
-    let direct = format!("{}/{}", root.trim_end_matches('/'), clean);
+    let clean = raw
+        .strip_prefix("./")
+        .or_else(|| raw.strip_prefix(".\\"))
+        .unwrap_or(raw);
+    let direct = format!("{}/{}", root.trim_end_matches(['/', '\\']), clean);
     if std::path::Path::new(&direct).exists() {
         return direct;
     }
@@ -567,6 +573,21 @@ pub struct Page {
     pub chat_names: Rc<HashMap<String, String>>,
     /// Friendly model display labels keyed by `"agent::model_id"` or `"model_id"`.
     pub model_labels: Rc<HashMap<String, String>>,
+    /// Pre-rendered Mermaid & KaTeX diagram images keyed by `("mermaid"|"katex", source)`.
+    pub diagrams: Rc<HashMap<(String, String), DiagramEntry>>,
+    /// Per-turn user rating (`1` = up, `-1` = down).
+    pub turn_ratings: Rc<HashMap<String, i8>>,
+    /// Per-turn inline side comments (`chatComment`).
+    pub turn_comments: Rc<HashMap<String, Vec<TurnComment>>>,
+    pub open_comment_turn: Option<String>,
+    pub comment_draft: String,
+    /// Compaction summary note IDs expanded by the user.
+    pub expanded_compactions: Rc<HashSet<String>>,
+    /// Cached live egress diagnostic probe result (`net:diagnoseEgress`).
+    pub egress_probe: Option<Value>,
+    pub egress_probing: bool,
+    /// Latest completed turn ID (for rendering interactive reply choice chips).
+    pub latest_turn_id: Option<String>,
     /// Typography & contrast settings.
     pub look: ChatLook,
     /// How wide what one reads is.
@@ -999,6 +1020,35 @@ impl Page {
             hears(move |desk, link: String| desk.follow_link(&chat, &link))
         };
         let copy_msg = self.say("已复制", "Copied");
+        let diagrams = Rc::clone(&self.diagrams);
+        let dark = self.theme.dark;
+        let diagram_fn =
+            move |kind: &str, src: &str| match diagrams.get(&(kind.to_owned(), src.to_owned())) {
+                Some(DiagramEntry::Ready(pic, bytes)) => {
+                    let bytes = bytes.clone();
+                    let kind = kind.to_owned();
+                    let hash = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        kind.hash(&mut h);
+                        src.hash(&mut h);
+                        dark.hash(&mut h);
+                        h.finish()
+                    };
+                    let open = on(move |desk| {
+                        let p = std::env::temp_dir().join(format!("gugugaga-{kind}-{hash}.png"));
+                        if std::fs::write(&p, &bytes).is_ok() {
+                            let s = p.to_string_lossy().into_owned();
+                            desk.view_picture(&s, vec![s.clone()], None);
+                        }
+                    });
+                    gugugaga_kit::prose::DiagramState::Ready(Rc::clone(pic), open)
+                }
+                Some(DiagramEntry::Failed(err)) => {
+                    gugugaga_kit::prose::DiagramState::Failed(err.clone())
+                }
+                _ => gugugaga_kit::prose::DiagramState::Loading,
+            };
         draw(&Prose {
             theme: &self.theme,
             size: self.look.text_size,
@@ -1011,7 +1061,7 @@ impl Page {
             offer: Some(self.offer.clone()),
             menu,
             more: &|count| self.all_lines(count),
-            diagram: None,
+            diagram: Some(&diagram_fn),
             toggle_task: None,
             picture: &|address| {
                 // Only what is on this computer, so that nobody hears that it was looked at.
@@ -1387,6 +1437,49 @@ impl Page {
                 }),
             ));
             if self.is_live {
+                // Find the turn associated with this user message (if any).
+                let matched_turn = book.journal.items.iter().find_map(|it| match &it.body {
+                    Body::Turn(t) if t.user_item_id.as_deref() == Some(id.as_str()) => {
+                        Some(it.id.clone())
+                    }
+                    _ => None,
+                });
+                let (c_reuse, t_reuse, imgs_reuse) =
+                    (self.chat.clone(), display_text.clone(), images.clone());
+                controls.push(symbol(
+                    theme,
+                    "arrow.uturn.down.circle",
+                    self.say("填入输入框", "Reuse in composer"),
+                    on(move |desk| desk.reuse_user_message(&c_reuse, &t_reuse, &imgs_reuse)),
+                ));
+                if let Some(tid) = matched_turn {
+                    let (c_ed, t_ed, txt_ed, imgs_ed) = (
+                        self.chat.clone(),
+                        tid.clone(),
+                        display_text.clone(),
+                        images.clone(),
+                    );
+                    controls.push(symbol(
+                        theme,
+                        "pencil.and.outline",
+                        self.say("编辑并从此轮重发", "Edit & resend from here"),
+                        on(move |desk| desk.edit_and_resend_turn(&c_ed, &t_ed, &txt_ed, &imgs_ed)),
+                    ));
+                    let (c_rr, t_rr, imgs_rr) = (self.chat.clone(), tid.clone(), images.clone());
+                    controls.push(symbol(
+                        theme,
+                        "arrow.clockwise",
+                        self.say("从此轮重新运行", "Rerun this turn"),
+                        on(move |desk| desk.rerun_turn(&c_rr, &t_rr, None, imgs_rr.clone())),
+                    ));
+                    let (c_fp, t_fp) = (self.chat.clone(), tid);
+                    controls.push(symbol(
+                        theme,
+                        "arrow.triangle.branch",
+                        self.say("带新首句分叉会话…", "Fork with new prompt…"),
+                        on(move |desk| desk.open_fork_prompt_modal(&c_fp, &t_fp)),
+                    ));
+                }
                 if let Some(target) = reply_target {
                     let c_id = self.chat.clone();
                     controls.push(symbol(
@@ -2120,10 +2213,50 @@ impl Page {
             return space();
         };
         if !failed {
+            if is_compaction_note(text) {
+                let expanded = self.expanded_compactions.contains(&item.id);
+                let (cid, iid) = (self.chat.clone(), item.id.clone());
+                let title = self.say(
+                    "上下文已自动压缩（保留关键结论继续对话）",
+                    "Conversation compacted (key context preserved)",
+                );
+                let head = row([
+                    icon("rectangle.compress.vertical", 12.0, theme.primary),
+                    words(title, 12.0, theme.foreground).medium().grow(),
+                    icon(
+                        if expanded {
+                            "chevron.down"
+                        } else {
+                            "chevron.right"
+                        },
+                        9.5,
+                        theme.muted_foreground,
+                    ),
+                ])
+                .gap(7.0)
+                .height(26.0)
+                .pad_x(10.0)
+                .hover(theme.accent.alpha(0.5))
+                .on_click(on(move |desk| desk.toggle_compaction_note(&cid, &iid)));
+                let mut card = vec![head];
+                if expanded {
+                    card.push(line(theme.border));
+                    card.push(
+                        words(text, 12.0, theme.muted_foreground)
+                            .lines(8)
+                            .pad(6.0, 10.0, 8.0, 10.0),
+                    );
+                }
+                return column(card)
+                    .name("compaction card")
+                    .radius(10.0)
+                    .clip()
+                    .border(theme.border)
+                    .background(theme.card);
+            }
             // What the backend says on its own behalf is English everywhere.
             let text = match text.as_str() {
                 "Conversation interrupted" => self.say("在这里被中断", "Interrupted here"),
-                "Conversation compacted" => self.say("之前的内容压缩过", "Compacted before this"),
                 other => other,
             };
             return row([
@@ -2135,7 +2268,80 @@ impl Page {
             .gap(12.0);
         }
         let mut told = vec![self.plain(text, TEXT, theme.destructive)];
-        if wants_sign_in(text) {
+        if let Some(diag) = diagnose_error(text, self.chinese) {
+            let mut diag_parts = vec![
+                row([
+                    icon("stethoscope", 12.5, theme.warning),
+                    words(&diag.title, 12.5, theme.foreground).semibold().grow(),
+                ])
+                .gap(6.0),
+                words(&diag.detail, SMALL, theme.muted_foreground).lines(3),
+            ];
+            let mut actions = Vec::new();
+            if diag.open_models {
+                actions.push(button(
+                    theme,
+                    self.say("检查模型接口", "Check Model Providers"),
+                    Kind::Secondary,
+                    on(|desk| desk.open_settings(crate::desk::settings::Page::Models)),
+                ));
+            }
+            let cid_probe = self.chat.clone();
+            actions.push(button(
+                theme,
+                if self.egress_probing {
+                    self.say("正在检测网络出口…", "Probing Egress…")
+                } else {
+                    self.say("检测网络出口", "Probe Network Egress")
+                },
+                Kind::Quiet,
+                on(move |desk| desk.probe_egress_for_chat(&cid_probe)),
+            ));
+            diag_parts.push(row(actions).gap(8.0).wrap());
+            if let Some(probe) = &self.egress_probe {
+                let mut lines_p = Vec::new();
+                if let Some(proxy) = probe["proxy"].as_str().filter(|s| !s.is_empty()) {
+                    lines_p.push(format!("Proxy: {proxy}"));
+                } else {
+                    lines_p.push(
+                        self.say("代理环境变量：未设置", "Proxy env: not set")
+                            .to_owned(),
+                    );
+                }
+                if let Some(ca) = probe["extraCa"].as_str().filter(|s| !s.is_empty()) {
+                    lines_p.push(format!("NODE_EXTRA_CA_CERTS: {ca}"));
+                }
+                for ep in probe["probes"].as_array().into_iter().flatten() {
+                    let host = ep["host"].as_str().unwrap_or_default();
+                    let ok = ep["ok"] == true;
+                    let ms = ep["ms"].as_u64().unwrap_or(0);
+                    let status = if ok {
+                        format!("OK ({ms} ms)")
+                    } else {
+                        ep["error"].as_str().unwrap_or("unreachable").to_owned()
+                    };
+                    lines_p.push(format!("{host}: {status}"));
+                }
+                if !lines_p.is_empty() {
+                    diag_parts.push(
+                        words(lines_p.join("\n"), 11.0, theme.foreground)
+                            .mono()
+                            .lines(6)
+                            .pad(6.0, 8.0, 6.0, 8.0)
+                            .radius(6.0)
+                            .background(theme.background.alpha(0.65)),
+                    );
+                }
+            }
+            told.push(
+                column(diag_parts)
+                    .name("error diagnosis")
+                    .gap(6.0)
+                    .pad(8.0, 10.0, 8.0, 10.0)
+                    .radius(8.0)
+                    .background(theme.warning.alpha(0.10)),
+            );
+        } else if wants_sign_in(text) {
             told.push(self.sign_in());
         } else if wants_agent_setup(text) {
             told.push(self.fix_agent());
@@ -2181,46 +2387,86 @@ impl Page {
 
     fn changed_list(&self, book: &Book, first: &str, changes: &[tools::Change]) -> Element {
         let theme = &self.theme;
-        let mut lines = Vec::new();
-        for (at, change) in changes.iter().enumerate() {
-            let (name, folder) = tools::split_path(&change.path, &self.root);
-            let id = format!("file {at} {first}");
-            let open = book.open.contains(&id);
-            if at > 0 {
+        let list_id = format!("changed-list {first}");
+        let expanded = book.open.contains(&list_id);
+        let n = changes.len();
+        let summary = if self.chinese {
+            format!("修改了 {n} 个文件")
+        } else if n == 1 {
+            "1 file changed".to_owned()
+        } else {
+            format!("{n} files changed")
+        };
+        let mut head = vec![
+            icon(
+                if expanded {
+                    "chevron.down"
+                } else {
+                    "chevron.right"
+                },
+                9.5,
+                theme.muted_foreground,
+            ),
+            icon("doc.on.doc", 12.5, theme.muted_foreground),
+            words(summary, SMALL + 0.5, theme.foreground)
+                .medium()
+                .grow(),
+        ];
+        head.extend(self.counts(changes));
+        let toggle_hint = if expanded {
+            self.say("点击收起文件列表", "Click to collapse file list")
+        } else {
+            self.say("点击展开全部修改文件", "Click to expand all changed files")
+        };
+        let mut lines = vec![row(head)
+            .name(format!("changed summary {first}"))
+            .hint(toggle_hint)
+            .gap(8.0)
+            .height(34.0)
+            .pad_x(12.0)
+            .background_if(expanded, theme.muted.alpha(0.28))
+            .hover(theme.accent.alpha(0.4))
+            .on_click(self.toggles(list_id))];
+
+        if expanded {
+            for (at, change) in changes.iter().enumerate() {
+                let (name, folder) = tools::split_path(&change.path, &self.root);
+                let id = format!("file {at} {first}");
+                let open = book.open.contains(&id);
                 lines.push(line(theme.border));
-            }
-            let mut parts = vec![
-                self.icons.file(theme, &change.path, 13.0),
-                words(&name, SMALL + 0.5, theme.foreground).shrink(),
-                words(folder, SMALL, theme.muted_foreground).grow(),
-            ];
-            parts.extend(self.counts(std::slice::from_ref(change)));
-            let sign = if open {
-                "chevron.down"
-            } else {
-                "chevron.right"
-            };
-            let (open_chat, open_path) = (self.chat.clone(), change.path.clone());
-            parts.push(symbol(
-                theme,
-                "doc.text",
-                self.say("打开文件", "Open file"),
-                on(move |desk| desk.follow_link(&open_chat, &open_path)),
-            ));
-            parts.push(icon(sign, 9.0, theme.muted_foreground));
-            lines.push(
-                row(parts)
-                    .name(format!("changed {name}"))
-                    .gap(8.0)
-                    .height(34.0)
-                    .pad_x(12.0)
-                    .hover(theme.accent.alpha(0.4))
-                    .on_click(self.toggles(id.clone())),
-            );
-            if open {
-                let text = change.lines.trim_end();
-                let shown = self.printed(text, "diff", format!("all {id}"), &book.whole);
-                lines.push(column([shown]).pad(0.0, 8.0, 8.0, 8.0));
+                let mut parts = vec![
+                    self.icons.file(theme, &change.path, 13.0),
+                    words(&name, SMALL + 0.5, theme.foreground).shrink(),
+                    words(folder, SMALL, theme.muted_foreground).grow(),
+                ];
+                parts.extend(self.counts(std::slice::from_ref(change)));
+                let sign = if open {
+                    "chevron.down"
+                } else {
+                    "chevron.right"
+                };
+                let (open_chat, open_path) = (self.chat.clone(), change.path.clone());
+                parts.push(symbol(
+                    theme,
+                    "doc.text",
+                    self.say("打开文件", "Open file"),
+                    on(move |desk| desk.follow_link(&open_chat, &open_path)),
+                ));
+                parts.push(icon(sign, 9.0, theme.muted_foreground));
+                lines.push(
+                    row(parts)
+                        .name(format!("changed {name}"))
+                        .gap(8.0)
+                        .height(34.0)
+                        .pad_x(12.0)
+                        .hover(theme.accent.alpha(0.4))
+                        .on_click(self.toggles(id.clone())),
+                );
+                if open {
+                    let text = change.lines.trim_end();
+                    let shown = self.printed(text, "diff", format!("all {id}"), &book.whole);
+                    lines.push(column([shown]).pad(0.0, 8.0, 8.0, 8.0));
+                }
             }
         }
         column(lines).radius(10.0).clip().border(theme.border)
@@ -2297,10 +2543,174 @@ impl Page {
             });
         let text = texts.collect::<Vec<_>>().join("\n\n");
         let first_answer_id = answers.first().map(|&at| journal.items[at].id.clone());
+        let turn_item_id = journal.items[turn].id.clone();
         let turn_body = &journal.items[turn].body;
         // Some say so in an answer, and fail without a word.
         let failed = matches!(turn_body, Body::Turn(turn) if turn.outcome == "failure");
         let sign_in = (failed && wants_sign_in(&text)).then(|| self.sign_in());
+        let mut stack_parts: Vec<Element> = Vec::new();
+        if let Some(si) = sign_in {
+            stack_parts.push(si);
+        }
+
+        // Viewed images strip (images inspected by tools during this turn).
+        let viewed_imgs = extract_viewed_images(journal, turn);
+        if !viewed_imgs.is_empty() {
+            let mut chips = Vec::new();
+            let all_imgs = viewed_imgs.clone();
+            for path in &viewed_imgs {
+                let fname = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(path)
+                    .to_owned();
+                let (p_open, all_open, cid) = (path.clone(), all_imgs.clone(), self.chat.clone());
+                chips.push(
+                    row([
+                        icon("photo", 11.5, theme.primary),
+                        words(fname, 11.5, theme.foreground).shrink(),
+                    ])
+                    .name("viewed image chip")
+                    .hint(path.clone())
+                    .gap(5.0)
+                    .height(24.0)
+                    .pad_x(8.0)
+                    .radius(6.0)
+                    .border(theme.border)
+                    .background(theme.card)
+                    .hover(theme.accent)
+                    .on_click(on(move |desk| {
+                        desk.view_picture(&p_open, all_open.clone(), Some(cid.clone()));
+                    })),
+                );
+            }
+            stack_parts.push(
+                column([
+                    words(
+                        self.say("查看过的图片", "Viewed images"),
+                        11.0,
+                        theme.muted_foreground,
+                    )
+                    .medium(),
+                    row(chips).gap(6.0).wrap(),
+                ])
+                .name("viewed images strip")
+                .gap(4.0),
+            );
+        }
+
+        // Turn deliverables strip (`本轮交付`: docs, media, tables, web pages, archives created/edited).
+        let deliverables = extract_turn_deliverables(journal, turn);
+        if !deliverables.is_empty() {
+            let mut cards = Vec::new();
+            for del in deliverables {
+                let (cid, p_open) = (self.chat.clone(), del.path.clone());
+                cards.push(
+                    row([
+                        icon(del.kind.icon(), 13.0, theme.primary),
+                        words(&del.name, 12.0, theme.foreground).medium().shrink(),
+                        words(del.kind.label(self.chinese), 10.5, theme.muted_foreground),
+                        icon("arrow.up.right", 10.0, theme.muted_foreground),
+                    ])
+                    .name(format!("deliverable {}", del.name))
+                    .hint(del.path.clone())
+                    .gap(5.0)
+                    .height(28.0)
+                    .pad_x(9.0)
+                    .radius(7.0)
+                    .border(theme.border)
+                    .background(theme.card)
+                    .hover(theme.accent)
+                    .on_click(on(move |desk| desk.follow_link(&cid, &p_open))),
+                );
+            }
+            stack_parts.push(
+                column([
+                    words(
+                        self.say("本轮交付", "Turn deliverables"),
+                        11.0,
+                        theme.muted_foreground,
+                    )
+                    .medium(),
+                    row(cards).gap(6.0).wrap(),
+                ])
+                .name("turn deliverables strip")
+                .gap(5.0),
+            );
+        }
+
+        // Interactive Reply Choices bar on the latest finished turn when the assistant offers choices.
+        let is_latest_turn = self.is_live
+            && !self.working
+            && self.latest_turn_id.as_deref() == Some(turn_item_id.as_str());
+        if is_latest_turn {
+            let choices = extract_reply_choices(&text);
+            if !choices.is_empty() {
+                let has_recommended = choices.iter().any(|c| c.recommended);
+                let mut choice_btns: Vec<Element> = Vec::new();
+                for ch in &choices {
+                    let (cid, send_txt) = (self.chat.clone(), ch.send_text.clone());
+                    let title = if ch.recommended {
+                        if self.chinese {
+                            format!("{}. {} · 推荐", ch.mark, ch.label)
+                        } else {
+                            format!("{}. {} · Recommended", ch.mark, ch.label)
+                        }
+                    } else {
+                        format!("{}. {}", ch.mark, ch.label)
+                    };
+                    choice_btns.push(
+                        row([words(
+                            title,
+                            12.0,
+                            if ch.recommended {
+                                theme.primary
+                            } else {
+                                theme.foreground
+                            },
+                        )
+                        .medium()])
+                        .name(format!("reply choice {}", ch.mark))
+                        .height(26.0)
+                        .pad_x(10.0)
+                        .radius(13.0)
+                        .border(if ch.recommended {
+                            theme.primary.alpha(0.45)
+                        } else {
+                            theme.border
+                        })
+                        .background(if ch.recommended {
+                            theme.primary.alpha(0.12)
+                        } else {
+                            theme.card
+                        })
+                        .hover(theme.accent)
+                        .on_click(on(move |desk| desk.quick_reply_in_chat(&cid, &send_txt))),
+                    );
+                }
+                if has_recommended {
+                    let cid = self.chat.clone();
+                    let rec_msg = self
+                        .say(
+                            "都按你的推荐来，请直接推进。",
+                            "Go with all of your recommendations.",
+                        )
+                        .to_owned();
+                    choice_btns.push(
+                        button(
+                            theme,
+                            self.say("都按你的推荐", "All Recommended"),
+                            Kind::Primary,
+                            on(move |desk| desk.quick_reply_in_chat(&cid, &rec_msg)),
+                        )
+                        .name("reply all recommended")
+                        .height(26.0),
+                    );
+                }
+                stack_parts.push(row(choice_btns).name("reply choices").gap(6.0).wrap());
+            }
+        }
+
         let hint = self.say("复制回答", "Copy reply");
         let copy_text = text.clone();
         let copy_btn = symbol(
@@ -2332,7 +2742,119 @@ impl Page {
             }
         }
         if self.is_live {
-            let turn_item_id = journal.items[turn].id.clone();
+            let (c_rr, t_rr) = (self.chat.clone(), turn_item_id.clone());
+            bar.push(symbol(
+                theme,
+                "arrow.clockwise",
+                self.say("重新运行此轮", "Rerun turn"),
+                on(move |desk| desk.rerun_turn(&c_rr, &t_rr, None, Vec::new())),
+            ));
+            let rating = self.turn_ratings.get(&turn_item_id).copied().unwrap_or(0);
+            let (c_up, t_up) = (self.chat.clone(), turn_item_id.clone());
+            bar.push(
+                row([icon(
+                    if rating == 1 {
+                        "hand.thumbsup.fill"
+                    } else {
+                        "hand.thumbsup"
+                    },
+                    11.5,
+                    if rating == 1 {
+                        theme.success
+                    } else {
+                        theme.muted_foreground
+                    },
+                )])
+                .name("rate up")
+                .hint(self.say("有帮助", "Helpful"))
+                .justify(Align::Center)
+                .size(22.0, 22.0)
+                .radius(5.0)
+                .hover(theme.accent.alpha(0.5))
+                .on_click(on(move |desk| desk.rate_turn(&c_up, &t_up, 1))),
+            );
+            let (c_dn, t_dn) = (self.chat.clone(), turn_item_id.clone());
+            bar.push(
+                row([icon(
+                    if rating == -1 {
+                        "hand.thumbsdown.fill"
+                    } else {
+                        "hand.thumbsdown"
+                    },
+                    11.5,
+                    if rating == -1 {
+                        theme.destructive
+                    } else {
+                        theme.muted_foreground
+                    },
+                )])
+                .name("rate down")
+                .hint(self.say("有待改进", "Needs improvement"))
+                .justify(Align::Center)
+                .size(22.0, 22.0)
+                .radius(5.0)
+                .hover(theme.accent.alpha(0.5))
+                .on_click(on(move |desk| desk.rate_turn(&c_dn, &t_dn, -1))),
+            );
+            let comment_count = self.turn_comments.get(&turn_item_id).map_or(0, Vec::len);
+            let (c_cm, t_cm) = (self.chat.clone(), turn_item_id.clone());
+            let mut cm_items = vec![icon(
+                if comment_count > 0 {
+                    "text.bubble.fill"
+                } else {
+                    "text.bubble"
+                },
+                11.5,
+                if comment_count > 0 {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                },
+            )];
+            if comment_count > 0 {
+                cm_items.push(words(comment_count.to_string(), 10.5, theme.primary).medium());
+            }
+            bar.push(
+                row(cm_items)
+                    .name("turn comments toggle")
+                    .hint(self.say("添加或查看审阅评论", "Add or view review comments"))
+                    .gap(3.0)
+                    .justify(Align::Center)
+                    .height(22.0)
+                    .pad_x(if comment_count > 0 { 6.0 } else { 4.0 })
+                    .radius(5.0)
+                    .hover(theme.accent.alpha(0.5))
+                    .on_click(on(move |desk| desk.toggle_turn_comments(&c_cm, &t_cm))),
+            );
+            if !text.trim().is_empty() {
+                let (c_td, txt_td) = (self.chat.clone(), text.clone());
+                bar.push(symbol(
+                    theme,
+                    "checklist.checked",
+                    self.say("转为待办", "Create Todo"),
+                    on(move |desk| desk.add_todo_from_turn(&c_td, &txt_td)),
+                ));
+                let (c_ex, t_ex) = (self.chat.clone(), turn_item_id.clone());
+                bar.push(symbol(
+                    theme,
+                    "square.and.arrow.up",
+                    self.say("导出此轮对话…", "Export this turn…"),
+                    on(move |desk| desk.open_export_modal(&c_ex, Some(&t_ex))),
+                ));
+                let txt_dist = text.clone();
+                let dist_title = self
+                    .chat_names
+                    .get(&self.chat)
+                    .cloned()
+                    .unwrap_or_else(|| self.say("内容分发", "Content Distribute").to_owned());
+                bar.push(symbol(
+                    theme,
+                    "paperplane",
+                    self.say("多平台分发 (小红书/公众号/知乎/X)…", "Distribute…"),
+                    on(move |desk| desk.open_distribute_modal(&dist_title, &txt_dist)),
+                ));
+            }
+
             let (has_trees, has_files) = match turn_body {
                 Body::Turn(t) => t.checkpoint.as_ref().map_or((false, false), |cp| {
                     (cp.has_git_trees, !cp.files.is_empty())
@@ -2340,6 +2862,7 @@ impl Page {
                 _ => (false, false),
             };
             let c_id = self.chat.clone();
+            let t_rewind = turn_item_id.clone();
             let rewind_hint = self.say("回退或撤销此轮…", "Rewind or undo turn…");
             bar.push(
                 row([icon("arrow.uturn.backward", 12.0, theme.muted_foreground)])
@@ -2350,9 +2873,9 @@ impl Page {
                     .radius(5.0)
                     .hover(theme.accent.alpha(0.5))
                     .opens(menu(move |desk| {
-                        let (c1, t1) = (c_id.clone(), turn_item_id.clone());
-                        let (c2, t2) = (c_id.clone(), turn_item_id.clone());
-                        let (c3, t3) = (c_id.clone(), turn_item_id.clone());
+                        let (c1, t1) = (c_id.clone(), t_rewind.clone());
+                        let (c2, t2) = (c_id.clone(), t_rewind.clone());
+                        let (c3, t3) = (c_id.clone(), t_rewind.clone());
                         vec![
                             item(
                                 desk.say(
@@ -2384,7 +2907,7 @@ impl Page {
                     })),
             );
             let c_fork = self.chat.clone();
-            let t_fork = journal.items[turn].id.clone();
+            let t_fork = turn_item_id.clone();
             let fork_hint = self.say("从此轮分叉会话…", "Fork session from this turn…");
             bar.push(
                 row([icon("arrow.triangle.branch", 12.0, theme.muted_foreground)])
@@ -2398,7 +2921,14 @@ impl Page {
                         let can_wt = desk.can_fork_chat_to_worktree(&c_fork);
                         let (c1, t1) = (c_fork.clone(), t_fork.clone());
                         let (c2, t2) = (c_fork.clone(), t_fork.clone());
+                        let (c3, t3) = (c_fork.clone(), t_fork.clone());
                         vec![
+                            item(
+                                desk.say("带新首句分叉会话…", "Fork with New Prompt…"),
+                                move |desk| desk.open_fork_prompt_modal(&c3, &t3),
+                            )
+                            .symbol("text.badge.plus")
+                            .into(),
                             item(
                                 desk.say("在当前目录分叉会话", "Fork Session in Current Directory"),
                                 move |desk| desk.fork_chat_session(&c1, Some(&t1), false),
@@ -2430,14 +2960,54 @@ impl Page {
                 ));
             }
         }
-        let (at, turn_agent, turn_model) = match turn_body {
+        let sources = extract_turn_sources(journal, answers);
+        if !sources.is_empty() {
+            let src_label = if self.chinese {
+                format!("{} 个来源", sources.len())
+            } else {
+                format!("{} sources", sources.len())
+            };
+            bar.push(
+                row([
+                    icon("link", 10.0, theme.muted_foreground),
+                    words(src_label, 11.0, theme.muted_foreground),
+                ])
+                .hint(sources.join("\n"))
+                .gap(3.0)
+                .height(20.0)
+                .pad_x(6.0)
+                .radius(5.0)
+                .background(theme.muted.alpha(0.35)),
+            );
+        }
+        let (at, turn_agent, turn_model, ctx_used, ctx_win) = match turn_body {
             Body::Turn(turn) => (
                 turn.started + turn.took,
                 turn.agent.as_str(),
                 turn.model.as_str(),
+                turn.context_used,
+                turn.context_window,
             ),
-            _ => (0, "", ""),
+            _ => (0, "", "", None, None),
         };
+        if let (Some(u), Some(w)) = (ctx_used, ctx_win.filter(|&w| w > 0)) {
+            let pct = (u as f64 / w as f64 * 100.0).clamp(0.0, 100.0);
+            bar.push(
+                words(
+                    format!("{:.0}% · {}", pct, format_tokens(u)),
+                    11.0,
+                    theme.muted_foreground,
+                )
+                .mono()
+                .hint(format!(
+                    "{}: {} / {} ({:.1}%)",
+                    self.say("上下文用量", "Context usage"),
+                    format_tokens(u),
+                    format_tokens(w),
+                    pct
+                )),
+            );
+        }
         if !turn_agent.is_empty() {
             let label = if turn_model.is_empty() {
                 crate::desk::agents::name(turn_agent)
@@ -2465,8 +3035,131 @@ impl Page {
             self.quiet(moment(self.chinese, at, self.now))
                 .hint(moment_full(at)),
         );
-        let below = row(bar).gap(4.0);
-        column(sign_in.into_iter().chain([below])).gap(8.0)
+        stack_parts.push(row(bar).gap(4.0).wrap());
+
+        // Inline collapsible Turn Comments Drawer.
+        if self.is_live && self.open_comment_turn.as_deref() == Some(turn_item_id.as_str()) {
+            let comments = self
+                .turn_comments
+                .get(&turn_item_id)
+                .cloned()
+                .unwrap_or_default();
+            let pending_count = comments.iter().filter(|c| !c.resolved).count();
+            let mut drawer_rows: Vec<Element> = Vec::new();
+            for c in &comments {
+                let (cid_del, tid_del, cmid_del) =
+                    (self.chat.clone(), turn_item_id.clone(), c.id.clone());
+                drawer_rows.push(
+                    row([
+                        icon(
+                            if c.resolved {
+                                "checkmark.circle.fill"
+                            } else {
+                                "text.bubble"
+                            },
+                            11.5,
+                            if c.resolved {
+                                theme.success
+                            } else {
+                                theme.primary
+                            },
+                        ),
+                        words(
+                            &c.text,
+                            12.0,
+                            if c.resolved {
+                                theme.muted_foreground
+                            } else {
+                                theme.foreground
+                            },
+                        )
+                        .lines(3)
+                        .grow(),
+                        words(
+                            moment(self.chinese, c.at, self.now),
+                            10.5,
+                            theme.muted_foreground,
+                        ),
+                        symbol(
+                            theme,
+                            "trash",
+                            self.say("删除评论", "Delete comment"),
+                            on(move |desk| desk.delete_turn_comment(&cid_del, &tid_del, &cmid_del)),
+                        )
+                        .size(18.0, 18.0),
+                    ])
+                    .gap(6.0),
+                );
+            }
+            let (cid_ch, cid_add, tid_add, cid_btn, tid_btn) = (
+                self.chat.clone(),
+                self.chat.clone(),
+                turn_item_id.clone(),
+                self.chat.clone(),
+                turn_item_id.clone(),
+            );
+            let mut cm_field = typed(
+                theme,
+                &self.comment_draft,
+                self.say(
+                    "写一条审阅意见，回车添加…",
+                    "Write a review comment, Enter to add…",
+                ),
+            );
+            cm_field.size = 12.0;
+            cm_field.focused = true;
+            cm_field.changed = Some(hears(move |desk: &mut crate::desk::Desk, txt| {
+                if let Some(c) = desk.chats.get_mut(&cid_ch) {
+                    c.comment_draft = txt;
+                }
+            }));
+            cm_field.key = Some(Rc::new(move |key| match key {
+                Key::Enter {
+                    shift: false,
+                    option: false,
+                    command: false,
+                } => {
+                    let (c, t) = (cid_add.clone(), tid_add.clone());
+                    crate::desk::enter(move |desk| desk.add_turn_comment(&c, &t));
+                    true
+                }
+                _ => false,
+            }));
+            let mut input_row = vec![
+                field(cm_field).name("turn comment input").grow(),
+                button(
+                    theme,
+                    self.say("添加", "Add"),
+                    Kind::Secondary,
+                    on(move |desk| desk.add_turn_comment(&cid_btn, &tid_btn)),
+                )
+                .height(24.0),
+            ];
+            if pending_count > 0 {
+                let (cid_ho, tid_ho) = (self.chat.clone(), turn_item_id.clone());
+                input_row.push(
+                    button(
+                        theme,
+                        self.say("交给智能体", "Send to Agent"),
+                        Kind::Primary,
+                        on(move |desk| desk.handoff_turn_comments(&cid_ho, &tid_ho)),
+                    )
+                    .height(24.0),
+                );
+            }
+            drawer_rows.push(row(input_row).gap(6.0));
+            stack_parts.push(
+                column(drawer_rows)
+                    .name("turn comments drawer")
+                    .gap(6.0)
+                    .pad(8.0, 10.0, 8.0, 10.0)
+                    .radius(10.0)
+                    .border(theme.border)
+                    .background(theme.card),
+            );
+        }
+
+        column(stack_parts).gap(8.0)
     }
 }
 

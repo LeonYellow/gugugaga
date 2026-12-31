@@ -3,16 +3,13 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::{new_id, wire, Backend, Call, Reply};
+use super::{new_id, Backend, Call, Reply};
 use crate::host::lock;
 
 const MEDIA: &str = "gugugaga-media://file/";
-/// The most of a file that is read at once. A player asks for the rest.
-const PART: u64 = 4 << 20;
 
 #[derive(Default)]
 pub struct Previews {
@@ -44,15 +41,6 @@ impl Previews {
         }
         preview
     }
-
-    fn path(&self, url: &str) -> Option<PathBuf> {
-        let token = url
-            .strip_prefix(MEDIA)
-            .or_else(|| url.strip_prefix("/__media/"))?
-            .split('?')
-            .next()?;
-        lock(&self.files).get(token).cloned()
-    }
 }
 
 pub fn media_type(path: &Path) -> Option<&'static str> {
@@ -71,37 +59,16 @@ pub fn media_type(path: &Path) -> Option<&'static str> {
     })
 }
 
-fn read(path: &Path, from: u64, length: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(from))?;
-    let mut bytes = Vec::new();
-    file.take(length).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
-    let previews = &backend.previews;
-    let first = call.arg(0);
-    Some(match call.channel.as_str() {
-        "fs:readPreviewRange" => {
-            let path = previews.path(call.text("url"));
-            let number = |name: &str| first[name].as_u64().unwrap_or(0);
-            let (offset, length) = (number("offset"), number("length").min(PART));
-            Reply::Later(Box::new(move || {
-                let bytes = path.and_then(|path| read(&path, offset, length).ok());
-                bytes
-                    .map(|it| wire::bytes(&it))
-                    .ok_or_else(|| "Preview is no longer available".into())
-            }))
-        }
-        "linkPreview:get" => {
-            let url = call.text("url").trim().to_owned();
-            let clean = url.split('#').next().unwrap_or(&url).to_owned();
-            let backend = backend.clone();
-            Reply::Later(Box::new(move || Ok(fetch_web_preview(&backend, &clean))))
-        }
-        _ => return None,
-    })
+    if call.channel != "linkPreview:get" {
+        return None;
+    }
+    let url = call.text("url").trim().to_owned();
+    let clean = url.split('#').next().unwrap_or(&url).to_owned();
+    let backend = backend.clone();
+    Some(Reply::Later(Box::new(move || {
+        Ok(fetch_web_preview(&backend, &clean))
+    })))
 }
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {

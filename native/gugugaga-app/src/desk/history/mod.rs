@@ -223,7 +223,6 @@ pub struct HistoryState {
     pub(super) refused: Option<String>,
     pub(super) limit: usize,
     pub(super) scope: Scope,
-    pub(super) panel_scope: Scope,
     pub(super) agent: Option<String>,
     pub(super) disabled_agents: HashSet<String>,
     pub(super) group_by: GroupBy,
@@ -243,10 +242,6 @@ pub struct HistoryState {
     /// Those that hold the words somewhere.
     pub(super) found: Vec<Session>,
     pub(super) chosen: Option<String>,
-    /// Expanded session id in the narrow right-panel Agents tab.
-    pub(super) expanded_side: Option<String>,
-    /// Cached first user prompt per session id (fetched on demand in panel details).
-    pub(super) first_prompts: HashMap<String, String>,
     /// Conversations of helpers, by the one they helped in.
     pub(super) helpers: HashMap<String, Vec<Session>>,
     pub(super) helper: Option<Session>,
@@ -265,7 +260,6 @@ impl Default for HistoryState {
             refused: None,
             limit: DEFAULT_DEPTH,
             scope: Scope::All,
-            panel_scope: Scope::Workspace,
             agent: None,
             disabled_agents: HashSet::new(),
             group_by: GroupBy::Project,
@@ -283,8 +277,6 @@ impl Default for HistoryState {
             search_error: None,
             found: Vec::new(),
             chosen: None,
-            expanded_side: None,
-            first_prompts: HashMap::new(),
             helpers: HashMap::new(),
             helper: None,
             place: Rc::default(),
@@ -435,20 +427,7 @@ impl Desk {
     }
 
     pub(super) fn load_history(&mut self) {
-        let scope = if self.mode == Mode::History {
-            self.history.scope
-        } else {
-            self.history.panel_scope
-        };
-        self.load_history_for(scope);
-    }
-
-    pub(super) fn ensure_panel_history(&mut self) {
-        let scope = self.history.panel_scope;
-        let key = (scope, self.workspace.clone());
-        if !self.history.known || self.history.loaded_scope.as_ref() != Some(&key) {
-            self.load_history_for(scope);
-        }
+        self.load_history_for(self.history.scope);
     }
 
     pub(super) fn load_history_for(&mut self, scope: Scope) {
@@ -492,11 +471,7 @@ impl Desk {
     }
 
     fn active_scope(&self) -> Scope {
-        if self.mode == Mode::History {
-            self.history.scope
-        } else {
-            self.history.panel_scope
-        }
+        self.history.scope
     }
 
     pub(super) fn look_for_history(&mut self, query: String) {
@@ -721,26 +696,6 @@ impl Desk {
                 desk.history.helpers.insert(own, all);
             },
         );
-    }
-
-    pub(super) fn fetch_first_prompt(&mut self, session: &Session) {
-        if self.history.first_prompts.contains_key(&session.id) {
-            return;
-        }
-        let own = session.id.clone();
-        let req = json!({
-            "agent": session.agent,
-            "filePath": session.file,
-            "sessionId": session.id,
-        });
-        self.client
-            .ask("aiVault:getFirstUserPrompt", vec![req], move |desk, ans| {
-                let text = ans
-                    .ok()
-                    .and_then(|v| v["prompt"].as_str().map(ToOwned::to_owned))
-                    .unwrap_or_default();
-                desk.history.first_prompts.insert(own, text);
-            });
     }
 
     pub(super) fn choose_session(&mut self, id: &str) {

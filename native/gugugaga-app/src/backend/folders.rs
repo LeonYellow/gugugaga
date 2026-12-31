@@ -58,7 +58,6 @@ impl Folders {
         })
     }
 
-    #[cfg(test)]
     pub fn remove(&self, id: &str) {
         self.0.change(|all| {
             if let Some(all) = all.as_array_mut() {

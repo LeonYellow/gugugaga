@@ -339,6 +339,15 @@ impl Desk {
                 None,
                 on(Desk::open_history),
             ),
+            nav_item(
+                self.mode == Mode::Mission,
+                "target",
+                "指挥室",
+                "Mission Control",
+                "",
+                None,
+                on(Desk::open_mission_control),
+            ),
         ];
         let nav_items: Vec<Element> = nav.into_iter().flatten().collect();
         let nav = if nav_items.is_empty() {

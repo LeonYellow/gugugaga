@@ -74,19 +74,6 @@ export async function chatPlusFlow({ act, tree, folder }, did) {
   await act({ press: 'escape' })
   did('+ 菜单全局搜索可搜文件与网页')
 
-  // 右侧栏智能体页、展开详情、打开交接弹窗
-  await act({ click: 'page 智能体' })
-  await see((seen) => seen.includes('[agents panel]'), '右侧栏智能体页')
-  await act({ click: 'panel scope 全部' })
-  await see((seen) => seen.includes('side session Review src/main.rs'), '右侧栏列出历史会话', 15)
-  await act({ click: 'side session Review src/main.rs for GuguGaga' })
-  await see((seen) => seen.includes('[交接给智能体]'), '展开会话详情')
-  await act({ click: '交接给智能体' })
-  await see((seen) => seen.includes('[handoff dialog]'), '交接弹窗')
-  await act({ press: 'escape' })
-  await see((seen) => !seen.includes('[handoff dialog]'), '关闭交接弹窗')
-  did('右侧栏智能体页能展开详情并打开交接弹窗')
-
   // 历史会话页视图选项与搜索高亮
   await act({ press: 'cmd+shift+y' })
   await see((seen) => seen.includes('[view options]'), '历史页查看选项')

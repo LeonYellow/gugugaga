@@ -1,0 +1,915 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>3D Model Viewer</title>
+    <style>
+      :root {
+        --bg: #14161a;
+        --panel: rgba(24, 24, 27, 0.88);
+        --border: rgba(255, 255, 255, 0.14);
+        --fg: #f4f4f5;
+        --muted: #a1a1aa;
+        --accent: #3b82f6;
+      }
+      body.light {
+        --bg: #eef0f4;
+        --panel: rgba(255, 255, 255, 0.92);
+        --border: rgba(0, 0, 0, 0.12);
+        --fg: #18181b;
+        --muted: #52525b;
+        --accent: #2563eb;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', system-ui, sans-serif;
+        user-select: none;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        cursor: grab;
+      }
+      canvas:active {
+        cursor: grabbing;
+      }
+      .hud-top {
+        position: fixed;
+        top: 10px;
+        left: 12px;
+        right: 12px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        pointer-events: none;
+      }
+      .chip {
+        pointer-events: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        backdrop-filter: blur(8px);
+        font-size: 11.5px;
+        color: var(--fg);
+      }
+      .btn {
+        cursor: pointer;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--fg);
+        border-radius: 7px;
+        padding: 5px 10px;
+        font-size: 11.5px;
+        pointer-events: auto;
+      }
+      .btn.active {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      .hud-bottom {
+        position: fixed;
+        bottom: 10px;
+        left: 12px;
+        right: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        pointer-events: none;
+      }
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-variant-numeric: tabular-nums;
+      }
+      .status-err {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 13px;
+        color: #f87171;
+        padding: 24px;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="gl"></canvas>
+    <div class="hud-top">
+      <div class="chip" id="info">Loading 3D model…</div>
+      <div style="flex: 1"></div>
+      <button class="btn" id="btn-wire">Wireframe</button>
+      <button class="btn" id="btn-anim">Play Anim</button>
+      <button class="btn" id="btn-reset">Reset View</button>
+    </div>
+    <div class="hud-bottom">
+      <div class="chip mono" id="pick-info">
+        Click surface to raycast pick · Drag to orbit · Scroll to zoom
+      </div>
+    </div>
+    <script>
+      ;(function () {
+        var params = new URLSearchParams((location.hash || '').replace(/^#/, ''))
+        var src = params.get('src') || ''
+        var name = params.get('name') || 'Model'
+        var dark = params.get('dark') !== '0'
+        var zh = params.get('zh') !== '0'
+        if (!dark) document.body.classList.add('light')
+
+        var btnWire = document.getElementById('btn-wire')
+        var btnAnim = document.getElementById('btn-anim')
+        var btnReset = document.getElementById('btn-reset')
+        var infoEl = document.getElementById('info')
+        var pickEl = document.getElementById('pick-info')
+        btnWire.textContent = zh ? '线框' : 'Wireframe'
+        btnAnim.textContent = zh ? '播放动画' : 'Play Anim'
+        btnReset.textContent = zh ? '重置视角' : 'Reset View'
+        pickEl.textContent = zh
+          ? '点击模型表面进行 3D 射线拾取 · 左键旋转 · 滚轮缩放'
+          : 'Click surface to 3D raycast pick · Drag orbit · Scroll zoom'
+
+        function sendToHost(payload) {
+          var wire = JSON.stringify(payload)
+          try {
+            if (
+              window.webkit &&
+              window.webkit.messageHandlers &&
+              window.webkit.messageHandlers.gugugaga
+            ) {
+              window.webkit.messageHandlers.gugugaga.postMessage(wire)
+            }
+          } catch (_) {}
+          try {
+            document.title = 'gugugaga-3d:' + wire
+          } catch (_) {}
+        }
+
+        function showErr(msg) {
+          var d = document.createElement('div')
+          d.className = 'status-err'
+          d.textContent = msg
+          document.body.appendChild(d)
+        }
+
+        var canvas = document.getElementById('gl')
+        var gl =
+          canvas.getContext('webgl2', { antialias: true }) ||
+          canvas.getContext('webgl', { antialias: true })
+        if (!gl) {
+          showErr('WebGL not available in this WebView.')
+          return
+        }
+
+        // ---- Minimal Mat4 / Vec3 math ----
+        function m4Identity() {
+          return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+        }
+        function m4Mul(a, b) {
+          var o = new Float32Array(16)
+          for (var c = 0; c < 4; c++) {
+            for (var r = 0; r < 4; r++) {
+              o[c * 4 + r] =
+                a[r] * b[c * 4] +
+                a[4 + r] * b[c * 4 + 1] +
+                a[8 + r] * b[c * 4 + 2] +
+                a[12 + r] * b[c * 4 + 3]
+            }
+          }
+          return o
+        }
+        function m4Perspective(fovRad, aspect, near, far) {
+          var f = 1 / Math.tan(fovRad / 2)
+          var nf = 1 / (near - far)
+          return new Float32Array([
+            f / aspect,
+            0,
+            0,
+            0,
+            0,
+            f,
+            0,
+            0,
+            0,
+            0,
+            (far + near) * nf,
+            -1,
+            0,
+            0,
+            2 * far * near * nf,
+            0
+          ])
+        }
+        function m4LookAt(eye, target, up) {
+          var zx = eye[0] - target[0],
+            zy = eye[1] - target[1],
+            zz = eye[2] - target[2]
+          var zl = Math.hypot(zx, zy, zz) || 1
+          zx /= zl
+          zy /= zl
+          zz /= zl
+          var xx = up[1] * zz - up[2] * zy,
+            xy = up[2] * zx - up[0] * zz,
+            xz = up[0] * zy - up[1] * zx
+          var xl = Math.hypot(xx, xy, xz) || 1
+          xx /= xl
+          xy /= xl
+          xz /= xl
+          var yx = zy * xz - zz * xy,
+            yy = zz * xx - zx * xz,
+            yz = zx * xy - zy * xx
+          return new Float32Array([
+            xx,
+            yx,
+            zx,
+            0,
+            xy,
+            yy,
+            zy,
+            0,
+            xz,
+            yz,
+            zz,
+            0,
+            -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+            -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+            -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+            1
+          ])
+        }
+        function m4FromTRS(t, q, s) {
+          var x = q[0],
+            y = q[1],
+            z = q[2],
+            w = q[3]
+          var x2 = x + x,
+            y2 = y + y,
+            z2 = z + z
+          var xx = x * x2,
+            xy = x * y2,
+            xz = x * z2
+          var yy = y * y2,
+            yz = y * z2,
+            zz = z * z2
+          var wx = w * x2,
+            wy = w * y2,
+            wz = w * z2
+          return new Float32Array([
+            (1 - (yy + zz)) * s[0],
+            (xy + wz) * s[0],
+            (xz - wy) * s[0],
+            0,
+            (xy - wz) * s[1],
+            (1 - (xx + zz)) * s[1],
+            (yz + wx) * s[1],
+            0,
+            (xz + wy) * s[2],
+            (yz - wx) * s[2],
+            (1 - (xx + yy)) * s[2],
+            0,
+            t[0],
+            t[1],
+            t[2],
+            1
+          ])
+        }
+        function m4TransformPoint(m, p) {
+          var x = p[0],
+            y = p[1],
+            z = p[2]
+          var w = m[3] * x + m[7] * y + m[11] * z + m[15] || 1
+          return [
+            (m[0] * x + m[4] * y + m[8] * z + m[12]) / w,
+            (m[1] * x + m[5] * y + m[9] * z + m[13]) / w,
+            (m[2] * x + m[6] * y + m[10] * z + m[14]) / w
+          ]
+        }
+        function m4Invert(m) {
+          var inv = new Float32Array(16)
+          inv[0] =
+            m[5] * m[10] * m[15] -
+            m[5] * m[11] * m[14] -
+            m[9] * m[6] * m[15] +
+            m[9] * m[7] * m[14] +
+            m[13] * m[6] * m[11] -
+            m[13] * m[7] * m[10]
+          inv[4] =
+            -m[4] * m[10] * m[15] +
+            m[4] * m[11] * m[14] +
+            m[8] * m[6] * m[15] -
+            m[8] * m[7] * m[14] -
+            m[12] * m[6] * m[11] +
+            m[12] * m[7] * m[10]
+          inv[8] =
+            m[4] * m[9] * m[15] -
+            m[4] * m[11] * m[13] -
+            m[8] * m[5] * m[15] +
+            m[8] * m[7] * m[13] +
+            m[12] * m[5] * m[11] -
+            m[12] * m[7] * m[9]
+          inv[12] =
+            -m[4] * m[9] * m[14] +
+            m[4] * m[10] * m[13] +
+            m[8] * m[5] * m[14] -
+            m[8] * m[6] * m[13] -
+            m[12] * m[5] * m[10] +
+            m[12] * m[6] * m[9]
+          inv[1] =
+            -m[1] * m[10] * m[15] +
+            m[1] * m[11] * m[14] +
+            m[9] * m[2] * m[15] -
+            m[9] * m[3] * m[14] -
+            m[13] * m[2] * m[11] +
+            m[13] * m[3] * m[10]
+          inv[5] =
+            m[0] * m[10] * m[15] -
+            m[0] * m[11] * m[14] -
+            m[8] * m[2] * m[15] +
+            m[8] * m[3] * m[14] +
+            m[12] * m[2] * m[11] -
+            m[12] * m[3] * m[10]
+          inv[9] =
+            -m[0] * m[9] * m[15] +
+            m[0] * m[11] * m[13] +
+            m[8] * m[1] * m[15] -
+            m[8] * m[3] * m[13] -
+            m[12] * m[1] * m[11] +
+            m[12] * m[3] * m[9]
+          inv[13] =
+            m[0] * m[9] * m[14] -
+            m[0] * m[10] * m[13] -
+            m[8] * m[1] * m[14] +
+            m[8] * m[2] * m[13] +
+            m[12] * m[1] * m[10] -
+            m[12] * m[2] * m[9]
+          inv[2] =
+            m[1] * m[6] * m[15] -
+            m[1] * m[7] * m[14] -
+            m[5] * m[2] * m[15] +
+            m[5] * m[3] * m[14] +
+            m[13] * m[2] * m[7] -
+            m[13] * m[3] * m[6]
+          inv[6] =
+            -m[0] * m[6] * m[15] +
+            m[0] * m[7] * m[14] +
+            m[4] * m[2] * m[15] -
+            m[4] * m[3] * m[14] -
+            m[12] * m[2] * m[7] +
+            m[12] * m[3] * m[6]
+          inv[10] =
+            m[0] * m[5] * m[15] -
+            m[0] * m[7] * m[13] -
+            m[4] * m[1] * m[15] +
+            m[4] * m[3] * m[13] +
+            m[12] * m[1] * m[7] -
+            m[12] * m[3] * m[5]
+          inv[14] =
+            -m[0] * m[5] * m[14] +
+            m[0] * m[6] * m[13] +
+            m[4] * m[1] * m[14] -
+            m[4] * m[2] * m[13] -
+            m[12] * m[1] * m[6] +
+            m[12] * m[2] * m[5]
+          inv[3] =
+            -m[1] * m[6] * m[11] +
+            m[1] * m[7] * m[10] +
+            m[5] * m[2] * m[11] -
+            m[5] * m[3] * m[10] -
+            m[9] * m[2] * m[7] +
+            m[9] * m[3] * m[6]
+          inv[7] =
+            m[0] * m[6] * m[11] -
+            m[0] * m[7] * m[10] -
+            m[4] * m[2] * m[11] +
+            m[4] * m[3] * m[10] +
+            m[8] * m[2] * m[7] -
+            m[8] * m[3] * m[6]
+          inv[11] =
+            -m[0] * m[5] * m[11] +
+            m[0] * m[7] * m[9] +
+            m[4] * m[1] * m[11] -
+            m[4] * m[3] * m[9] -
+            m[8] * m[1] * m[7] +
+            m[8] * m[3] * m[5]
+          inv[15] =
+            m[0] * m[5] * m[10] -
+            m[0] * m[6] * m[9] -
+            m[4] * m[1] * m[10] +
+            m[4] * m[2] * m[9] +
+            m[8] * m[1] * m[6] -
+            m[8] * m[2] * m[5]
+          var det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+          if (!det) return m4Identity()
+          for (var i = 0; i < 16; i++) inv[i] /= det
+          return inv
+        }
+
+        // ---- Shaders ----
+        var vsSrc = [
+          'attribute vec3 aPos;',
+          'attribute vec3 aNorm;',
+          'uniform mat4 uMVP;',
+          'uniform mat4 uModel;',
+          'varying vec3 vNorm;',
+          'void main() {',
+          '  gl_Position = uMVP * vec4(aPos, 1.0);',
+          '  vNorm = normalize((uModel * vec4(aNorm, 0.0)).xyz);',
+          '}'
+        ].join('\n')
+        var fsSrc = [
+          'precision mediump float;',
+          'varying vec3 vNorm;',
+          'uniform vec4 uColor;',
+          'uniform int uWire;',
+          'void main() {',
+          '  if (uWire == 1) { gl_FragColor = vec4(0.35, 0.68, 1.0, 0.9); return; }',
+          '  vec3 n = normalize(vNorm);',
+          '  float key = max(dot(n, normalize(vec3(0.6, 0.85, 0.5))), 0.0);',
+          '  float fill = max(dot(n, normalize(vec3(-0.7, 0.2, -0.5))), 0.0) * 0.35;',
+          '  float lit = 0.26 + key * 0.68 + fill;',
+          '  gl_FragColor = vec4(uColor.rgb * lit, uColor.a);',
+          '}'
+        ].join('\n')
+        function compile(type, source) {
+          var s = gl.createShader(type)
+          gl.shaderSource(s, source)
+          gl.compileShader(s)
+          return s
+        }
+        var prog = gl.createProgram()
+        gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc))
+        gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc))
+        gl.linkProgram(prog)
+        gl.useProgram(prog)
+        var locPos = gl.getAttribLocation(prog, 'aPos')
+        var locNorm = gl.getAttribLocation(prog, 'aNorm')
+        var locMVP = gl.getUniformLocation(prog, 'uMVP')
+        var locModel = gl.getUniformLocation(prog, 'uModel')
+        var locColor = gl.getUniformLocation(prog, 'uColor')
+        var locWire = gl.getUniformLocation(prog, 'uWire')
+
+        // ---- Scene state ----
+        var drawables = []
+        var gltfDoc = null
+        var nodeMats = []
+        var boundsCenter = [0, 0, 0]
+        var boundsRadius = 1.5
+        var yaw = 0.65
+        var pitch = 0.38
+        var dist = 3.6
+        var wireframe = false
+        var playing = false
+        var animTime = 0
+        var lastTs = performance.now()
+        var lastVP = m4Identity()
+        var hitPoint = null
+
+        function readAccessor(gltf, buffers, accIdx) {
+          var acc = gltf.accessors[accIdx]
+          var bv = gltf.bufferViews[acc.bufferView || 0]
+          var buf = buffers[bv.buffer || 0]
+          var numComp = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 }[acc.type] || 1
+          var byteOff = (bv.byteOffset || 0) + (acc.byteOffset || 0)
+          var stride = bv.byteStride || 0
+          var Ctor =
+            acc.componentType === 5126
+              ? Float32Array
+              : acc.componentType === 5125
+                ? Uint32Array
+                : acc.componentType === 5123
+                  ? Uint16Array
+                  : Uint8Array
+          var bpe = Ctor.BYTES_PER_ELEMENT
+          if (!stride || stride === numComp * bpe) {
+            return new Ctor(buf.buffer, buf.byteOffset + byteOff, acc.count * numComp)
+          }
+          var out = new Ctor(acc.count * numComp)
+          var dv = new DataView(buf.buffer, buf.byteOffset)
+          for (var i = 0; i < acc.count; i++) {
+            var base = byteOff + i * stride
+            for (var k = 0; k < numComp; k++) {
+              var o = base + k * bpe
+              out[i * numComp + k] =
+                acc.componentType === 5126
+                  ? dv.getFloat32(o, true)
+                  : acc.componentType === 5125
+                    ? dv.getUint32(o, true)
+                    : acc.componentType === 5123
+                      ? dv.getUint16(o, true)
+                      : dv.getUint8(o)
+            }
+          }
+          return out
+        }
+
+        async function loadModel() {
+          if (!src) {
+            showErr('No 3D model URL.')
+            return
+          }
+          var resp = await fetch(src)
+          var raw = await resp.arrayBuffer()
+          var bytes = new Uint8Array(raw)
+          var gltf
+          var binChunk = null
+          if (
+            bytes.length >= 20 &&
+            bytes[0] === 0x67 &&
+            bytes[1] === 0x6c &&
+            bytes[2] === 0x54 &&
+            bytes[3] === 0x46
+          ) {
+            var dv = new DataView(raw)
+            var offset = 12
+            while (offset + 8 <= bytes.length) {
+              var clen = dv.getUint32(offset, true)
+              var ctype = dv.getUint32(offset + 4, true)
+              offset += 8
+              if (ctype === 0x4e4f534a) {
+                gltf = JSON.parse(new TextDecoder().decode(bytes.subarray(offset, offset + clen)))
+              } else if (ctype === 0x004e4942) {
+                binChunk = bytes.subarray(offset, offset + clen)
+              }
+              offset += clen
+            }
+          } else {
+            gltf = JSON.parse(new TextDecoder().decode(bytes))
+          }
+          gltfDoc = gltf
+          var buffers = []
+          for (var bi = 0; bi < (gltf.buffers || []).length; bi++) {
+            var b = gltf.buffers[bi]
+            if (!b.uri && binChunk) {
+              buffers.push(binChunk)
+            } else if (b.uri && b.uri.indexOf('data:') === 0) {
+              var b64 = b.uri.split(',')[1] || ''
+              var binStr = atob(b64)
+              var arr = new Uint8Array(binStr.length)
+              for (var k = 0; k < binStr.length; k++) arr[k] = binStr.charCodeAt(k)
+              buffers.push(arr)
+            } else if (b.uri) {
+              var baseUrl = src.replace(/[^/]+$/, '')
+              var r2 = await fetch(baseUrl + b.uri)
+              buffers.push(new Uint8Array(await r2.arrayBuffer()))
+            } else {
+              buffers.push(new Uint8Array(0))
+            }
+          }
+
+          var nodes = gltf.nodes || []
+          var parents = new Array(nodes.length).fill(-1)
+          nodes.forEach(function (n, i) {
+            ;(n.children || []).forEach(function (c) {
+              parents[c] = i
+            })
+          })
+          function localMat(idx) {
+            var n = nodes[idx] || {}
+            if (n.matrix && n.matrix.length === 16) return new Float32Array(n.matrix)
+            return m4FromTRS(
+              n.translation || [0, 0, 0],
+              n.rotation || [0, 0, 0, 1],
+              n.scale || [1, 1, 1]
+            )
+          }
+          function worldMat(idx) {
+            var m = localMat(idx)
+            var p = parents[idx]
+            while (p >= 0) {
+              m = m4Mul(localMat(p), m)
+              p = parents[p]
+            }
+            return m
+          }
+          nodeMats = nodes.map(function (_, i) {
+            return worldMat(i)
+          })
+
+          var min = [1e9, 1e9, 1e9],
+            max = [-1e9, -1e9, -1e9]
+          var totalTris = 0
+          nodes.forEach(function (n, ni) {
+            if (n.mesh === undefined) return
+            var mesh = (gltf.meshes || [])[n.mesh]
+            if (!mesh) return
+            var nodeName = n.name || 'Node #' + ni
+            var wm = nodeMats[ni]
+            ;(mesh.primitives || []).forEach(function (prim) {
+              if (prim.attributes.POSITION === undefined) return
+              var rawPos = readAccessor(gltf, buffers, prim.attributes.POSITION)
+              var rawNorm =
+                prim.attributes.NORMAL !== undefined
+                  ? readAccessor(gltf, buffers, prim.attributes.NORMAL)
+                  : null
+              var rawIdx =
+                prim.indices !== undefined ? readAccessor(gltf, buffers, prim.indices) : null
+              var triCount = rawIdx ? Math.floor(rawIdx.length / 3) : Math.floor(rawPos.length / 9)
+              var pos = new Float32Array(triCount * 9)
+              var norm = new Float32Array(triCount * 9)
+              for (var t = 0; t < triCount; t++) {
+                var i0 = rawIdx ? rawIdx[t * 3] : t * 3
+                var i1 = rawIdx ? rawIdx[t * 3 + 1] : t * 3 + 1
+                var i2 = rawIdx ? rawIdx[t * 3 + 2] : t * 3 + 2
+                var p0 = [rawPos[i0 * 3], rawPos[i0 * 3 + 1], rawPos[i0 * 3 + 2]]
+                var p1 = [rawPos[i1 * 3], rawPos[i1 * 3 + 1], rawPos[i1 * 3 + 2]]
+                var p2 = [rawPos[i2 * 3], rawPos[i2 * 3 + 1], rawPos[i2 * 3 + 2]]
+                pos.set(p0, t * 9)
+                pos.set(p1, t * 9 + 3)
+                pos.set(p2, t * 9 + 6)
+                ;[p0, p1, p2].forEach(function (pt) {
+                  var wp = m4TransformPoint(wm, pt)
+                  for (var a = 0; a < 3; a++) {
+                    if (wp[a] < min[a]) min[a] = wp[a]
+                    if (wp[a] > max[a]) max[a] = wp[a]
+                  }
+                })
+                if (rawNorm) {
+                  norm.set([rawNorm[i0 * 3], rawNorm[i0 * 3 + 1], rawNorm[i0 * 3 + 2]], t * 9)
+                  norm.set([rawNorm[i1 * 3], rawNorm[i1 * 3 + 1], rawNorm[i1 * 3 + 2]], t * 9 + 3)
+                  norm.set([rawNorm[i2 * 3], rawNorm[i2 * 3 + 1], rawNorm[i2 * 3 + 2]], t * 9 + 6)
+                } else {
+                  var ux = p1[0] - p0[0],
+                    uy = p1[1] - p0[1],
+                    uz = p1[2] - p0[2]
+                  var vx = p2[0] - p0[0],
+                    vy = p2[1] - p0[1],
+                    vz = p2[2] - p0[2]
+                  var nx = uy * vz - uz * vy,
+                    ny = uz * vx - ux * vz,
+                    nz = ux * vy - uy * vx
+                  var nl = Math.hypot(nx, ny, nz) || 1
+                  nx /= nl
+                  ny /= nl
+                  nz /= nl
+                  norm.set([nx, ny, nz, nx, ny, nz, nx, ny, nz], t * 9)
+                }
+              }
+              totalTris += triCount
+              var matObj =
+                prim.material !== undefined ? (gltf.materials || [])[prim.material] : null
+              var matName =
+                matObj && matObj.name
+                  ? matObj.name
+                  : prim.material !== undefined
+                    ? 'Material #' + prim.material
+                    : 'Default'
+              var cf = (matObj &&
+                matObj.pbrMetallicRoughness &&
+                matObj.pbrMetallicRoughness.baseColorFactor) || [0.72, 0.76, 0.84, 1.0]
+              var vboP = gl.createBuffer()
+              gl.bindBuffer(gl.ARRAY_BUFFER, vboP)
+              gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW)
+              var vboN = gl.createBuffer()
+              gl.bindBuffer(gl.ARRAY_BUFFER, vboN)
+              gl.bufferData(gl.ARRAY_BUFFER, norm, gl.STATIC_DRAW)
+              drawables.push({
+                nodeIndex: ni,
+                nodeName: nodeName,
+                materialName: matName,
+                color: cf,
+                pos: pos,
+                norm: norm,
+                triCount: triCount,
+                vboP: vboP,
+                vboN: vboN,
+                worldMat: wm
+              })
+            })
+          })
+
+          if (totalTris > 0) {
+            boundsCenter = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2]
+            boundsRadius = Math.max(
+              0.1,
+              Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) * 0.5
+            )
+            dist = boundsRadius * 2.6
+          }
+          var animCnt = (gltf.animations || []).length
+          infoEl.textContent =
+            name +
+            ' · ' +
+            nodes.length +
+            (zh ? ' 节点 · ' : ' nodes · ') +
+            totalTris +
+            (zh ? ' 三角面 · ' : ' tris · ') +
+            animCnt +
+            (zh ? ' 动画' : ' anims')
+        }
+
+        function resize() {
+          var dpr = window.devicePixelRatio || 1
+          canvas.width = Math.max(1, Math.floor(canvas.clientWidth * dpr))
+          canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr))
+          gl.viewport(0, 0, canvas.width, canvas.height)
+        }
+        window.addEventListener('resize', resize)
+        resize()
+
+        function render(ts) {
+          var dt = Math.min(0.1, (ts - lastTs) / 1000)
+          lastTs = ts
+          if (playing) {
+            animTime += dt
+            yaw += dt * 0.55
+          }
+          gl.enable(gl.DEPTH_TEST)
+          if (dark) gl.clearColor(0.08, 0.09, 0.11, 1)
+          else gl.clearColor(0.93, 0.94, 0.96, 1)
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+
+          var eye = [
+            boundsCenter[0] + dist * Math.cos(pitch) * Math.sin(yaw),
+            boundsCenter[1] + dist * Math.sin(pitch),
+            boundsCenter[2] + dist * Math.cos(pitch) * Math.cos(yaw)
+          ]
+          var proj = m4Perspective(
+            Math.PI / 4,
+            canvas.width / Math.max(1, canvas.height),
+            boundsRadius * 0.01,
+            boundsRadius * 100
+          )
+          var view = m4LookAt(eye, boundsCenter, [0, 1, 0])
+          lastVP = m4Mul(proj, view)
+
+          for (var i = 0; i < drawables.length; i++) {
+            var d = drawables[i]
+            var mvp = m4Mul(lastVP, d.worldMat)
+            gl.uniformMatrix4fv(locMVP, false, mvp)
+            gl.uniformMatrix4fv(locModel, false, d.worldMat)
+            gl.uniform4fv(locColor, d.color)
+            gl.uniform1i(locWire, wireframe ? 1 : 0)
+            gl.bindBuffer(gl.ARRAY_BUFFER, d.vboP)
+            gl.enableVertexAttribArray(locPos)
+            gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0)
+            gl.bindBuffer(gl.ARRAY_BUFFER, d.vboN)
+            gl.enableVertexAttribArray(locNorm)
+            gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, 0, 0)
+            gl.drawArrays(wireframe ? gl.LINES : gl.TRIANGLES, 0, d.triCount * 3)
+          }
+          requestAnimationFrame(render)
+        }
+
+        // ---- Orbit & True 3D Raycast Picking ----
+        var dragging = false
+        var movedPx = 0
+        var lastX = 0,
+          lastY = 0
+        canvas.addEventListener('pointerdown', function (e) {
+          dragging = true
+          movedPx = 0
+          lastX = e.clientX
+          lastY = e.clientY
+          canvas.setPointerCapture(e.pointerId)
+        })
+        canvas.addEventListener('pointermove', function (e) {
+          if (!dragging) return
+          var dx = e.clientX - lastX
+          var dy = e.clientY - lastY
+          movedPx += Math.hypot(dx, dy)
+          lastX = e.clientX
+          lastY = e.clientY
+          yaw -= dx * 0.008
+          pitch = Math.max(-1.45, Math.min(1.45, pitch + dy * 0.008))
+        })
+        canvas.addEventListener('pointerup', function (e) {
+          dragging = false
+          if (movedPx < 5) {
+            raycastPick(e.clientX, e.clientY)
+          }
+        })
+        canvas.addEventListener(
+          'wheel',
+          function (e) {
+            e.preventDefault()
+            dist = Math.max(
+              boundsRadius * 0.4,
+              Math.min(boundsRadius * 16, dist * (1 + e.deltaY * 0.0012))
+            )
+          },
+          { passive: false }
+        )
+
+        function raycastPick(clientX, clientY) {
+          var rect = canvas.getBoundingClientRect()
+          var ndcX = ((clientX - rect.left) / rect.width) * 2 - 1
+          var ndcY = 1 - ((clientY - rect.top) / rect.height) * 2
+          var invVP = m4Invert(lastVP)
+          var pNear = m4TransformPoint(invVP, [ndcX, ndcY, -1])
+          var pFar = m4TransformPoint(invVP, [ndcX, ndcY, 1])
+          var ro = pNear
+          var rd = [pFar[0] - pNear[0], pFar[1] - pNear[1], pFar[2] - pNear[2]]
+          var rlen = Math.hypot(rd[0], rd[1], rd[2]) || 1
+          rd = [rd[0] / rlen, rd[1] / rlen, rd[2] / rlen]
+
+          var best = null
+          for (var i = 0; i < drawables.length; i++) {
+            var d = drawables[i]
+            var wm = d.worldMat
+            for (var t = 0; t < d.triCount; t++) {
+              var b = t * 9
+              var v0 = m4TransformPoint(wm, [d.pos[b], d.pos[b + 1], d.pos[b + 2]])
+              var v1 = m4TransformPoint(wm, [d.pos[b + 3], d.pos[b + 4], d.pos[b + 5]])
+              var v2 = m4TransformPoint(wm, [d.pos[b + 6], d.pos[b + 7], d.pos[b + 8]])
+              var e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]]
+              var e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]]
+              var pvec = [
+                rd[1] * e2[2] - rd[2] * e2[1],
+                rd[2] * e2[0] - rd[0] * e2[2],
+                rd[0] * e2[1] - rd[1] * e2[0]
+              ]
+              var det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2]
+              if (Math.abs(det) < 1e-7) continue
+              var invDet = 1 / det
+              var tvec = [ro[0] - v0[0], ro[1] - v0[1], ro[2] - v0[2]]
+              var u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * invDet
+              if (u < 0 || u > 1) continue
+              var qvec = [
+                tvec[1] * e1[2] - tvec[2] * e1[1],
+                tvec[2] * e1[0] - tvec[0] * e1[2],
+                tvec[0] * e1[1] - tvec[1] * e1[0]
+              ]
+              var v = (rd[0] * qvec[0] + rd[1] * qvec[1] + rd[2] * qvec[2]) * invDet
+              if (v < 0 || u + v > 1) continue
+              var hitT = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * invDet
+              if (hitT > 0.0001 && (!best || hitT < best.t)) {
+                var w = 1 - u - v
+                var lx = d.pos[b] * w + d.pos[b + 3] * u + d.pos[b + 6] * v
+                var ly = d.pos[b + 1] * w + d.pos[b + 4] * u + d.pos[b + 7] * v
+                var lz = d.pos[b + 2] * w + d.pos[b + 5] * u + d.pos[b + 8] * v
+                var nx = e1[1] * e2[2] - e1[2] * e2[1]
+                var ny = e1[2] * e2[0] - e1[0] * e2[2]
+                var nz = e1[0] * e2[1] - e1[1] * e2[0]
+                var nl = Math.hypot(nx, ny, nz) || 1
+                best = {
+                  t: hitT,
+                  node: d.nodeName,
+                  material: d.materialName,
+                  localPos: [Number(lx.toFixed(3)), Number(ly.toFixed(3)), Number(lz.toFixed(3))],
+                  normal: [
+                    Number((nx / nl).toFixed(3)),
+                    Number((ny / nl).toFixed(3)),
+                    Number((nz / nl).toFixed(3))
+                  ]
+                }
+              }
+            }
+          }
+          if (best) {
+            hitPoint = best
+            pickEl.textContent =
+              (zh ? '命中表面：' : 'Hit: ') +
+              best.node +
+              ' [' +
+              best.material +
+              '] pos=(' +
+              best.localPos.join(', ') +
+              ') n=(' +
+              best.normal.join(', ') +
+              ')'
+            sendToHost({ type: 'model3d:pick', pick: best })
+          }
+        }
+
+        btnWire.addEventListener('click', function () {
+          wireframe = !wireframe
+          btnWire.classList.toggle('active', wireframe)
+        })
+        btnAnim.addEventListener('click', function () {
+          playing = !playing
+          btnAnim.classList.toggle('active', playing)
+          btnAnim.textContent = playing
+            ? zh
+              ? '暂停动画'
+              : 'Pause'
+            : zh
+              ? '播放动画'
+              : 'Play Anim'
+        })
+        btnReset.addEventListener('click', function () {
+          yaw = 0.65
+          pitch = 0.38
+          dist = boundsRadius * 2.6
+        })
+
+        loadModel().catch(function (err) {
+          showErr('Failed to load 3D model: ' + String(err))
+        })
+        requestAnimationFrame(render)
+      })()
+    </script>
+  </body>
+</html>

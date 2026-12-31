@@ -79,15 +79,6 @@ pub fn default_prefs() -> Value {
     })
 }
 
-pub fn default_stats() -> Value {
-    json!({
-        "totalAgentsSpawned": 0,
-        "totalPRsCreated": 0,
-        "totalAgentTimeMs": 0,
-        "firstEventAt": null,
-    })
-}
-
 pub fn handle_provider(
     backend: &Backend,
     index: &Index,

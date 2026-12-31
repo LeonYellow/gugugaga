@@ -200,6 +200,19 @@ fn run(
             done(json!({}))
         }
         "splitGroup" => split_group(workspace, command, &tab_id),
+        "swapGroups" => {
+            let a = text(&command["firstGroupId"]);
+            let b = text(&command["secondGroupId"]);
+            let ia = workspace.group(&a).ok_or("group_not_found")?;
+            let ib = workspace.group(&b).ok_or("group_not_found")?;
+            if ia != ib {
+                workspace.groups.swap(ia, ib);
+                if let Some(tree) = workspace.tree.as_mut() {
+                    tree.swap_leaves(&a, &b);
+                }
+            }
+            done(json!({}))
+        }
         "createEmptyGroup" => {
             if workspace.groups.is_empty() {
                 return Err("group_not_found");

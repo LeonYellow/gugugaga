@@ -3,10 +3,6 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufReader, Error, Write};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -265,14 +261,7 @@ impl Link {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // Its own group, so ending the app from a shell does not reach it.
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(windows)]
-        {
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        }
+        crate::platform::own_group(&mut cmd);
         cmd.spawn()?;
         for _ in 0..200 {
             if let Ok(stream) = LocalStream::connect(&self.socket) {

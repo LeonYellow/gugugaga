@@ -998,11 +998,7 @@ impl Desk {
             "installed" => {
                 roster.sort_by_key(|id| {
                     let det = own.found.iter().any(|f| f == id);
-                    let core_idx = CORE_AGENTS
-                        .iter()
-                        .position(|c| *c == id.as_str())
-                        .unwrap_or(99);
-                    (!det, core_idx)
+                    (!det, bind_agent_label(id).to_lowercase())
                 });
             }
             _ => {

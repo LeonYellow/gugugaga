@@ -86,14 +86,64 @@ fn fits(path: &str, wanted: &str) -> bool {
 impl Desk {
     pub(super) fn changes_page(&self, home: &Home) -> Element {
         let theme = &self.theme;
+        let show_log = self.side.hub.changes_turn_log;
+        let seg = |is_log: bool, zh: &'static str, en: &'static str| {
+            let active = show_log == is_log;
+            let ws = home.workspace.clone();
+            row([words(
+                self.say(zh, en),
+                11.0,
+                if active {
+                    theme.primary_foreground
+                } else {
+                    theme.muted_foreground
+                },
+            )
+            .medium()])
+            .height(22.0)
+            .pad_x(8.0)
+            .radius(5.0)
+            .background(if active {
+                theme.primary
+            } else {
+                theme.muted.alpha(0.5)
+            })
+            .hover(if active { theme.primary } else { theme.accent })
+            .on_click(on(move |desk| {
+                desk.side.hub.changes_turn_log = is_log;
+                if is_log {
+                    desk.load_workspace_changelog(&ws);
+                }
+            }))
+        };
+        let switcher = row([
+            seg(false, "Git 改动", "Git Diff"),
+            seg(true, "轮次日志", "Turn Log"),
+            space(),
+        ])
+        .name("changes sub-tabs")
+        .gap(5.0)
+        .pad(4.0, 8.0, 4.0, 8.0);
+        if show_log {
+            return column([
+                switcher,
+                line(theme.border),
+                self.change_log_view(home).grow(),
+            ]);
+        }
+
         let said = |zh, en| {
             let text = words(self.say(zh, en), 13.0, theme.muted_foreground).lines(4);
             column([text]).pad(20.0, 16.0, 0.0, 16.0)
         };
         let Some(own) = self.repo_home(home) else {
-            return said("这里没有 Git 仓库。", "There is no Git repository here.");
+            return column([
+                switcher,
+                line(theme.border),
+                said("这里没有 Git 仓库。", "There is no Git repository here."),
+            ]);
         };
-        let mut parts = Vec::new();
+        let mut parts = vec![switcher, line(theme.border)];
         if self.homes_within(home).len() > 1 || !home.git {
             parts.push(self.repo_chooser(home, &own));
         }
@@ -965,7 +1015,7 @@ impl Desk {
     }
 
     /// The number beside the title of the page.
-    pub(super) fn changes_count(&self, home: &Home) -> usize {
+    pub(in crate::desk) fn changes_count(&self, home: &Home) -> usize {
         let own = self.repo_home(home);
         own.and_then(|it| Some(self.repo(&it)?.count()))
             .unwrap_or(0)

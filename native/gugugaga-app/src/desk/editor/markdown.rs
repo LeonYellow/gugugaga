@@ -2,7 +2,6 @@
 //! formatting toolbar, task checkbox toggle, Mermaid/KaTeX diagram cache, templates, PDF export,
 //! Save-As, and Markdown review notes.
 
-use base64::{engine::general_purpose::STANDARD, Engine};
 use gugugaga_kit::editor::Spot;
 use gugugaga_kit::element::*;
 use gugugaga_kit::markdown::{self, Block};
@@ -76,10 +75,6 @@ pub enum DiagramEntry {
 #[derive(Default)]
 pub struct MdState {
     pub diagrams: HashMap<(String, String, bool), DiagramEntry>,
-}
-
-fn color_hex(color: gugugaga_kit::theme::Rgba) -> String {
-    format!("#{:02x}{:02x}{:02x}", color.rgb.0, color.rgb.1, color.rgb.2)
 }
 
 /// Parses optional leading YAML frontmatter (`---\n...\n---`), returning key-value pairs,
@@ -352,13 +347,6 @@ impl Desk {
         let Some(blocks) = self.document(path).and_then(|d| d.blocks.clone()) else {
             return;
         };
-        let dark = self.theme.dark;
-        let bg = color_hex(self.theme.editor);
-        let fg = color_hex(self.theme.foreground);
-        let muted = color_hex(self.theme.muted_foreground);
-        let border = color_hex(self.theme.border);
-        let surface = color_hex(self.theme.card);
-        let accent = color_hex(self.theme.info);
         let mut pending: Vec<(String, String)> = Vec::new();
         let mut collect = |b: &Block| match b {
             Block::Code { language, text } if language.eq_ignore_ascii_case("mermaid") => {
@@ -377,50 +365,7 @@ impl Desk {
                 }
             }
         }
-        for (kind, source) in pending {
-            let key = (kind.clone(), source.clone(), dark);
-            if self.md.diagrams.contains_key(&key) {
-                continue;
-            }
-            self.md.diagrams.insert(key.clone(), DiagramEntry::Pending);
-            let req = json!({
-                "kind": kind,
-                "source": source,
-                "dark": dark,
-                "bg": bg,
-                "fg": fg,
-                "muted": muted,
-                "border": border,
-                "surface": surface,
-                "accent": accent,
-                "maxWidth": 720,
-            });
-            self.client
-                .ask("markdown:renderDiagram", vec![req], move |desk, answer| {
-                    let entry = match answer {
-                        Ok(val) if val["ok"] == true => {
-                            let bytes = val["png"]
-                                .as_str()
-                                .and_then(|s| STANDARD.decode(s).ok())
-                                .unwrap_or_default();
-                            match Thumb::read(&bytes, 720.0) {
-                                Some(thumb) => DiagramEntry::Ready(thumb, bytes),
-                                None => {
-                                    DiagramEntry::Failed("Could not decode diagram image".into())
-                                }
-                            }
-                        }
-                        Ok(val) => DiagramEntry::Failed(
-                            val["error"]
-                                .as_str()
-                                .unwrap_or("Diagram render failed")
-                                .to_owned(),
-                        ),
-                        Err(err) => DiagramEntry::Failed(err),
-                    };
-                    desk.md.diagrams.insert(key, entry);
-                });
-        }
+        self.ensure_diagrams(pending, 720, self.theme.editor);
     }
 
     pub(super) fn diagram_entries_for(
@@ -483,12 +428,6 @@ impl Desk {
     pub(in crate::desk) fn toggle_md_frontmatter(&mut self, id: u64) {
         if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
             doc.show_frontmatter = !doc.show_frontmatter;
-        }
-    }
-
-    pub(in crate::desk) fn toggle_md_notes(&mut self, id: u64) {
-        if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
-            doc.show_notes = !doc.show_notes;
         }
     }
 

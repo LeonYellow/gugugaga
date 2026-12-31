@@ -3408,6 +3408,217 @@ impl Chat {
         }))
     }
 
+    /// Rewinds the conversation to just before `turnItemId` (keeping files intact) and immediately
+    /// re-runs the turn with either the original prompt or an optional edited override.
+    pub fn rerun(&self, params: &Value) -> Answer {
+        let turn_item_id = params["turnItemId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing_turn_item_id")?;
+        let override_prompt = params["prompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let override_images: Vec<String> = params["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+
+        // Capture original images from the user message before rewinding if none were overridden.
+        let original_images: Vec<String> = if override_images.is_empty() {
+            let inner = self.whole();
+            let items = inner.journal.items();
+            items
+                .iter()
+                .find(|it| it.id == turn_item_id)
+                .and_then(|t| t.body["userItemId"].as_str())
+                .and_then(|uid| items.iter().find(|it| it.id == uid))
+                .map(|u| contents(&u.body).1)
+                .unwrap_or_default()
+        } else {
+            override_images
+        };
+
+        let rewound = self.rewind(&json!({
+            "turnItemId": turn_item_id,
+            "mode": "conversation",
+        }))?;
+        let prompt = override_prompt.or_else(|| {
+            rewound["restoredPrompt"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+        let Some(prompt) = prompt else {
+            return Err("该轮没有可重跑的提问内容".into());
+        };
+        let mut blocks: Vec<Value> = vec![json!({ "type": "text", "text": prompt })];
+        for path in &original_images {
+            blocks.push(json!({ "type": "image-ref", "path": path }));
+        }
+        let send_params = json!({
+            "sessionId": self.id,
+            "envelope": { "sessionId": self.id, "clientOperationId": new_id() },
+            "body": { "kind": "message", "role": "user", "blocks": blocks },
+        });
+        self.send(&send_params)
+    }
+
+    /// Answers a quick read-only side question (`/btw`) using the current session's agent/model
+    /// without mutating the main conversation journal or interrupting an active turn.
+    pub fn btw(&self, params: &Value) -> Answer {
+        let question = params["question"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing_question")?
+            .to_owned();
+        let started_at = Instant::now();
+        let (agent, folder, options, recent_context) = {
+            let inner = self.whole();
+            let folder = self.effective_folder(&inner);
+            let mut ctx_lines: Vec<String> = Vec::new();
+            for item in inner.journal.items().iter().rev().take(12).rev() {
+                if item.body["kind"] == "message" {
+                    let role = item.body["role"].as_str().unwrap_or("user");
+                    let (txt, _) = contents(&item.body);
+                    let snippet: String = txt.trim().chars().take(400).collect();
+                    if !snippet.is_empty() {
+                        ctx_lines.push(format!("[{role}]: {snippet}"));
+                    }
+                }
+            }
+            (
+                inner.agent.clone(),
+                folder,
+                inner.options.clone(),
+                ctx_lines.join("\n"),
+            )
+        };
+        let program =
+            super::super::installed::own_for_model(&self.backend, &agent, options.get("model"));
+        let servers: Vec<Value> = Vec::new();
+        let side_instructions = "You are answering a brief, read-only side question (/btw) from the user while their main conversation continues separately. Do NOT modify files or run destructive commands. Answer concisely and directly in the user's language.";
+
+        let state = Arc::new((
+            Mutex::new((String::new(), Option::<String>::None, false)),
+            std::sync::Condvar::new(),
+        ));
+        let state_cb = Arc::clone(&state);
+        let hear: Hear = Arc::new(move |said: Said| {
+            let (lock_m, cv) = &*state_cb;
+            let mut guard = lock_m.lock().unwrap_or_else(|e| e.into_inner());
+            match said {
+                Said::Text {
+                    role: "assistant",
+                    text,
+                    ..
+                } => {
+                    guard.0.push_str(&text);
+                }
+                Said::Whole {
+                    role: "assistant",
+                    text,
+                    ..
+                } => {
+                    if !text.trim().is_empty()
+                        && (guard.0.trim().is_empty() || text.len() > guard.0.len())
+                    {
+                        guard.0 = text;
+                    }
+                }
+                Said::Ended { error, .. } => {
+                    if let Some(err) = error {
+                        guard.1 = Some(err);
+                    }
+                    guard.2 = true;
+                    cv.notify_all();
+                }
+                Said::Gone(error) => {
+                    if let Some(err) = error {
+                        guard.1 = Some(err);
+                    }
+                    guard.2 = true;
+                    cv.notify_all();
+                }
+                _ => {}
+            }
+        });
+
+        let mut side_opts = options.clone();
+        side_opts.0.insert("permissionMode".into(), json!("ask"));
+        side_opts
+            .0
+            .insert("interactionMode".into(), json!("default"));
+
+        let driver = driver::start(&Start {
+            agent: &agent,
+            own: &program,
+            folder: &folder,
+            options: &side_opts,
+            instructions: Some(side_instructions),
+            servers: &servers,
+            resume: None,
+            hear,
+        })?;
+
+        let prompt = if recent_context.is_empty() {
+            question.clone()
+        } else {
+            format!(
+                "Recent main conversation context (for reference only):\n{recent_context}\n\nSide question (/btw):\n{question}"
+            )
+        };
+        let sent = driver.send(&Message {
+            id: new_id(),
+            text: prompt,
+            images: Vec::new(),
+            steers: false,
+        });
+        if !sent {
+            driver.stop();
+            return Err("无法向旁路智能体发送问题".into());
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let (answer, err) = {
+            let (lock_m, cv) = &*state;
+            let mut guard = lock_m.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.2 {
+                let now_i = Instant::now();
+                if now_i >= deadline {
+                    break;
+                }
+                let (next, res) = cv
+                    .wait_timeout(guard, deadline - now_i)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            (guard.0.trim().to_owned(), guard.1.clone())
+        };
+        driver.stop();
+
+        if let Some(e) = err {
+            if answer.is_empty() {
+                return Err(e);
+            }
+        }
+        if answer.is_empty() {
+            return Err("旁路提问超时或未返回内容".into());
+        }
+        Ok(json!({
+            "answer": answer,
+            "tookMs": started_at.elapsed().as_millis() as u64,
+        }))
+    }
+
     pub fn find(&self, params: &Value) -> Value {
         let inner = self.whole();
         let query = params["query"].as_str().unwrap_or_default().to_lowercase();

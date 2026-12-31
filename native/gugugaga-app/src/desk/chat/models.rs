@@ -444,6 +444,36 @@ impl Desk {
         self.tree.focus("composer");
     }
 
+    pub(in crate::desk) fn is_favorite_model(&self, agent: &str, model: &str) -> bool {
+        self.favorite_models
+            .iter()
+            .any(|it| it.agent == agent && it.model == model)
+    }
+
+    pub(in crate::desk) fn toggle_favorite_model(&mut self, agent: &str, model: &str, label: &str) {
+        if agent.is_empty() || model.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .favorite_models
+            .iter()
+            .position(|it| it.agent == agent && it.model == model)
+        {
+            self.favorite_models.remove(pos);
+        } else {
+            let label = if label.is_empty() { model } else { label };
+            self.favorite_models.insert(
+                0,
+                RecentModel {
+                    agent: agent.to_owned(),
+                    model: model.to_owned(),
+                    label: label.to_owned(),
+                },
+            );
+        }
+        self.remember();
+    }
+
     pub(in crate::desk) fn remember_recent_model(&mut self, agent: &str, model: &str, label: &str) {
         if agent.is_empty() || model.is_empty() {
             return;
@@ -752,10 +782,12 @@ impl Desk {
             let label = m["label"].as_str().unwrap_or(&id).to_owned();
             let desc = m["description"].as_str().unwrap_or_default().to_owned();
             let is_cur = agent == chat.agent && id == picked_id;
+            let is_fav = self.is_favorite_model(agent, &id);
             let cid = chat_id.clone();
             let ag = agent.to_owned();
             let pick_id = id.clone();
             let pick_label = label.clone();
+            let (fav_ag, fav_id, fav_lbl) = (agent.to_owned(), id.clone(), label.clone());
             let mut top: Vec<Element> = Vec::new();
             if show_icon {
                 top.push(agents::sign(theme, agent, 13.0));
@@ -776,6 +808,33 @@ impl Desk {
             if is_cur {
                 top.push(icon("checkmark", 11.0, theme.primary));
             }
+            if !id.is_empty() {
+                let star_hint = if is_fav {
+                    self.say("取消收藏模型", "Unfavorite model")
+                } else {
+                    self.say("收藏此模型", "Favorite model")
+                };
+                top.push(
+                    row([icon(
+                        if is_fav { "star.fill" } else { "star" },
+                        11.0,
+                        if is_fav {
+                            theme.warning
+                        } else {
+                            theme.muted_foreground.alpha(0.55)
+                        },
+                    )])
+                    .name(format!("star model {label}"))
+                    .hint(star_hint)
+                    .justify(Align::Center)
+                    .size(20.0, 20.0)
+                    .radius(5.0)
+                    .hover(theme.accent)
+                    .on_click(on(move |desk| {
+                        desk.toggle_favorite_model(&fav_ag, &fav_id, &fav_lbl);
+                    })),
+                );
+            }
             let mut col = vec![row(top).gap(6.0)];
             if !desc.is_empty() {
                 col.push(words(desc, 11.0, theme.muted_foreground).lines(1));
@@ -794,6 +853,78 @@ impl Desk {
         };
 
         let mut rows: Vec<Element> = Vec::new();
+
+        // Favorite (starred) models section right at the top when not searching.
+        if !searching {
+            let favs: Vec<&RecentModel> = self
+                .favorite_models
+                .iter()
+                .filter(|f| {
+                    providers.contains(&f.agent)
+                        && picker
+                            .filter_agent
+                            .as_deref()
+                            .is_none_or(|only| only == f.agent)
+                })
+                .collect();
+            if !favs.is_empty() {
+                rows.push(
+                    row([
+                        icon("star.fill", 10.0, theme.warning),
+                        words(
+                            self.say("收藏模型", "Favorites"),
+                            11.0,
+                            theme.muted_foreground,
+                        )
+                        .medium(),
+                    ])
+                    .gap(4.0)
+                    .pad(2.0, 8.0, 2.0, 8.0),
+                );
+                for f in favs {
+                    let is_cur = f.agent == chat.agent && f.model == picked_id;
+                    let cid = chat_id.clone();
+                    let ag = f.agent.clone();
+                    let mid = f.model.clone();
+                    let lbl = f.label.clone();
+                    let (u_ag, u_mid, u_lbl) = (f.agent.clone(), f.model.clone(), f.label.clone());
+                    let mut top = vec![
+                        agents::sign(theme, &f.agent, 13.0),
+                        words(&f.label, 12.5, theme.foreground).medium().grow(),
+                        words(agents::name(&f.agent), 10.5, theme.muted_foreground),
+                    ];
+                    if is_cur {
+                        top.push(icon("checkmark", 11.0, theme.primary));
+                    }
+                    top.push(
+                        row([icon("star.fill", 11.0, theme.warning)])
+                            .name(format!("unstar model {}", f.label))
+                            .hint(self.say("取消收藏模型", "Unfavorite model"))
+                            .justify(Align::Center)
+                            .size(20.0, 20.0)
+                            .radius(5.0)
+                            .hover(theme.accent)
+                            .on_click(on(move |desk| {
+                                desk.toggle_favorite_model(&u_ag, &u_mid, &u_lbl);
+                            })),
+                    );
+                    rows.push(
+                        row(top)
+                            .name(format!("favorite model {}", f.label))
+                            .gap(6.0)
+                            .pad(5.0, 8.0, 5.0, 8.0)
+                            .radius(7.0)
+                            .background_if(is_cur, theme.accent.alpha(0.6))
+                            .hover(theme.accent)
+                            .on_click(on(move |desk| {
+                                desk.switch_chat_model(&cid, &ag, &mid, &lbl);
+                                desk.close_model_picker(&cid);
+                            })),
+                    );
+                }
+                rows.push(line(theme.border).pad_y(2.0));
+            }
+        }
 
         // Recent models section when browsing all providers without a search query.
         if !searching && picker.filter_agent.is_none() && multi_provider {

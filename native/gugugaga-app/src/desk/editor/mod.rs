@@ -2,6 +2,7 @@
 //! disk meanwhile.
 
 mod advice;
+pub(super) mod block_doc;
 mod clash;
 mod complete;
 mod csv;
@@ -9,21 +10,27 @@ mod image;
 mod markdown;
 mod media;
 mod mermaid;
+pub(super) mod multitable;
 mod nav;
 mod notebook;
 mod page;
 mod pdf;
+pub(super) mod review_loop;
 pub(super) mod seek;
+pub(super) mod stage_docs;
 mod symbols;
 mod tidy;
 
 pub use self::csv::{is_csv, CsvMode, CsvState};
 pub use self::image::{is_svg, ImageState, SvgMode};
-pub use self::markdown::{MdFormat, MdMode, MdState, MdTemplate};
+pub use self::markdown::{DiagramEntry, MdFormat, MdMode, MdState, MdTemplate};
 pub use self::mermaid::{is_mermaid, MermaidMode, MermaidState};
+pub use self::multitable::is_multitable;
 pub use self::nav::EditorNav;
 pub use self::notebook::{is_notebook, NbMode, NotebookState};
 pub use self::pdf::is_pdf;
+pub use self::review_loop::ReviewLoopState;
+pub use self::stage_docs::DocStageState;
 
 use gugugaga_kit::editor::{Editor, Listener, Look, Mark, Spot, Stay};
 use gugugaga_kit::list::Place;
@@ -982,6 +989,27 @@ impl Desk {
             let mime = found["mimeType"].as_str().unwrap_or_default();
             let size_bytes = found["size"].as_u64().unwrap_or(0);
             document.asked = true;
+            let doc_path = document.path.clone();
+            let is_local = document.home.host.is_none();
+            if stage_docs::is_3d_model(&doc_path) && is_local {
+                let preview = self.backend.previews.file(
+                    crate::backend::MAIN,
+                    std::path::Path::new(&doc_path),
+                    "model/gltf-binary",
+                );
+                if let Some(url) = preview["mediaUrl"].as_str() {
+                    if let Some(document) = self.by_id(id) {
+                        document.content =
+                            Content::Media(media::MediaState::new_3d(url.to_owned(), size_bytes));
+                    }
+                    self.ensure_media_guest(id);
+                    self.load_doc_versions(&doc_path);
+                    return;
+                }
+            }
+            let Some(document) = self.by_id(id) else {
+                return;
+            };
             if mime == "application/pdf" || is_pdf(&document.path) {
                 let bytes = found["content"]
                     .as_str()
@@ -1019,6 +1047,7 @@ impl Desk {
                     document.image.height_px = (p.height * 2.0).round() as u32;
                 }
                 document.content = Content::Picture(pic);
+                self.load_doc_versions(&doc_path);
             } else {
                 document.content = Content::Other(size_bytes);
             }
@@ -1049,6 +1078,22 @@ impl Desk {
         document.round += 1;
         document.count_clashes();
         let path = document.path.clone();
+        if stage_docs::is_3d_model(&path) && document.home.host.is_none() {
+            let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let preview = self.backend.previews.file(
+                crate::backend::MAIN,
+                std::path::Path::new(&path),
+                "model/gltf+json",
+            );
+            if let Some(url) = preview["mediaUrl"].as_str() {
+                if let Some(doc) = self.by_id(id) {
+                    doc.content = Content::Media(media::MediaState::new_3d(url.to_owned(), sz));
+                }
+                self.ensure_media_guest(id);
+            }
+        }
+        self.ensure_multitable_loaded(&path);
+        self.load_doc_versions(&path);
         self.mark_document(&path);
         self.look_for_in_file(&path);
         self.compare_text_of(&path);
@@ -1362,6 +1407,7 @@ impl Desk {
         let (home, path) = (document.home.clone(), document.path.clone());
         let home = self.repo_around(&home, &path);
         self.look_at_repo(&home);
+        self.auto_snapshot_doc_version(&path);
         true
     }
 

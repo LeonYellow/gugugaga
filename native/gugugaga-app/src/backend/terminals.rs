@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::layout::{Effects, Leaf, Place};
 use super::{
-    document::write_whole, new_id, programs, shell, wire, wrappers, Answer, Backend, Call, Reply,
+    document::write_whole, new_id, programs, shell, wrappers, Answer, Backend, Call, Reply,
 };
 use crate::host::lock;
 use crate::report;
@@ -639,58 +639,6 @@ impl Terminals {
         }
     }
 
-    /// Attaches to a terminal, or starts one for a pane the interface made by itself.
-    fn spawn_for_page(&self, backend: &Backend, request: &Value) -> Answer {
-        let text = |name: &str| request[name].as_str().filter(|it| !it.is_empty());
-        if let Some(id) = text("sessionId") {
-            match self.attach(backend, id) {
-                Err(_) if request["attachOnlyView"] != true => {}
-                attached => return attached,
-            }
-        }
-        let workspace = text("worktreeId").unwrap_or_default();
-        let place = text("tabId").zip(text("leafId")).map(|(tab, leaf)| Place {
-            workspace: workspace.into(),
-            tab: tab.into(),
-            leaf: leaf.into(),
-        });
-        let id = format!("{workspace}@@{}", &new_id()[..8]);
-        let number = |name: &str, otherwise: u16| {
-            request[name]
-                .as_u64()
-                .map_or(otherwise, |it| it.min(2000) as u16)
-        };
-        let launch = Launch {
-            command: text("command").map(Into::into),
-            env: request["env"].as_object().cloned().unwrap_or_default(),
-            folder: None,
-        };
-        let folder = text("cwd")
-            .map(ToOwned::to_owned)
-            .or_else(|| backend.workspace_folder(workspace))
-            .unwrap_or_else(|| backend.home.to_string_lossy().into_owned());
-        let size = (number("cols", 80), number("rows", 24));
-        self.spawn(
-            backend,
-            &id,
-            place.as_ref(),
-            &folder,
-            text("shellOverride"),
-            size,
-            launch,
-        )?;
-        if let Some(place) = place {
-            backend.layout.change_leaf(backend, &place, |leaf| {
-                leaf.pty = Some(id.clone());
-                leaf.generation += 1;
-                leaf.status = None;
-            });
-        }
-        let mut attached = self.attach(backend, &id)?;
-        attached["isReattach"] = json!(false);
-        Ok(attached)
-    }
-
     /// The program in a terminal's foreground, as the user knows it.
     pub fn foreground(&self, backend: &Backend, id: &str) -> Option<String> {
         let found = self.processes(backend, id).ok()?;
@@ -848,27 +796,17 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         Reply::done()
     };
     Reply::ok(match call.channel.as_str() {
-        "pty:attachPane" | "pty:spawn" => {
-            let is_pane = call.channel == "pty:attachPane";
+        "pty:attachPane" => {
             return Reply::later(move || {
                 let terminals = &own.terminals;
-                let answer = if is_pane {
-                    terminals.attach_pane(&own, &request)
-                } else {
-                    terminals.spawn_for_page(&own, &request)
-                }?;
-                let shown = if is_pane {
-                    &answer["terminal"]
-                } else {
-                    &answer
-                };
-                if let Some(id) = shown["id"].as_str() {
+                let answer = terminals.attach_pane(&own, &request)?;
+                if let Some(id) = answer["terminal"]["id"].as_str() {
                     terminals.view(&own, id, window, |_| {});
                 }
                 Ok(answer)
             });
         }
-        "pty:write" | "pty:writeAccepted" => {
+        "pty:write" => {
             let data = first["data"].as_str().or_else(|| call.arg(1).as_str());
             if !id.is_empty() {
                 lock(&terminals.used).insert(id.clone());
@@ -882,7 +820,7 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             terminals.link(backend).tell(&read);
             return Reply::done();
         }
-        "pty:resize" | "pty:claimViewport" => {
+        "pty:resize" => {
             if let (Some(place), Some(columns), Some(rows)) = (
                 backend.layout.find(&id),
                 first["cols"].as_u64(),
@@ -901,17 +839,11 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             }
             return tell("resize");
         }
-        "pty:signal" => return tell("signal"),
         "pty:clearBuffer" => return tell("clear"),
         "pty:setHiddenRendererPty" => {
             // Inline images live in the window only, so a terminal that has some is followed on.
             let hidden = first["hidden"] == true && first["retainGraphics"] != true;
             terminals.view(backend, &id, window, |it| it.hidden = hidden);
-            return Reply::done();
-        }
-        "pty:setPtyDeliveryInterest" => {
-            let read = first["interested"] == true;
-            terminals.view(backend, &id, window, |it| it.read = read);
             return Reply::done();
         }
         "pty:terminalViewAttributes" => {
@@ -921,41 +853,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             link.tell(&json!({ "op": "colors", "colors": colors }));
             return Reply::done();
         }
-        "pty:kill" => {
-            terminals.stop(backend, &id);
-            return Reply::done();
-        }
-        "pty:getSize" => {
-            return Reply::later(move || {
-                let list = own.terminals.link(&own).ask(json!({ "op": "list" }))?;
-                let found = list
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|it| it["terminal"] == id.as_str());
-                Ok(found.map_or(
-                    Value::Null,
-                    |it| json!({ "cols": it["cols"], "rows": it["rows"] }),
-                ))
-            })
-        }
-        "pty:hasPty" => {
-            return Reply::later(move || Ok(json!(own.terminals.processes(&own, &id).is_ok())))
-        }
-        "pty:getGoneSessionIds" => {
-            return Reply::later(move || {
-                let ids = request["ids"]
-                    .as_array()
-                    .or_else(|| request.as_array())
-                    .cloned();
-                let gone = ids.unwrap_or_default().into_iter().filter(|id| {
-                    own.terminals
-                        .processes(&own, id.as_str().unwrap_or_default())
-                        .is_err()
-                });
-                Ok(gone.collect())
-            })
-        }
         "pty:listSessions" => {
             return Reply::later(move || {
                 let list = own.terminals.link(&own).ask(json!({ "op": "list" }))?;
@@ -964,30 +861,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                     "id": it["terminal"], "incarnationId": it["incarnation"], "pid": it["process"],
                     "cwd": it["folder"], "title": it["title"], "cols": it["cols"], "rows": it["rows"],
                 })).collect())
-            })
-        }
-        "pty:getForegroundProcess" | "pty:confirmForegroundProcess" => {
-            return Reply::later(move || {
-                let found = own.terminals.processes(&own, &id).unwrap_or_default();
-                Ok(found["foreground"].clone())
-            })
-        }
-        "pty:hasChildProcesses" => {
-            return Reply::later(move || {
-                let found = own.terminals.processes(&own, &id).unwrap_or_default();
-                Ok(json!(found["children"].as_u64().unwrap_or(0) > 0))
-            })
-        }
-        "pty:inspectProcess" => {
-            return Reply::later(move || {
-                let found = own.terminals.processes(&own, &id)?;
-                let children = found["children"].as_u64().unwrap_or(0) > 0;
-                Ok(json!({
-                    "foregroundProcess": found["foreground"],
-                    "hasChildProcesses": children,
-                    "childProcessEvidence": if children { "children" } else { "no-children" },
-                    "idleShellProven": !children && found["group"] == found["process"],
-                }))
             })
         }
         "pty:getCwd" => {
@@ -1012,41 +885,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                 }))
             })
         }
-        "pty:getAuthoritativeBufferSnapshotCapabilities" => first["ids"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|id| json!({ "id": id, "authoritative": true }))
-            .collect(),
-        "pty:declarePendingPaneSerializer" => json!(1),
-        "pty:sideEffectSnapshot" => Value::Null,
-        "pty:reportRendererDeliveryState" => {
-            json!({ "inFlightTotalChars": 0, "inFlightPtyCount": 0, "msSinceLastAck": null })
-        }
-        "pty:sleepAdmitted" => json!({ "admitted": true, "terminalHandle": null }),
-        "pty:getTerminalAttention" => json!({}),
-        "pty:claudeDiffPanelMayAutoOpen"
-        | "pty:openedBeforeClaudeAccounts"
-        | "pty:disableCodexSharedServerAutoStart"
-        | "pty:stopCodexSharedServer" => json!(false),
-        "pty:isCodexOnSharedServer" => json!("no"),
-        "pty:management:asyncIoHealth" => json!({ "state": "unverifiable" }),
-        "pty:management:macTccAttribution" => {
-            json!({ "health": "unknown", "folderAccessMismatch": null })
-        }
-        "pty:settlePaneSerializer"
-        | "pty:clearPendingPaneSerializer"
-        | "pty:rendererDispatcherReady"
-        | "pty:setActiveRendererPty"
-        | "pty:setRendererPtyVisible"
-        | "pty:serializeBuffer:response"
-        | "pty:reportGeometry"
-        | "pty:ackColdRestore"
-        | "pty:hiddenOutputRestoreApplied"
-        | "pty:deliveryResyncResponse"
-        | "pty:noteUserInput"
-        | "pty:cancelRunningWorkCheck"
-        | "pty:resetInputModes" => return Reply::ok(wire::undefined()),
         _ => return None,
     })
 }

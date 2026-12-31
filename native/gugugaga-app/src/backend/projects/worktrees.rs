@@ -929,9 +929,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                 args["worktreeId"].as_str().unwrap_or_default(),
             )
         }),
-        "worktrees:resolvePrBase" => {
-            Reply::later(move || resolve_review_base(&own.projects, &args, false))
-        }
         "worktrees:resolveMrBase" => {
             Reply::later(move || resolve_review_base(&own.projects, &args, true))
         }

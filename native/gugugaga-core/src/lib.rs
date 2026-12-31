@@ -9,4 +9,5 @@ pub mod document;
 pub mod lsp_codec;
 pub mod pricing;
 pub mod symbols;
+pub mod util;
 pub mod wire;

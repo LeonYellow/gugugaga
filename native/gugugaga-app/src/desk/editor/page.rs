@@ -72,6 +72,11 @@ impl Desk {
             return space();
         };
         let mut parts = vec![self.document_bar(document)];
+        if let Some(strip) = self.doc_stage_strip(document) {
+            parts.push(line(self.theme.border));
+            parts.push(strip);
+        }
+        parts.extend(self.doc_version_drawer(document));
         parts.extend(self.trouble_bar(document));
         parts.extend(self.clash_bar(document));
         parts.extend(self.advice_bar(document));
@@ -84,104 +89,125 @@ impl Desk {
         }
         let contrast = self.contrast_of(&document.path);
         let is_md = is_markdown(&document.path);
-        let content = match &document.content {
-            Content::Pdf(pdf) => self.pdf_view(document, pdf, (area.0, (area.1 - BAR).max(120.0))),
-            Content::Media(media) => self.media_view(document, media),
-            _ if is_csv(&document.path)
-                && document.is_text()
-                && document
-                    .csv
-                    .as_ref()
-                    .is_some_and(|c| c.mode == CsvMode::Table) =>
-            {
-                self.csv_view(document, area.0)
-            }
-            _ if is_notebook(&document.path)
-                && document.is_text()
-                && document
-                    .notebook
-                    .as_ref()
-                    .is_some_and(|n| n.mode == NbMode::Notebook) =>
-            {
-                self.notebook_view(document, area.0)
-            }
-            _ if is_svg(&document.path)
-                && document.is_text()
-                && document.image.svg_mode == SvgMode::Preview
-                && document.image.svg_thumb.is_some() =>
-            {
-                let pic = document.image.svg_thumb.as_ref().unwrap();
-                self.image_view(document, pic, (area.0, (area.1 - BAR).max(120.0)))
-            }
-            _ if is_mermaid(&document.path)
-                && document.is_text()
-                && document.mermaid.mode == MermaidMode::Preview =>
-            {
-                self.mermaid_preview(document, (area.0, (area.1 - BAR).max(120.0)))
-            }
-            _ if self.is_read(document) && document.blocks.is_some() => {
-                let main_view = self.reading(
-                    document,
-                    area.0 - if document.show_toc { 200.0 } else { 0.0 },
-                );
-                if let Some(toc) = self.md_toc_panel(document) {
-                    row([toc, upright_line(self.theme.border), main_view.grow()]).stretch()
-                } else {
-                    main_view
+        let content = if let Some(slides) = self.doc_slides_view(document) {
+            slides
+        } else if super::is_multitable(&document.path) {
+            self.multitable_view(&document.path)
+        } else if let Some(special) = self.special_document_view(document) {
+            special
+        } else {
+            match &document.content {
+                Content::Pdf(pdf) => {
+                    self.pdf_view(document, pdf, (area.0, (area.1 - BAR).max(120.0)))
                 }
-            }
-            Content::Editor(_) if contrast.is_some() => {
-                contrast.map_or_else(space, |it| self.single_view(it, area.0))
-            }
-            Content::Editor(editor)
-                if is_mermaid(&document.path) && document.mermaid.mode == MermaidMode::Split =>
-            {
-                self.mermaid_split(
-                    document,
-                    Rc::clone(editor),
-                    (area.0, (area.1 - BAR).max(120.0)),
-                )
-            }
-            Content::Editor(editor) => {
-                let editor: Rc<dyn Native> = Rc::<gugugaga_kit::editor::Editor>::clone(editor);
-                let mut layers = column([native(editor).name("editor")]);
-                if let Some(bar) = self.seek_bar(&Where::File(document.path.clone())) {
-                    layers = layers.with(bar);
-                }
-                if let Some(popup) = self.completion_popup_layer(document, area) {
-                    layers = layers.with(popup);
-                }
-                if let Some(hover) = self.hover_card_layer(document, area) {
-                    layers = layers.with(hover);
-                }
-                if is_md
-                    && matches!(document.md_mode, MdMode::Split | MdMode::Rich)
-                    && document.blocks.is_some()
+                Content::Media(media) => self.media_view(document, media),
+                _ if is_csv(&document.path)
+                    && document.is_text()
+                    && document
+                        .csv
+                        .as_ref()
+                        .is_some_and(|c| c.mode == CsvMode::Table) =>
                 {
-                    let toc_w = if document.show_toc { 200.0 } else { 0.0 };
-                    let preview = self.reading(document, ((area.0 - toc_w) * 0.5).max(160.0));
-                    let split_view = row([
-                        layers.share(1.0),
-                        upright_line(self.theme.border),
-                        preview.share(1.0),
-                    ])
-                    .stretch();
-                    if let Some(toc) = self.md_toc_panel(document) {
-                        row([toc, upright_line(self.theme.border), split_view.grow()]).stretch()
-                    } else {
-                        split_view
-                    }
-                } else {
-                    layers
+                    self.csv_view(document, area.0)
                 }
+                _ if is_notebook(&document.path)
+                    && document.is_text()
+                    && document
+                        .notebook
+                        .as_ref()
+                        .is_some_and(|n| n.mode == NbMode::Notebook) =>
+                {
+                    self.notebook_view(document, area.0)
+                }
+                _ if is_svg(&document.path)
+                    && document.is_text()
+                    && document.image.svg_mode == SvgMode::Preview
+                    && document.image.svg_thumb.is_some() =>
+                {
+                    let pic = document.image.svg_thumb.as_ref().unwrap();
+                    self.image_view(document, pic, (area.0, (area.1 - BAR).max(120.0)))
+                }
+                _ if is_mermaid(&document.path)
+                    && document.is_text()
+                    && document.mermaid.mode == MermaidMode::Preview =>
+                {
+                    self.mermaid_preview(document, (area.0, (area.1 - BAR).max(120.0)))
+                }
+                _ if self.is_read(document) && document.blocks.is_some() => {
+                    let main_w = area.0 - if document.show_toc { 200.0 } else { 0.0 };
+                    let main_view = if is_markdown(&document.path)
+                        && (document.md_mode == MdMode::Rich
+                            || document.text().is_some_and(|t| t.contains(":::columns")))
+                    {
+                        self.block_doc_view(document, main_w)
+                    } else {
+                        self.reading(document, main_w)
+                    };
+                    if let Some(toc) = self.md_toc_panel(document) {
+                        row([toc, upright_line(self.theme.border), main_view.grow()]).stretch()
+                    } else {
+                        main_view
+                    }
+                }
+                Content::Editor(_) if contrast.is_some() => {
+                    contrast.map_or_else(space, |it| self.single_view(it, area.0))
+                }
+                Content::Editor(editor)
+                    if is_mermaid(&document.path)
+                        && document.mermaid.mode == MermaidMode::Split =>
+                {
+                    self.mermaid_split(
+                        document,
+                        Rc::clone(editor),
+                        (area.0, (area.1 - BAR).max(120.0)),
+                    )
+                }
+                Content::Editor(editor) => {
+                    let editor: Rc<dyn Native> = Rc::<gugugaga_kit::editor::Editor>::clone(editor);
+                    let mut layers = column([native(editor).name("editor")]);
+                    if let Some(bar) = self.seek_bar(&Where::File(document.path.clone())) {
+                        layers = layers.with(bar);
+                    }
+                    if let Some(popup) = self.completion_popup_layer(document, area) {
+                        layers = layers.with(popup);
+                    }
+                    if let Some(hover) = self.hover_card_layer(document, area) {
+                        layers = layers.with(hover);
+                    }
+                    if is_md
+                        && matches!(document.md_mode, MdMode::Split | MdMode::Rich)
+                        && document.blocks.is_some()
+                    {
+                        let toc_w = if document.show_toc { 200.0 } else { 0.0 };
+                        let preview_w = ((area.0 - toc_w) * 0.5).max(160.0);
+                        let preview = if document.md_mode == MdMode::Rich {
+                            self.block_doc_view(document, preview_w)
+                        } else {
+                            self.reading(document, preview_w)
+                        };
+                        let split_view = row([
+                            layers.share(1.0),
+                            upright_line(self.theme.border),
+                            preview.share(1.0),
+                        ])
+                        .stretch();
+                        if let Some(toc) = self.md_toc_panel(document) {
+                            row([toc, upright_line(self.theme.border), split_view.grow()]).stretch()
+                        } else {
+                            split_view
+                        }
+                    } else {
+                        layers
+                    }
+                }
+                Content::Waiting | Content::Text(_) => space(),
+                Content::Picture(Some(picture)) => {
+                    self.image_view(document, picture, (area.0, (area.1 - BAR).max(120.0)))
+                }
+                Content::Picture(None) => self.unreadable(document, 0),
+                Content::Other(size) => self.unreadable(document, *size),
+                Content::Refused(reason) => self.refused_file(document, reason),
             }
-            Content::Waiting | Content::Text(_) => space(),
-            Content::Picture(Some(picture)) => {
-                self.image_view(document, picture, (area.0, (area.1 - BAR).max(120.0)))
-            }
-            Content::Picture(None) => self.unreadable(document, 0),
-            Content::Other(size) => self.unreadable(document, *size),
-            Content::Refused(reason) => self.refused_file(document, reason),
         };
         parts.push(content.grow());
         if let Some(peek) = self.peek_panel_view(document) {
@@ -302,34 +328,6 @@ impl Desk {
                 outline_hint,
                 Self::toggle_md_toc,
             ));
-            let short = document.short();
-            let note_count = self
-                .notes_of(&document.home)
-                .iter()
-                .filter(|n| n.path == short)
-                .count();
-            let doc_id = document.id;
-            let notes_label = if note_count > 0 {
-                format!("{note_count}")
-            } else {
-                String::new()
-            };
-            let mut note_btn_parts = vec![icon("text.bubble", 12.0, quiet)];
-            if !notes_label.is_empty() {
-                note_btn_parts.push(words(notes_label, 11.0, theme.foreground).medium());
-            }
-            parts.push(
-                row(note_btn_parts)
-                    .name("md-notes-btn")
-                    .hint(self.say("文档批注", "Markdown Notes"))
-                    .gap(4.0)
-                    .height(22.0)
-                    .pad_x(6.0)
-                    .radius(5.0)
-                    .background_if(document.show_notes, theme.accent)
-                    .hover(theme.accent)
-                    .on_click(on(move |desk: &mut Self| desk.toggle_md_notes(doc_id))),
-            );
         } else if is_csv(&document.path) && document.is_text() {
             let cur = document.csv.as_ref().map_or(CsvMode::Table, |c| c.mode);
             let way = |zh, en, mode: CsvMode| {
@@ -605,7 +603,8 @@ impl Desk {
     fn reading(&self, document: &Document, across: f64) -> Element {
         let blocks = document.blocks.clone().unwrap_or_default();
         let (theme, path) = (self.theme.clone(), document.path.clone());
-        let width = (across - 64.0).clamp(80.0, WIDEST);
+        let cap = self.doc_stage.width.px().max(WIDEST);
+        let width = (across - 64.0).clamp(80.0, cap);
         let copy_hint = self.say("复制代码", "Copy code");
         let source = document.short().to_owned();
         let offer = self.quoting(move |it| Quote {
@@ -622,6 +621,9 @@ impl Desk {
             crate::desk::enter(move |desk| desk.toggle_md_task(&p, idx));
         });
         let dark = self.theme.dark;
+        let serif = self.doc_stage.serif;
+        let focus_mode = self.doc_stage.focus_mode;
+        let base_size = if serif { TEXT + 1.5 } else { TEXT };
         let diagrams = Rc::new(self.diagram_entries_for(document));
         let row_of = move |at: usize| {
             let own = path.clone();
@@ -667,7 +669,7 @@ impl Desk {
             };
             let prose = Prose {
                 theme: &theme,
-                size: TEXT,
+                size: base_size,
                 follow,
                 copy: Rc::new(|text: String| gugugaga_kit::clipboard::write(&text)),
                 copy_hint,
@@ -682,10 +684,13 @@ impl Desk {
                 return space();
             };
             let style = gugugaga_kit::prose::ProseStyle {
+                line_height: if serif { 1.78 } else { 1.55 },
                 max_width: (width - 28.0).max(120.0),
                 ..Default::default()
             };
-            let shown = column([prose.block_with(block, true, None, &style, None)]).width(width);
+            let shown = column([prose.block_with(block, true, None, &style, None)])
+                .width(width)
+                .opacity(if focus_mode && at > 0 { 0.85 } else { 1.0 });
             row([shown]).justify(Align::Center).pad(0.0, 0.0, 12.0, 0.0)
         };
         let body = list(List {
@@ -710,6 +715,10 @@ impl Desk {
         } else {
             body
         }
+    }
+
+    pub(super) fn follow_from_public(&mut self, path: &str, link: &str) {
+        self.follow_from(path, link);
     }
 
     /// Goes where a link in a file leads.

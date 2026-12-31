@@ -224,24 +224,7 @@ fn semver_key(name: &str) -> Option<SemverKey> {
 }
 
 fn expand_tilde_dir(raw: &str, home: &Path) -> PathBuf {
-    if raw == "~" {
-        return home.to_path_buf();
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return home.join(rest.trim_start_matches(['/', '\\']));
-    }
-    if let Some(rest) = raw.strip_prefix("~\\") {
-        let trimmed = rest.trim_start_matches(['/', '\\']);
-        #[cfg(not(windows))]
-        {
-            return home.join(trimmed.replace('\\', "/"));
-        }
-        #[cfg(windows)]
-        {
-            return home.join(trimmed);
-        }
-    }
-    PathBuf::from(raw)
+    crate::platform::expand_tilde(raw, home)
 }
 
 /// Extracts `key = value` from an `.npmrc` or pnpm `rc` config text.

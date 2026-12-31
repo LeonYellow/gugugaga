@@ -133,6 +133,8 @@ pub const COMMANDS: &[Command] = &[
         &["Mod+Shift+A"], Needs::Markdown, Desk::open_markdown_note_dialog),
     command("view.history", "clock.arrow.circlepath", ("历史会话", "Session History"),
         &["Mod+Shift+Y"], Needs::Nothing, Desk::open_history),
+    command("view.mission", "target", ("任务指挥室与目标空间", "Mission Control & Goal Room"),
+        &[], Needs::Nothing, Desk::open_mission_control),
     command("worktree.palette", "command", ("命令面板…", "Command Palette…"),
         &["Mod+K"], Needs::Nothing, Desk::toggle_palette),
     command("worktree.quickOpen", "doc.text.magnifyingglass", ("快速打开文件…", "Go to File…"),
@@ -428,7 +430,11 @@ impl Desk {
             Needs::Writing => self.current_editor().is_some_and(|it| it.has_keyboard()),
             Needs::Text => self.can_seek(),
             Needs::Changes => self.can_be(Needs::Document) || self.current_comparison().is_some(),
-            Needs::Markdown => self.current_file().is_some_and(|it| is_markdown(&it)),
+            Needs::Markdown => self.current_document().is_some_and(|doc| {
+                is_markdown(&doc.path)
+                    && !self.is_read(doc)
+                    && doc.editor().is_some_and(|e| e.has_keyboard())
+            }),
             Needs::Files => self.side.has_keys || self.current_file().is_some(),
             Needs::Settings => self.mode == super::Mode::Settings,
         }
@@ -486,6 +492,9 @@ impl Desk {
         }
         if chord.is_plain() && chord.key == "Escape" && self.mode == super::Mode::Settings {
             super::enter(Desk::escape_settings);
+            return true;
+        }
+        if self.take_overview_key(chord) {
             return true;
         }
         if self.take_editor_overlay_key(chord) {
@@ -706,13 +715,16 @@ impl Desk {
                 own("sidebar.explorer.toggle"),
                 own("sidebar.sourceControl.toggle"),
                 own("sidebar.checks.toggle"),
+                own("sidebar.ports.toggle"),
                 line(),
                 own("view.activity"),
                 own("view.todos"),
                 own("view.issues"),
                 own("view.automations"),
                 own("view.history"),
+                own("view.mission"),
                 own("view.ssh"),
+                own("view.plugins"),
                 line(),
                 own("editor.markdownPreview"),
                 own("editor.toggleWordWrap"),

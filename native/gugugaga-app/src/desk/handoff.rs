@@ -324,7 +324,11 @@ impl Desk {
         };
         let agent = chat.agent.clone();
         let title = self.chat_names.get(chat_id).cloned().unwrap_or_default();
-        let folder = self.here().map(|h| h.folder).unwrap_or_default();
+        let folder = self
+            .chat_home(chat_id)
+            .or_else(|| self.here())
+            .map(|h| h.folder)
+            .unwrap_or_default();
         let local_excerpt = self.build_chat_context_text(chat_id);
         let target = self.preselect_handoff_agent(&agent);
         if let Some(t) = &target {

@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use std::sync::{Mutex, OnceLock};
 
-use super::{new_id, wire, Answer, Backend, Call, Reply};
+use super::{new_id, Answer, Backend, Call, Reply};
 use crate::host::lock;
 
 #[derive(Default)]
@@ -119,31 +119,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                         .begin_stream(|piece| runtime.begin(backend, &stream, &piece));
                     Ok(())
                 }
-                "agentCliUpdate.subscribe" => {
-                    runtime.begin(backend, &stream, &json!({ "agent": null }));
-                    Ok(())
-                }
-                "accounts.antigravityLoginSubscribe" => {
-                    runtime.begin(
-                        backend,
-                        &stream,
-                        &json!({ "loginRevision": 0, "followId": new_id() }),
-                    );
-                    Ok(())
-                }
-                "accounts.antigravityChatSignInSubscribe" => {
-                    runtime.begin(backend, &stream, &json!({ "revision": 0, "auth": { "signedIn": false, "account": null }, "flow": null }));
-                    Ok(())
-                }
-                "mcpServers.problems" => {
-                    runtime.begin(backend, &stream, &json!({ "problems": {} }));
-                    Ok(())
-                }
-                "orchestration.workerApprovalsSubscribe" => {
-                    runtime.begin(backend, &stream, &json!({ "type": "begin" }));
-                    runtime.send(backend, &stream, &json!({ "type": "complete" }));
-                    Ok(())
-                }
                 method => STREAMS
                     .iter()
                     .find_map(|begin| begin(backend, &stream))
@@ -223,7 +198,7 @@ fn run(backend: &Backend, request: &Value) -> Option<Reply> {
                     | "agentSession.rewind"
                     | "agentSession.fork"
             );
-    if quick || backend.answers.runtime(method).is_some() {
+    if quick {
         return Reply::ok(envelope(backend, call(backend, request)));
     }
     let (own, request) = (backend.clone(), request.clone());
@@ -270,14 +245,8 @@ pub fn call(backend: &Backend, request: &Value) -> Answer {
             if let Some(answer) = METHODS.iter().find_map(|it| it(backend, method, params)) {
                 return answer;
             }
-            match backend.answers.runtime(method) {
-                Some(Value::Null) => Ok(wire::undefined()),
-                Some(known) => Ok(known.clone()),
-                None => {
-                    eprintln!("[backend] no method {method}");
-                    Err(format!("{method} is not available yet"))
-                }
-            }
+            eprintln!("[backend] no method {method}");
+            Err(format!("{method} is not available yet"))
         }
     }
 }

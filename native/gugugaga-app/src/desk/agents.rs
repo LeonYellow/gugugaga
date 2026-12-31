@@ -994,14 +994,6 @@ impl Desk {
                 move |desk| desk.open_new_tab_search(g_search.clone()),
             )
             .symbol("magnifyingglass");
-            let here_session = group.clone();
-            let new_session = item(desk.say("新建会话", "New Session"), move |desk| {
-                if let Some(ws) = desk.workspace.clone() {
-                    desk.new_workspace_session(&ws, Some(&here_session));
-                }
-            })
-            .symbol("square.and.pencil")
-            .shortcut(desk.keymap.of("tab.newSession"));
             let here = group.clone();
             let terminal = item(desk.say("新建终端", "New Terminal"), move |desk| {
                 desk.focus_group(&here);
@@ -1028,7 +1020,6 @@ impl Desk {
             let mut items: Vec<Item> = vec![
                 search.into(),
                 Item::Line,
-                new_session.into(),
                 terminal.shortcut(desk.keymap.of("tab.newTerminal")).into(),
                 new_md.into(),
                 open_md.into(),

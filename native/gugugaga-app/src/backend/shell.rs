@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use super::{wire, Answer, Backend, Call, Reply, MAIN};
 use crate::host::lock;
 
-pub const VERSION: &str = "0.1.5";
+pub const VERSION: &str = "0.1.6";
 /// Where pasted pictures wait for the program they were pasted into, and where those are kept that a
 /// chat can name for as long as it lives.
 const PASTE_FOLDER: &str = "gugugaga-pastes";
@@ -261,57 +261,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
     let window = call.window;
     let shell = &backend.shell;
     Reply::ok(match call.channel.as_str() {
-        "app:getSystemLanguageDetection" => {
-            let tag = shell.languages().into_iter().next().unwrap_or_default();
-            json!({ "detectedTag": tag, "status": "supported", "locale": locale(&tag), "source": "native" })
-        }
-        "app:getIdentity" => json!({ "name": "GuguGaga", "isDev": false }),
-        "app:getKeyboardInputSourceId" => return Reply::later(|| Ok(input_source())),
-        "app:getLocalHostname" => {
-            #[cfg(windows)]
-            return Reply::later(|| {
-                if let Ok(name) = std::env::var("COMPUTERNAME") {
-                    if !name.trim().is_empty() {
-                        return Ok(json!(name.trim()));
-                    }
-                }
-                run("hostname", &[])
-            });
-            #[cfg(not(windows))]
-            return Reply::later(|| run("/bin/hostname", &["-s"]));
-        }
-        "app:stage-before-unload-sync" => {
-            let capture = call.arg(0);
-            for part in capture["sessions"].as_array().into_iter().flatten() {
-                if part["hostId"].as_str().is_none_or(|host| host == "local") {
-                    backend.session.patch(&part["state"], &Value::Null);
-                }
-            }
-            if capture["ui"].is_object() {
-                backend.preferences.change_ui(&capture["ui"]);
-            }
-            json!({ "ok": true })
-        }
-        "app:await-before-unload-checkpoint" => {
-            backend.flush();
-            json!({ "ok": true })
-        }
-        "app:quit" => {
-            quit(backend);
-            return Reply::done();
-        }
-        "window:isActive" => json!(shell.is_focused()),
-        "window:isShown" => json!(shell.window(window)["visible"] != false),
-        "window:isMaximized" => json!(shell.window(window)["maximized"] == true),
-        "window:minimize" => {
-            backend.tell_shell(json!({ "op": "window.minimize", "win": window }));
-            return Reply::done();
-        }
-        "window:maximize" => {
-            let on = shell.window(window)["maximized"] != true;
-            backend.tell_shell(json!({ "op": "window.maximize", "win": window, "on": on }));
-            return Reply::done();
-        }
         "window:request-close" => {
             request_close(backend, window.max(MAIN));
             return Reply::done();
@@ -329,23 +278,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             backend.tell_shell(json!({ "op": "window.focus", "win": window }));
             return Reply::done();
         }
-        "window:close-request-received"
-        | "history-swipe:availability"
-        | "crashReports:recordBreadcrumb"
-        | "crashReports:recordRendererError"
-        | "nativeChat:publishVisualGuestTheme"
-        | "app:native-unload-received"
-        | "app:native-unload-prepared"
-        | "app:setWindowMaterialSuppressed"
-        | "ui:sleepingMailSnapshot"
-        | "ui:sleepingMailAvailability"
-        | "ui:sync-window-chrome"
-        | "ui:window-revealed"
-        | "ui:setTerminalInputFocused"
-        | "ui:setFloatingFocus"
-        | "ui:setMarkdownEditorFocused"
-        | "ui:setSandboxedFrameFocused"
-        | "ui:setShortcutRecorderFocused" => return Reply::done(),
         "app:setUnreadDockBadgeCount" => {
             let count = call.arg(0).as_u64().unwrap_or(0);
             let text = if count > 0 {
@@ -356,29 +288,11 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             backend.tell_shell(json!({ "op": "app.badge", "text": text }));
             return Reply::done();
         }
-        "ui:performNativePaste" => {
-            backend.tell_shell(json!({ "op": "app.action", "name": "paste" }));
-            return Reply::done();
-        }
-        "ui:performNativeSelectionAction" => {
-            backend.tell_shell(json!({ "op": "app.action", "name": call.arg(0) }));
-            json!(true)
-        }
-        "updater:getVersion" => json!(VERSION),
-        "updater:check" => {
-            backend.emit(
-                window,
-                "updater:status",
-                &json!([{ "state": "not-available", "userInitiated": true }]),
-            );
-            return Reply::done();
-        }
-        "shell:openUrl" | "shell:openMailto" | "shell:openForwardedUrl" => {
+        "shell:openUrl" => {
             let url = call.arg(0).as_str().unwrap_or(call.text("url"));
             open_link(url);
             return Reply::done();
         }
-        "shell:pathExists" => json!(path(call.arg(0)).exists()),
         "shell:pathsExist" => call
             .arg(0)
             .as_array()
@@ -386,7 +300,7 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             .flatten()
             .map(|it| path(it).exists())
             .collect(),
-        "shell:openPath" | "shell:openFilePath" | "shell:openFileUri" => {
+        "shell:openPath" => {
             let target = call.arg(0).as_str().unwrap_or_default().to_owned();
             return Reply::later(move || open(&[&target]));
         }
@@ -396,7 +310,12 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         }
         "shell:openInExternalEditor" => {
             let target = path(call.arg(0)).to_string_lossy().into_owned();
-            let command = call.arg(1).as_str().unwrap_or("code").to_owned();
+            let command = call
+                .arg(1)
+                .as_str()
+                .or_else(|| call.arg(0)["command"].as_str())
+                .unwrap_or("code")
+                .to_owned();
             return Reply::later(move || {
                 #[cfg(windows)]
                 {
@@ -421,6 +340,104 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                         .map(|_| json!({ "ok": true }))
                         .map_err(|error| error.to_string())
                 }
+            });
+        }
+        "shell:openPrivacySettings" => {
+            return Reply::later(move || {
+                #[cfg(target_os = "macos")]
+                {
+                    open(&[
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                    ])
+                }
+                #[cfg(windows)]
+                {
+                    open(&["ms-settings:privacy"])
+                }
+                #[cfg(all(not(target_os = "macos"), not(windows)))]
+                {
+                    Err("System privacy settings shortcut is not available on this OS.".into())
+                }
+            });
+        }
+        "shell:captureArea" => {
+            return Reply::later(move || {
+                let out_path =
+                    std::env::temp_dir().join(format!("gugugaga-area-shot-{}.png", super::now()));
+                #[cfg(target_os = "macos")]
+                {
+                    let mut cmd = std::process::Command::new("screencapture");
+                    cmd.args(["-i", "-x", out_path.to_str().unwrap_or_default()]);
+                    let _ = super::finish::run_timeout(cmd, std::time::Duration::from_secs(60));
+                    if out_path.is_file() {
+                        Ok(json!({ "ok": true, "path": out_path.to_string_lossy() }))
+                    } else {
+                        Ok(json!({ "ok": false, "cancelled": true }))
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let ps = format!(
+                        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+                         $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; \
+                         $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); \
+                         $g=[System.Drawing.Graphics]::FromImage($bmp); \
+                         $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); \
+                         $bmp.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png); \
+                         $g.Dispose(); $bmp.Dispose()",
+                        out_path.to_string_lossy().replace('\'', "''"),
+                    );
+                    let mut cmd = std::process::Command::new("powershell");
+                    cmd.args(["-NoProfile", "-Command", &ps]);
+                    crate::platform::hide_console(&mut cmd);
+                    let _ = super::finish::run_timeout(cmd, std::time::Duration::from_secs(10));
+                    if out_path.is_file() {
+                        Ok(json!({ "ok": true, "path": out_path.to_string_lossy() }))
+                    } else {
+                        Ok(json!({ "ok": false, "cancelled": true }))
+                    }
+                }
+                #[cfg(all(not(target_os = "macos"), not(windows)))]
+                Ok(json!({ "ok": false, "error": "Unsupported platform for screen capture" }))
+            });
+        }
+        "net:diagnoseEgress" => {
+            return Reply::later(move || {
+                use std::net::{TcpStream, ToSocketAddrs};
+                use std::time::Duration;
+                let env_get = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
+                let http_proxy = env_get("HTTPS_PROXY")
+                    .or_else(|| env_get("https_proxy"))
+                    .or_else(|| env_get("HTTP_PROXY"))
+                    .or_else(|| env_get("http_proxy"))
+                    .or_else(|| env_get("ALL_PROXY"))
+                    .or_else(|| env_get("all_proxy"));
+                let extra_ca = env_get("NODE_EXTRA_CA_CERTS");
+                let probe = |host: &str| -> Value {
+                    let start = std::time::Instant::now();
+                    let addr = match format!("{host}:443").to_socket_addrs() {
+                        Ok(mut it) => it.next(),
+                        Err(e) => {
+                            return json!({ "host": host, "ok": false, "stage": "dns", "error": e.to_string() })
+                        }
+                    };
+                    let Some(sock) = addr else {
+                        return json!({ "host": host, "ok": false, "stage": "dns", "error": "no address" });
+                    };
+                    match TcpStream::connect_timeout(&sock, Duration::from_millis(2500)) {
+                        Ok(_) => {
+                            json!({ "host": host, "ok": true, "ms": start.elapsed().as_millis() as u64 })
+                        }
+                        Err(e) => {
+                            json!({ "host": host, "ok": false, "stage": "tcp", "error": e.to_string() })
+                        }
+                    }
+                };
+                Ok(json!({
+                    "proxy": http_proxy,
+                    "extraCa": extra_ca,
+                    "probes": [probe("api.openai.com"), probe("api.anthropic.com")],
+                }))
             });
         }
         channel if channel.starts_with("shell:pick") => return pick(backend, call),
@@ -531,40 +548,6 @@ pub fn open_link(url: &str) {
     }
 }
 
-fn locale(tag: &str) -> &'static str {
-    const KNOWN: [&str; 9] = ["ja", "ko", "es", "fr", "de", "pt", "ru", "tr", "en"];
-    let lower = tag.to_lowercase();
-    if lower.starts_with("zh") {
-        let traditional = ["hant", "tw", "hk", "mo"]
-            .iter()
-            .any(|it| lower.contains(it));
-        return if traditional { "zh-Hant" } else { "zh" };
-    }
-    KNOWN
-        .into_iter()
-        .find(|it| lower.starts_with(it))
-        .unwrap_or("en")
-}
-
-fn input_source() -> Value {
-    #[cfg(target_os = "macos")]
-    {
-        run(
-            "/usr/bin/defaults",
-            &[
-                "read",
-                "com.apple.HIToolbox",
-                "AppleCurrentKeyboardLayoutInputSourceID",
-            ],
-        )
-        .unwrap_or_default()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Value::Null
-    }
-}
-
 /// The families installed on this computer, for the font settings.
 pub fn fonts() -> Vec<String> {
     #[cfg(target_os = "macos")]
@@ -574,7 +557,10 @@ pub fn fonts() -> Vec<String> {
             "/System/Library/Fonts/Supplemental",
             "/Library/Fonts",
         ];
-        let home = std::env::var("HOME").unwrap_or_default() + "/Library/Fonts";
+        let home = crate::platform::home_dir()
+            .join("Library/Fonts")
+            .to_string_lossy()
+            .into_owned();
         let mut names: Vec<String> = folders
             .into_iter()
             .chain([home.as_str()])
@@ -677,7 +663,10 @@ fn pick(backend: &Backend, call: &Call) -> Option<Reply> {
         "shell:pickAudio" => &["mp3", "wav", "m4a", "aiff", "ogg", "flac"],
         _ => &[],
     };
-    let folder = call.channel == "shell:pickDirectory";
+    let folder = matches!(
+        call.channel.as_str(),
+        "shell:pickDirectory" | "shell:pickFolder"
+    );
     let many = call.channel == "shell:pickAttachments";
     let is_icon = call.channel == "shell:pickRepoIconImage";
     let is_program = call.channel == "shell:pickProgram";
@@ -717,9 +706,6 @@ fn clipboard(backend: &Backend, call: &Call) -> Option<Reply> {
     let backend = backend.clone();
     let read = move |backend: &Backend| backend.ask_shell(json!({ "op": "clipboard.read" }));
     match call.channel.as_str() {
-        "clipboard:readText" => {
-            Reply::later(move || Ok(json!(read(&backend)["text"].as_str().unwrap_or_default())))
-        }
         "clipboard:readPasteContent" => Reply::later(move || {
             let content = read(&backend);
             let html = content["html"].as_str().unwrap_or_default();
@@ -730,14 +716,6 @@ fn clipboard(backend: &Backend, call: &Call) -> Option<Reply> {
                 "linkHtml": if links { html } else { "" },
                 "hasImage": content["png"].is_string(),
             }))
-        }),
-        "clipboard:readSelectionText" => Reply::ok(json!("")),
-        "clipboard:hasImage" => Reply::later(move || Ok(json!(read(&backend)["png"].is_string()))),
-        "clipboard:readImageThumbnail" => Reply::later(move || {
-            Ok(match read(&backend)["png"].as_str() {
-                Some(png) => json!({ "dataUrl": format!("data:image/png;base64,{png}") }),
-                None => Value::Null,
-            })
         }),
         "clipboard:saveImageAsTempFile" => Reply::later(move || {
             let png = wire::as_bytes(&first["png"])
@@ -769,14 +747,6 @@ fn clipboard(backend: &Backend, call: &Call) -> Option<Reply> {
                 save_paste(&folder, "txt", text.as_bytes())
             }
         }),
-        "clipboard:writeText"
-        | "clipboard:writeTerminalText"
-        | "clipboard:writeSecretText"
-        | "clipboard:writeSelectionText" => Reply::later(move || {
-            let text = first.as_str().or_else(|| first["text"].as_str());
-            backend.ask_shell(json!({ "op": "clipboard.write", "text": text }));
-            Ok(wire::undefined())
-        }),
         "clipboard:writeImage" => Reply::later(move || {
             let data = first.as_str().or_else(|| first["dataUrl"].as_str());
             let png = data
@@ -784,6 +754,12 @@ fn clipboard(backend: &Backend, call: &Call) -> Option<Reply> {
                 .map(|it| it.1);
             backend.ask_shell(json!({ "op": "clipboard.write", "png": png }));
             Ok(wire::undefined())
+        }),
+        "clipboard:writeHtml" => Reply::later(move || {
+            let html = first["html"].as_str().unwrap_or_default().to_owned();
+            let plain = first["plain"].as_str().unwrap_or(&html).to_owned();
+            backend.ask_shell(json!({ "op": "clipboard.write", "html": html, "text": plain }));
+            Ok(json!({ "ok": true, "rich": true }))
         }),
         _ => None,
     }
@@ -846,19 +822,6 @@ fn choose(backend: &Backend, item: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn maps_system_languages() {
-        for (tag, expected) in [
-            ("zh-Hans-CN", "zh"),
-            ("zh-Hant-TW", "zh-Hant"),
-            ("zh-HK", "zh-Hant"),
-        ] {
-            assert_eq!(locale(tag), expected);
-        }
-        assert_eq!(locale("pt-BR"), "pt");
-        assert_eq!(locale("nl-NL"), "en");
-    }
 
     #[test]
     fn distinguishes_visible_pane_from_background_tab() {

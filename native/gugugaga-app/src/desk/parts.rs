@@ -279,6 +279,9 @@ impl Desk {
             || self.pasted_preview.is_some()
             || self.rewind_preview.is_some()
             || self.goal_modal.is_some()
+            || self.fork_prompt_modal.is_some()
+            || self.export_modal.is_some()
+            || self.distribute_modal.is_some()
             || self.status_bar.resources.open
             || self.handoff.is_some()
             || self.fork_modal.is_some()
@@ -330,6 +333,9 @@ impl Desk {
         self.pasted_preview = None;
         self.rewind_preview = None;
         self.goal_modal = None;
+        self.fork_prompt_modal = None;
+        self.export_modal = None;
+        self.distribute_modal = None;
         self.status_bar.resources.open = false;
         self.handoff = None;
         self.fork_modal = None;

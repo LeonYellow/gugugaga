@@ -179,6 +179,32 @@ impl Desk {
             width,
             (self.size.height - self.status_bar_height()).max(0.0),
         );
+        let group_count = Self::split_group_count(&split);
+        if group_count <= 1 {
+            self.stage.maximized_group = None;
+            self.stage.force_unfolded = false;
+        }
+        if let Some(max_gid) = self
+            .stage
+            .maximized_group
+            .clone()
+            .filter(|gid| group_count > 1 && room.groups.iter().any(|g| &g.0 == gid))
+        {
+            let strip_bar = self.group_strip_bar(&room, &workspace);
+            let only = self.group(
+                &room,
+                &workspace,
+                &max_gid,
+                (area.0, (area.1 - 29.0).max(120.0)),
+                (true, true),
+            );
+            return column([strip_bar, line(theme.border), only.grow()])
+                .background(theme.background);
+        }
+        if group_count > 1 && area.0 < super::stage::NARROW_FOLD_WIDTH && !self.stage.force_unfolded
+        {
+            return self.narrow_folded_room(&room, &workspace, area);
+        }
         let first = split.all().first().map(|it| (*it).to_owned());
         let last = corner(&split).to_owned();
         let groups = self.divided(&split, area, "groups", "", &mut |desk, group, area| {
@@ -186,6 +212,116 @@ impl Desk {
             desk.group(&room, &workspace, group, area, (leading, last == group))
         });
         column([groups.grow()]).background(theme.background)
+    }
+
+    /// Top Multi-Group Chip Strip rendered whenever a workspace has 2+ split groups.
+    fn group_strip_bar(&self, room: &Room, workspace: &str) -> Element {
+        let theme = &self.theme;
+        let current = self.current_group(workspace);
+        let mut chips: Vec<Element> = Vec::new();
+        for (idx, (gid, _)) in room.groups.iter().enumerate() {
+            let is_cur = current.as_deref() == Some(gid.as_str());
+            let is_max = self.stage.maximized_group.as_deref() == Some(gid.as_str());
+            let (total, active) = self.group_live_counts(room, gid);
+            let name = if idx == 0 {
+                self.say("默认分组", "Default").to_owned()
+            } else if self.chinese {
+                format!("分组 {}", idx + 1)
+            } else {
+                format!("Group {}", idx + 1)
+            };
+            let g_pick = gid.clone();
+            let mut parts = vec![words(
+                format!("{name} · {total}"),
+                11.0,
+                if is_cur {
+                    theme.primary_foreground
+                } else {
+                    theme.foreground
+                },
+            )
+            .medium()];
+            if active > 0 {
+                parts.push(row([]).size(5.5, 5.5).radius(3.0).background(if is_cur {
+                    theme.primary_foreground
+                } else {
+                    theme.info
+                }));
+            }
+            if is_max {
+                parts.push(icon(
+                    "arrow.up.left.and.arrow.down.right",
+                    9.0,
+                    if is_cur {
+                        theme.primary_foreground
+                    } else {
+                        theme.primary
+                    },
+                ));
+            }
+            chips.push(
+                row(parts)
+                    .name(format!("group chip {}", idx + 1))
+                    .gap(5.0)
+                    .height(21.0)
+                    .pad_x(8.0)
+                    .radius(6.0)
+                    .background(if is_cur {
+                        theme.primary
+                    } else {
+                        theme.muted.alpha(0.55)
+                    })
+                    .hover(if is_cur { theme.primary } else { theme.accent })
+                    .on_click(on(move |desk| {
+                        if desk.stage.maximized_group.is_some() {
+                            desk.stage.maximized_group = Some(g_pick.clone());
+                        }
+                        desk.focus_group(&g_pick);
+                    })),
+            );
+        }
+        chips.push(
+            row([
+                icon("plus", 10.0, theme.muted_foreground),
+                words(self.say("分组", "Group"), 11.0, theme.muted_foreground),
+            ])
+            .name("add split group chip")
+            .hint(self.say("新建右侧分屏分组", "Create a new split group"))
+            .gap(3.0)
+            .height(21.0)
+            .pad_x(7.0)
+            .radius(6.0)
+            .hover(theme.accent)
+            .on_click(on(|desk| desk.split_right_group(None))),
+        );
+        chips.push(space());
+        if self.stage.maximized_group.is_some() {
+            chips.push(
+                button(
+                    theme,
+                    self.say("退出最大化", "Restore Split"),
+                    Kind::Secondary,
+                    on(|desk| desk.stage.maximized_group = None),
+                )
+                .height(20.0),
+            );
+        } else {
+            chips.push(
+                button(
+                    theme,
+                    self.say("互换分屏", "Swap Panes"),
+                    Kind::Quiet,
+                    on(Desk::swap_split_groups),
+                )
+                .height(20.0),
+            );
+        }
+        row(chips)
+            .name("multi group strip")
+            .gap(5.0)
+            .height(28.0)
+            .pad_x(8.0)
+            .background(theme.card)
     }
 
     /// Lays out a split, down to its single parts.
@@ -327,6 +463,17 @@ impl Desk {
         } else {
             json!({ "type": "setPaneRatios", "workspace": workspace, "tabId": key, "ratios": ratios })
         });
+    }
+
+    pub(super) fn group_area(
+        &mut self,
+        room: &Room,
+        workspace: &str,
+        group: &str,
+        area: (f64, f64),
+        ends: (bool, bool),
+    ) -> Element {
+        self.group(room, workspace, group, area, ends)
     }
 
     fn group(

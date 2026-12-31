@@ -41,22 +41,7 @@ fn is_name(at: &str) -> bool {
         && !at.chars().any(odd)
 }
 
-fn decoded(text: &str) -> String {
-    let mut bytes = Vec::new();
-    let mut rest = text.as_bytes();
-    while let Some((first, after)) = rest.split_first() {
-        let code = after.get(..2).filter(|_| *first == b'%');
-        let code = code.and_then(|it| std::str::from_utf8(it).ok());
-        if let Some(byte) = code.and_then(|it| u8::from_str_radix(it, 16).ok()) {
-            bytes.push(byte);
-            rest = &after[2..];
-        } else {
-            bytes.push(*first);
-            rest = after;
-        }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
+use gugugaga_core::util::percent_decode as decoded;
 
 impl Address {
     /// Reads `owner/repo`, an address, or a link to a page of a repository. `#` names a version.

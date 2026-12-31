@@ -35,6 +35,7 @@ mod link_peek;
 mod link_scan;
 mod links;
 mod marks;
+mod mission;
 mod model;
 mod newcomer;
 mod order;
@@ -54,6 +55,7 @@ mod shelf;
 mod side;
 mod sidebar;
 mod spaces;
+mod stage;
 mod statusbar;
 mod strangers;
 mod strip;
@@ -119,6 +121,7 @@ pub enum Mode {
     Workspace,
     Chat,
     History,
+    Mission,
     Settings,
 }
 
@@ -168,8 +171,11 @@ pub struct Desk {
     global_chats: HashMap<String, chat::GlobalChat>,
     /// Recently chosen `(agent, model)` pairs for the unified model picker.
     recent_models: Vec<chat::RecentModel>,
+    /// User-starred favorite `(agent, model)` pairs persisted in `ui.json`.
+    favorite_models: Vec<chat::RecentModel>,
     /// Whether the sidebar recent chats list is expanded beyond its compact cap.
     show_all_chats: bool,
+    mission: mission::MissionState,
     /// What the agents in terminals do, by their panes.
     agents: HashMap<String, Agent>,
     seen: seen::Seen,
@@ -218,6 +224,8 @@ pub struct Desk {
     documents: Vec<Document>,
     nav: editor::EditorNav,
     md: editor::MdState,
+    doc_stage: editor::DocStageState,
+    review_loop: editor::ReviewLoopState,
     comparisons: Vec<Comparison>,
     clashes: Vec<clashes::Review>,
     graphs: graph::Graphs,
@@ -247,6 +255,9 @@ pub struct Desk {
     pasted_preview: Option<chat::PastedPreview>,
     rewind_preview: Option<chat::RewindPreviewModal>,
     goal_modal: Option<chat::GoalModal>,
+    fork_prompt_modal: Option<chat::ForkPromptModal>,
+    export_modal: Option<chat::export::ExportModal>,
+    distribute_modal: Option<chat::distribute::DistributeModal>,
     handoff: Option<handoff::HandoffModal>,
     fork_modal: Option<handoff::ForkModal>,
     launch_modal: Option<agents::LaunchOptionsModal>,
@@ -258,6 +269,7 @@ pub struct Desk {
     sidebar_place: Rc<RefCell<Option<Place>>>,
     walk: sidebar::Walk,
     status_bar: statusbar::StatusBarState,
+    stage: stage::StageState,
     quick: quick::QuickState,
     /// Projects, sections and workspaces of which nothing below is shown. Groups know this of
     /// themselves.
@@ -450,7 +462,9 @@ pub fn open(
         active_chat: None,
         global_chats: HashMap::new(),
         recent_models: Vec::new(),
+        favorite_models: Vec::new(),
         show_all_chats: false,
+        mission: mission::MissionState::default(),
         agents: HashMap::new(),
         seen: seen::Seen::default(),
         over: HashSet::new(),
@@ -483,6 +497,8 @@ pub fn open(
         documents: Vec::new(),
         nav: editor::EditorNav::default(),
         md: editor::MdState::default(),
+        doc_stage: editor::DocStageState::default(),
+        review_loop: editor::ReviewLoopState::default(),
         comparisons: Vec::new(),
         clashes: Vec::new(),
         graphs: graph::Graphs::default(),
@@ -506,6 +522,9 @@ pub fn open(
         pasted_preview: None,
         rewind_preview: None,
         goal_modal: None,
+        fork_prompt_modal: None,
+        export_modal: None,
+        distribute_modal: None,
         handoff: None,
         fork_modal: None,
         launch_modal: None,
@@ -516,6 +535,7 @@ pub fn open(
         sidebar_place: Rc::default(),
         walk: sidebar::Walk::default(),
         status_bar: statusbar::StatusBarState::default(),
+        stage: stage::StageState::default(),
         quick: quick::QuickState::default(),
         folded: HashSet::new(),
         shelf_open: false,
@@ -783,7 +803,12 @@ impl Desk {
         }
         match self.mode {
             Mode::Chat => {
-                parts.push(self.global_chat_page().grow().key("global-chat"));
+                let stage_el = stage::maybe_inset_stage(
+                    &self.theme,
+                    self.stage.layout,
+                    self.global_chat_page(),
+                );
+                parts.push(stage_el.grow().key("global-chat"));
                 if let Some(panel) = self.side_panel() {
                     parts.extend([self.side_edge(), panel]);
                 }
@@ -791,11 +816,16 @@ impl Desk {
             Mode::History => {
                 parts.push(self.history_page().grow().key("history"));
             }
+            Mode::Mission => {
+                parts.push(self.mission_page().grow().key("mission"));
+            }
             Mode::Settings => {
                 parts.push(self.settings_page().grow().key("settings"));
             }
             Mode::Workspace => {
-                parts.push(self.room().key("room").grow());
+                let room = self.room().key("room");
+                let center = stage::maybe_inset_stage(&self.theme, self.stage.layout, room);
+                parts.push(center.grow());
                 if let Some(panel) = self.side_panel() {
                     parts.extend([self.side_edge(), panel]);
                 }
@@ -816,6 +846,7 @@ impl Desk {
                 .key("desk")
         };
         let mut layers = vec![base];
+        layers.extend(self.turn_island_layer());
         layers.extend(self.offer_layer());
         layers.extend(self.model_picker_layer());
         layers.extend(self.peek_layer());
@@ -830,6 +861,10 @@ impl Desk {
         layers.extend(self.pasted_preview_layer());
         layers.extend(self.rewind_preview_layer());
         layers.extend(self.goal_modal_layer());
+        layers.extend(self.fork_prompt_modal_layer());
+        layers.extend(self.export_modal_layer());
+        layers.extend(self.distribute_modal_layer());
+        layers.extend(self.global_review_drawer_layer());
         layers.extend(self.resources_modal_layer());
         layers.extend(self.handoff_layer());
         layers.extend(self.fork_modal_layer());
@@ -916,6 +951,7 @@ impl Desk {
             }
             desk.side.restore(&ui);
             desk.status_bar.restore(&ui);
+            desk.stage.restore(&ui);
             desk.zoom.restore(&ui);
             desk.fit_window();
             desk.choices.restore(&ui);
@@ -930,6 +966,12 @@ impl Desk {
             }
             desk.inbox.open = own["inbox"] == true;
             desk.recent_models = own["recentModels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(chat::RecentModel::read)
+                .collect();
+            desk.favorite_models = own["favoriteModels"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -1126,6 +1168,7 @@ impl Desk {
             }
             "ui:toggleLeftSidebar" => self.toggle_sidebar(),
             "terminal:zoom" => self.zoom(first.as_str().unwrap_or_default()),
+            "model3d:pick" => self.hear_3d_pick(first),
             _ => {}
         }
     }
@@ -1363,11 +1406,15 @@ impl Desk {
         let before = before.filter(|_| self.makings.is_watched());
         let workspace = self.workspace.as_ref().or(before);
         let recent_models: Vec<Value> = self.recent_models.iter().map(|it| it.write()).collect();
+        let favorite_models: Vec<Value> =
+            self.favorite_models.iter().map(|it| it.write()).collect();
         let own = json!({
             "workspace": workspace, "sidebarHidden": self.sidebar_hidden, "visits": self.visits,
             "tabVisits": self.tab_visits, "newProjects": self.new_projects,
             "views": views, "folded": folded, "inbox": self.inbox.open,
             "recentModels": recent_models,
+            "favoriteModels": favorite_models,
+            "stage": self.stage.write(),
         });
         let mut ui = json!({
             "sidebarWidth": self.sidebar_width, "desk": own,

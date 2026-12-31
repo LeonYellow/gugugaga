@@ -71,41 +71,6 @@ pub fn read_session(index: &Index, args: &Value) -> Value {
     out
 }
 
-pub fn subscribe_ipc(backend: &Backend, window: u32, args: &Value) {
-    let sub_id = args["subscriptionId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    if sub_id.is_empty() {
-        return;
-    }
-    let agent = args["agent"].as_str().unwrap_or_default().to_owned();
-    let session_id = args["sessionId"].as_str().unwrap_or_default().to_owned();
-    let limit = args["limit"]
-        .as_u64()
-        .map_or(DEFAULT_READ_LIMIT, |n| (n as usize).clamp(1, 2000));
-    let explicit = args["transcriptPath"].as_str().map(ToOwned::to_owned);
-    let own = backend.clone();
-    backend
-        .history
-        .watchers
-        .start(sub_id.clone(), move |alive| {
-            let sink = own.clone();
-            watch_loop(
-                &own,
-                &agent,
-                &session_id,
-                explicit.as_deref(),
-                limit,
-                alive,
-                move |frame| {
-                    let payload = json!([{ "subscriptionId": sub_id, "frame": frame }]);
-                    sink.emit(window, "nativeChat:appended", &payload);
-                },
-            );
-        });
-}
-
 pub fn subscribe_stream(backend: &Backend, stream: &Stream) {
     let agent = stream.params["agent"]
         .as_str()

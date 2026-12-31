@@ -397,7 +397,11 @@ impl Desk {
         let mut goals = Vec::new();
         for command in COMMANDS {
             let Act::Do(go) = command.act else { continue };
-            if command.id == "worktree.palette" || !self.can(command) {
+            if command.id == "worktree.palette"
+                || command.id == "terminal.switchInputSource"
+                || command.id.starts_with("tab.newAgent.")
+                || !self.can(command)
+            {
                 continue;
             }
             if command.id == "tab.newAgent" {

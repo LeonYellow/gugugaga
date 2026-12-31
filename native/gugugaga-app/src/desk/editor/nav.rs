@@ -501,24 +501,16 @@ impl Desk {
                 .collect();
             return Some((self.say("工作区符号", "Workspace Symbols"), goals));
         }
-        if trimmed.starts_with('/') || trimmed.starts_with("~/") {
+        if trimmed.starts_with('/')
+            || trimmed.starts_with("~/")
+            || trimmed.starts_with("~\\")
+            || std::path::Path::new(trimmed).is_absolute()
+        {
             let (raw_path, spot) = (
                 crate::desk::files::linked(trimmed),
                 crate::desk::files::linked_spot(trimmed),
             );
-            let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
-                let home = crate::platform::home_dir();
-                if home.as_os_str().is_empty() {
-                    raw_path.clone()
-                } else {
-                    format!(
-                        "{}/{rest}",
-                        home.to_string_lossy().trim_end_matches(['/', '\\'])
-                    )
-                }
-            } else {
-                raw_path
-            };
+            let expanded = crate::platform::expand_tilde_str(&raw_path);
             let target = expanded.clone();
             let tail = match spot {
                 Some(Spot { line, column, .. }) if column > 1 => format!(":{line}:{column}"),

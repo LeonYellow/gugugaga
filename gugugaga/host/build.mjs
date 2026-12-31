@@ -24,7 +24,7 @@ await build({
 
 copyFileSync(path.join(SOURCE, 'surface/surface.html'), path.join(OUT, 'surface.html'))
 
-for (const page of ['render.html', 'pdf.html', 'media.html']) {
+for (const page of ['render.html', 'pdf.html', 'media.html', 'model3d.html']) {
   copyFileSync(path.join(VENDOR, page), path.join(VENDOR_OUT, page))
 }
 copyFileSync(

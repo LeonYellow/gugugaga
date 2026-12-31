@@ -189,10 +189,6 @@ pub const SHEETS: &[Sheet] = &[
         page: Page::Chat, symbol: "bubble.left.and.bubble.right", title: ("聊天", "Chats"), words: "chat",
         parts: &[
             Part { title: NONE, rows: &[
-                row("agentDefaultSurface", ("新 Agent 在哪里打开", "Where New Agents Open"),
-                    ("不支持聊天的 Agent 总是在终端里", "Those that cannot chat always open in a terminal"), Kind::Choice(&[
-                    ("chat", ("聊天", "A Chat")), ("terminal", ("终端", "A Terminal")),
-                ])),
                 row("nativeChatSendShortcut", ("发送消息的快捷键", "Send Messages With"),
                     ("选择 ⌘ Enter 或 ⇧ Enter 后，按 Enter 换行", "Choose ⌘ Enter or ⇧ Enter to add new lines with Enter"), Kind::Choice(&[
                     ("enter", ("Enter", "Enter")), ("mod-enter", ("⌘ Enter", "⌘ Enter")), ("shift-enter", ("⇧ Enter", "⇧ Enter")),

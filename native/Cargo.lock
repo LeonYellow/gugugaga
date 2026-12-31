@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "gugugaga-app"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64",
  "block2",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "gugugaga-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64",
  "serde_json",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "gugugaga-kit"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "alacritty_terminal",
  "base64",

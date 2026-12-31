@@ -281,53 +281,41 @@ pub fn check_group_hooks(backend: &Backend, group_id: &str) -> Value {
     })
 }
 
-pub fn upgrade_group_to_multi_repo(backend: &Backend, group_id: &str) -> Value {
-    let Some(group) = find_group(backend, group_id) else {
-        return json!({ "upgraded": false });
-    };
-    let subtree = subtree_ids(&list_groups(backend), group_id);
-    let member_repos: Vec<Value> = backend
-        .projects
-        .repos()
+fn create_standalone_project(backend: &Backend, args: &Value) -> Value {
+    let stamp = now();
+    let id = args["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map_or_else(new_id, str::to_owned);
+    let source_ids: Vec<Value> = args["members"]
+        .as_array()
         .into_iter()
-        .filter(|r| {
-            r["projectGroupId"]
-                .as_str()
-                .is_some_and(|id| subtree.contains(id))
-        })
+        .flatten()
+        .filter_map(|m| m["repoId"].as_str().map(|s| json!(s)))
         .collect();
-    let members: Vec<Value> = member_repos
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r["id"],
-                "displayName": r["displayName"],
-                "kind": r["kind"],
-                "repoId": r["id"],
-                "path": r["path"],
-            })
-        })
-        .collect();
-    let project = super::multi_repo::create_standalone_project(
-        backend,
-        &json!({
-            "displayName": group["name"],
-            "badgeColor": group["color"].as_str().unwrap_or("#737373"),
-            "members": members,
-        }),
-    );
-    let project_id = project["id"].as_str().unwrap_or_default().to_owned();
-    let first_repo_id = member_repos
-        .first()
-        .and_then(|r| r["id"].as_str())
-        .map(str::to_owned);
+    let project = json!({
+        "id": id,
+        "displayName": args["displayName"].as_str().unwrap_or("Project"),
+        "badgeColor": args["badgeColor"].as_str().unwrap_or("#737373"),
+        "repoIcon": args.get("repoIcon").cloned().unwrap_or(Value::Null),
+        "shortCode": args.get("shortCode").cloned().unwrap_or(Value::Null),
+        "isStandalone": true,
+        "members": args["members"].as_array().cloned().unwrap_or_default(),
+        "config": args.get("config").cloned().unwrap_or_else(|| json!({})),
+        "sourceRepoIds": source_ids,
+        "createdAt": stamp,
+        "updatedAt": stamp,
+    });
+    backend.projects.all.change(|all| {
+        if !all["standaloneProjects"].is_array() {
+            all["standaloneProjects"] = json!([]);
+        }
+        if let Some(arr) = all["standaloneProjects"].as_array_mut() {
+            arr.push(project.clone());
+        }
+    });
     backend.emit_all("repos:changed", &json!([]));
-    json!({
-        "upgraded": true,
-        "projectId": project_id,
-        "repoId": first_repo_id,
-        "migratedWorktreeIds": [],
-    })
+    project
 }
 
 // ---- Nested repository scanning & importing ----
@@ -571,7 +559,7 @@ pub fn import_nested_repos(backend: &Backend, args: &Value) -> Answer {
 
     if mode == "project" && !members.is_empty() {
         let fallback = parent_str.rsplit('/').next().unwrap_or(&parent_str);
-        super::multi_repo::create_standalone_project(
+        create_standalone_project(
             backend,
             &json!({
                 "displayName": if group_name.is_empty() { fallback } else { group_name },
@@ -642,10 +630,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         "projectGroups:checkHooks" => Reply::later(move || {
             let gid = args["groupId"].as_str().unwrap_or_default();
             Ok(check_group_hooks(&own, gid))
-        }),
-        "projectGroups:upgradeToMultiRepoProject" => Reply::later(move || {
-            let gid = args["groupId"].as_str().unwrap_or_default();
-            Ok(upgrade_group_to_multi_repo(&own, gid))
         }),
         "projectGroups:scanNested" => Reply::later(move || {
             let scan_id = args["scanId"]

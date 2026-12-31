@@ -227,11 +227,128 @@ impl Desk {
                     Stand::Waits => spans(vec![told], 12.5, theme.foreground),
                     _ => spans(vec![told], 12.5, muted),
                 };
-                let line = row([icon(sign, 12.0, color), shown.grow()]);
-                line.name("task").gap(8.0).height(LINE)
+                let mut items = vec![icon(sign, 12.0, color), shown.grow()];
+                if matches!(task.stand, Stand::Waits | Stand::Goes) {
+                    let (cid_done, title_done) = (chat.id.clone(), task.title.clone());
+                    let (cid_skip, title_skip) = (chat.id.clone(), task.title.clone());
+                    let zh = self.chinese;
+                    items.push(
+                        symbol(
+                            theme,
+                            "checkmark",
+                            self.say("告诉智能体此任务已完成", "Tell agent this task is done"),
+                            on(move |desk| {
+                                let msg = if zh {
+                                    format!("任务看板更新：请将任务「{title_done}」标记为已完成，继续后续步骤。")
+                                } else {
+                                    format!("Task board update: mark \"{title_done}\" as done and continue.")
+                                };
+                                desk.send_task_board_guidance(&cid_done, &msg);
+                            }),
+                        )
+                        .size(20.0, 20.0),
+                    );
+                    items.push(
+                        symbol(
+                            theme,
+                            "forward.end",
+                            self.say("跳过此任务", "Skip this task"),
+                            on(move |desk| {
+                                let msg = if zh {
+                                    format!("任务看板更新：请跳过任务「{title_skip}」，直接推进下一项。")
+                                } else {
+                                    format!("Task board update: skip \"{title_skip}\" and move to the next task.")
+                                };
+                                desk.send_task_board_guidance(&cid_skip, &msg);
+                            }),
+                        )
+                        .size(20.0, 20.0),
+                    );
+                }
+                row(items).name("task").gap(6.0).height(LINE)
             });
-            let lines = scroll([column(lines).pad(0.0, 12.0, 8.0, 12.0)]);
+            let lines = scroll([column(lines).pad(0.0, 12.0, 6.0, 12.0)]);
             parts.push(lines.up_to(TALLEST));
+
+            // Interactive inline "Add task" bar so users can append tasks straight into the live board.
+            let cid_ch = chat.id.clone();
+            let cid_send = chat.id.clone();
+            let cid_btn = chat.id.clone();
+            let zh = self.chinese;
+            let mut add_input = typed(
+                theme,
+                &chat.task_draft,
+                self.say(
+                    "新增任务，回车发送给智能体…",
+                    "Add task, press Enter to send…",
+                ),
+            );
+            add_input.size = 12.0;
+            add_input.changed = Some(hears(move |desk: &mut Self, text| {
+                if let Some(c) = desk.chats.get_mut(&cid_ch) {
+                    c.task_draft = text;
+                }
+            }));
+            add_input.key = Some(std::rc::Rc::new(move |key| match key {
+                Key::Enter {
+                    shift: false,
+                    option: false,
+                    command: false,
+                } => {
+                    let cid = cid_send.clone();
+                    crate::desk::enter(move |desk| {
+                        let draft = desk
+                            .chats
+                            .get_mut(&cid)
+                            .map(|c| std::mem::take(&mut c.task_draft))
+                            .unwrap_or_default();
+                        let trimmed = draft.trim();
+                        if !trimmed.is_empty() {
+                            let msg = if zh {
+                                format!("任务看板新增任务：请将「{trimmed}」加入当前任务清单并安排处理。")
+                            } else {
+                                format!("Task board addition: please add \"{trimmed}\" to the task list and handle it.")
+                            };
+                            desk.send_task_board_guidance(&cid, &msg);
+                        }
+                    });
+                    true
+                }
+                _ => false,
+            }));
+            let has_draft = !chat.task_draft.trim().is_empty();
+            let mut add_row = vec![
+                icon("plus.circle", 12.0, muted),
+                field(add_input).name("task board add").grow(),
+            ];
+            if has_draft {
+                add_row.push(
+                    button(
+                        theme,
+                        self.say("添加", "Add"),
+                        Kind::Quiet,
+                        on(move |desk| {
+                            let draft = desk
+                                .chats
+                                .get_mut(&cid_btn)
+                                .map(|c| std::mem::take(&mut c.task_draft))
+                                .unwrap_or_default();
+                            let trimmed = draft.trim();
+                            if !trimmed.is_empty() {
+                                let msg = if zh {
+                                    format!("任务看板新增任务：请将「{trimmed}」加入当前任务清单并安排处理。")
+                                } else {
+                                    format!("Task board addition: please add \"{trimmed}\" to the task list and handle it.")
+                                };
+                                desk.send_task_board_guidance(&cid_btn, &msg);
+                            }
+                        }),
+                    )
+                    .height(22.0),
+                );
+            }
+            parts.push(line(theme.border));
+            parts.push(row(add_row).gap(6.0).height(28.0).pad_x(12.0));
         }
         let card = column(parts)
             .key("tasks card")

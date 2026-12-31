@@ -4,7 +4,6 @@
 //! Claude and Antigravity tell of theirs themselves; see [`super::readings`]. Nobody's keychain is read.
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -28,13 +27,9 @@ const WEEKLY_WINDOW_MINS: u64 = 10_080;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// The interface hears of what Claude says no more often than this.
 const TOLD_AGAIN: i64 = 20_000;
-const MAX_POINTS: usize = 400;
-
-type LimitSeries = HashMap<String, (u64, Vec<(i64, u64, Option<i64>)>)>;
 
 pub struct Limits {
     state: Mutex<Option<Value>>,
-    series: Mutex<LimitSeries>,
     /// What Claude and Antigravity said themselves.
     pub readings: Readings,
     /// When the interface was last told that an agent said something new about its limits.
@@ -46,7 +41,6 @@ impl Limits {
     pub fn open(state: &Path) -> Self {
         Self {
             state: Mutex::default(),
-            series: Mutex::default(),
             readings: Readings::open(state),
             told_claude: Mutex::default(),
             told_codex: Mutex::default(),
@@ -88,64 +82,13 @@ impl Limits {
                 })
             }),
         };
-        if let Some(c) = &codex {
-            self.record_readings("codex", c, now);
-        }
-
         let claude_spend = today_api_spend(index, prefs, Provider::Claude);
         let claude = self.readings.claude(claude_spend);
         let antigravity = self.readings.antigravity();
-        for (name, own) in [("claude", &claude), ("antigravity", &antigravity)] {
-            self.record_readings(name, own, now);
-        }
 
         let state = empty_state(claude, codex, antigravity);
         *lock(&self.state) = Some(state.clone());
         state
-    }
-
-    pub fn readings(&self, host_id: Option<&str>) -> Value {
-        let filter = host_id.filter(|s| !s.is_empty());
-        let mut out = serde_json::Map::new();
-        for (key, (window_mins, points)) in lock(&self.series).iter() {
-            if let Some(h) = filter {
-                if key.split('|').next() != Some(h) {
-                    continue;
-                }
-            }
-            let pts: Vec<Value> = points.iter().map(|(t, u, r)| json!([t, u, r])).collect();
-            out.insert(
-                key.clone(),
-                json!({ "windowMinutes": window_mins, "points": pts }),
-            );
-        }
-        json!({ "version": 1, "series": out })
-    }
-
-    fn record_readings(&self, provider: &str, limits: &Value, now: i64) {
-        let t_sec = now / 1000;
-        let mut series = lock(&self.series);
-        for (win_key, field) in [("session", "session"), ("weekly", "weekly")] {
-            let win = &limits[field];
-            let Some(used) = win["usedPercent"].as_f64() else {
-                continue;
-            };
-            let mins = win["windowMinutes"].as_u64().unwrap_or(SESSION_WINDOW_MINS);
-            let resets_sec = win["resetsAt"].as_i64().map(|ms| ms / 1000);
-            let key = format!("local|{provider}|default|{win_key}");
-            let entry = series.entry(key).or_insert_with(|| (mins, Vec::new()));
-            let used_int = used.round().clamp(0.0, 100.0) as u64;
-            if entry.1.last().is_some_and(|(lt, lu, lr)| {
-                t_sec - *lt < 60 && *lu == used_int && *lr == resets_sec
-            }) {
-                continue;
-            }
-            entry.1.push((t_sec, used_int, resets_sec));
-            if entry.1.len() > MAX_POINTS {
-                let drop = entry.1.len() - MAX_POINTS;
-                entry.1.drain(..drop);
-            }
-        }
     }
 }
 

@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use super::page::size as format_size;
 use super::Document;
-use crate::desk::parts::{button, on, Kind as BtnKind};
+use crate::desk::parts::{button, hears, on, Kind as BtnKind};
 use crate::desk::Desk;
 
 const MAX_CACHE_PAGES: usize = 16;
@@ -23,6 +23,10 @@ pub struct PdfState {
     pub jump_draft: String,
     pub reveal_step: u64,
     pub reveal_page: Option<(u64, usize)>,
+    /// Interactive mouse-drag box-selection mode for PDF review anchoring.
+    pub select_mode: bool,
+    /// Active normalized selection box `(0-based page_index, [x%, y%, w%, h%])`.
+    pub selection_box: Option<(usize, [f32; 4])>,
     cache: RefCell<PdfPageCache>,
 }
 
@@ -47,6 +51,8 @@ impl PdfState {
             jump_draft: "1".into(),
             reveal_step: 0,
             reveal_page: None,
+            select_mode: false,
+            selection_box: None,
             cache: RefCell::new(Vec::new()),
         }
     }
@@ -254,9 +260,53 @@ impl Desk {
                 on(move |desk: &mut Self| desk.pdf_rotate(id)),
             )
             .height(22.0),
+            button(
+                theme,
+                if pdf.select_mode {
+                    self.say("框选批注中 ✓", "Box Select On ✓")
+                } else {
+                    self.say("框选批注", "Box Select")
+                },
+                if pdf.select_mode {
+                    BtnKind::Primary
+                } else {
+                    BtnKind::Secondary
+                },
+                on(move |desk: &mut Self| {
+                    if let Some(super::Content::Pdf(p)) = desk
+                        .documents
+                        .iter_mut()
+                        .find(|d| d.id == id)
+                        .map(|d| &mut d.content)
+                    {
+                        p.select_mode = !p.select_mode;
+                    }
+                }),
+            )
+            .name("pdf box select toggle")
+            .height(22.0),
             space(),
             words(format_size(pdf.size_bytes), 11.5, theme.muted_foreground),
         ];
+        if let Some((pg, bx)) = pdf.selection_box {
+            let p_rev = doc.path.clone();
+            toolbar_parts.insert(
+                toolbar_parts.len() - 2,
+                button(
+                    theme,
+                    &format!(
+                        "{} p.{} ({:.0}%×{:.0}%)",
+                        self.say("批注框选区域", "Review Box"),
+                        pg + 1,
+                        bx[2] * 100.0,
+                        bx[3] * 100.0
+                    ),
+                    BtnKind::Primary,
+                    on(move |desk| desk.add_pdf_box_review(&p_rev, pg + 1, bx)),
+                )
+                .height(22.0),
+            );
+        }
         if doc.home.host.is_none() {
             toolbar_parts.push(
                 button(
@@ -308,6 +358,8 @@ impl Desk {
             let pdf_doc = pdf.doc.clone();
             let zoom = pdf.zoom;
             let rotation = pdf.rotation;
+            let select_mode = pdf.select_mode;
+            let sel_box = pdf.selection_box;
             let list_view = list(List {
                 margin: 18.0,
                 reveal: pdf.reveal_page,
@@ -326,11 +378,10 @@ impl Desk {
                                 rotation,
                             )
                         });
-                        let card = match pic {
+                        let page_key = format!("pdf-canvas-{id}-{at}");
+                        let mut layers: Vec<Element> = vec![match pic {
                             Some(p) => row([thumb(p, tw, th)])
-                                .radius(4.0)
-                                .clip()
-                                .border(theme_c.border)
+                                .size(tw, th)
                                 .background(gugugaga_kit::theme::Rgba::hex(0xffffff)),
                             None => row([words(
                                 format!("Page {}", at + 1),
@@ -339,9 +390,58 @@ impl Desk {
                             )])
                             .size(tw, th)
                             .justify(Align::Center)
-                            .background(theme_c.card)
-                            .border(theme_c.border),
-                        };
+                            .background(theme_c.card),
+                        }];
+                        if let Some((sp, b)) = sel_box.filter(|(sp, _)| *sp == at) {
+                            let _ = sp;
+                            let rx = (f64::from(b[0]) * tw).clamp(0.0, tw);
+                            let ry = (f64::from(b[1]) * th).clamp(0.0, th);
+                            let rw = (f64::from(b[2]) * tw).max(4.0);
+                            let rh = (f64::from(b[3]) * th).max(4.0);
+                            layers.push(
+                                row([])
+                                    .size(rw, rh)
+                                    .border(theme_c.primary)
+                                    .background(theme_c.primary.alpha(0.18))
+                                    .place(Some(ry), None, None, Some(rx)),
+                            );
+                        }
+                        let mut card = stack(layers)
+                            .key(page_key.clone())
+                            .name(page_key.clone())
+                            .size(tw, th)
+                            .radius(4.0)
+                            .clip()
+                            .border(theme_c.border);
+                        if select_mode {
+                            let pk = page_key.clone();
+                            card = card.on_drag(hears(move |desk: &mut Self, drag: Drag| {
+                                let Some((fx, fy, fw, fh)) = desk.tree.frame(&pk) else {
+                                    return;
+                                };
+                                if fw <= 1.0 || fh <= 1.0 {
+                                    return;
+                                }
+                                let x1 = ((drag.at.0 - drag.x - fx) / fw).clamp(0.0, 1.0);
+                                let y1 = ((drag.at.1 - drag.y - fy) / fh).clamp(0.0, 1.0);
+                                let x2 = ((drag.at.0 - fx) / fw).clamp(0.0, 1.0);
+                                let y2 = ((drag.at.1 - fy) / fh).clamp(0.0, 1.0);
+                                let bx = [
+                                    x1.min(x2) as f32,
+                                    y1.min(y2) as f32,
+                                    (x2 - x1).abs().max(0.02) as f32,
+                                    (y2 - y1).abs().max(0.02) as f32,
+                                ];
+                                if let Some(super::Content::Pdf(p)) = desk
+                                    .documents
+                                    .iter_mut()
+                                    .find(|d| d.id == id)
+                                    .map(|d| &mut d.content)
+                                {
+                                    p.selection_box = Some((at, bx));
+                                }
+                            }));
+                        }
                         column([
                             card,
                             words(format!("{}", at + 1), 11.0, theme_c.muted_foreground).mono(),

@@ -51,6 +51,11 @@ pub enum Target {
         group: String,
         side: Option<Side>,
     },
+    /// Dropping a tab onto the center of another split group swaps their active tabs (`pane-swap-cue`).
+    SwapGroup {
+        from_group: String,
+        to_group: String,
+    },
     Pane {
         tab: String,
         leaf: String,
@@ -219,6 +224,31 @@ impl Desk {
             }
             let is_home = tabs.contains(&own.id);
             let side = Side::near(area, at, EDGE);
+            // Center drop of a tab onto a different split group swaps both panes cleanly (`pane-swap-cue`).
+            if side.is_none() && !is_home && matches!(load, Load::Tab(_)) && room.groups.len() > 1 {
+                if let Some(src_group) = room
+                    .groups
+                    .iter()
+                    .find(|(_, ts)| ts.contains(&own.id))
+                    .map(|(g, _)| g.clone())
+                {
+                    let inner = (
+                        area.0 + area.2 * 0.22,
+                        area.1 + area.3 * 0.22,
+                        area.2 * 0.56,
+                        area.3 * 0.56,
+                    );
+                    if is_in(inner, at) {
+                        return Some((
+                            Target::SwapGroup {
+                                from_group: src_group,
+                                to_group: group.clone(),
+                            },
+                            area,
+                        ));
+                    }
+                }
+            }
             return match side {
                 // A group of one tab beside itself is what it is already.
                 Some(_) if is_home && tabs.len() < 2 && alone => None,
@@ -488,6 +518,38 @@ impl Desk {
             }
             (
                 _,
+                Target::SwapGroup {
+                    from_group,
+                    to_group,
+                },
+            ) => {
+                if let Some(ws) = workspace.as_deref() {
+                    if let Some(other_tab) = room
+                        .and_then(|r| self.tab_in(r, ws, &to_group))
+                        .map(|t| t.id.clone())
+                    {
+                        self.command(json!({
+                            "type": "moveTab",
+                            "workspace": workspace,
+                            "tabId": tab,
+                            "targetGroupId": to_group,
+                        }));
+                        self.command(json!({
+                            "type": "moveTab",
+                            "workspace": workspace,
+                            "tabId": other_tab,
+                            "targetGroupId": from_group,
+                        }));
+                        self.wanted = Some(tab.clone());
+                        let msg = self
+                            .say("已互换窗格位置", "Swapped pane positions")
+                            .to_owned();
+                        self.tell(msg, None);
+                    }
+                }
+            }
+            (
+                _,
                 Target::Group {
                     group,
                     side: Some(side),
@@ -525,15 +587,39 @@ impl Desk {
         let theme = &self.theme;
         let carried = self.carried.as_ref().filter(|it| !it.off)?;
         let mut parts = Vec::new();
-        if let Some((_, (x, y, width, height))) = &carried.target {
-            let mark = row([]).size(*width, *height);
-            // Between two others, or in all of something.
-            let mark = if width.min(*height) < 4.0 {
-                mark.radius(1.0).background(theme.info)
+        if let Some((target, (x, y, width, height))) = &carried.target {
+            let is_swap = matches!(target, Target::SwapGroup { .. });
+            let mark = if is_swap {
+                row([row([
+                    icon("arrow.left.arrow.right", 14.0, theme.primary_foreground),
+                    words(
+                        self.say("松手互换窗格位置", "Drop to Swap Panes"),
+                        12.5,
+                        theme.primary_foreground,
+                    )
+                    .semibold(),
+                ])
+                .gap(6.0)
+                .height(30.0)
+                .pad_x(12.0)
+                .radius(15.0)
+                .background(theme.primary)])
+                .justify(Align::Center)
+                .align(Align::Center)
+                .size(*width, *height)
+                .radius(10.0)
+                .border(theme.primary)
+                .background(theme.primary.alpha(0.14))
             } else {
-                mark.radius(8.0)
-                    .border(theme.info.alpha(0.6))
-                    .background(theme.info.alpha(0.14))
+                let mark = row([]).size(*width, *height);
+                // Between two others, or in all of something.
+                if width.min(*height) < 4.0 {
+                    mark.radius(1.0).background(theme.info)
+                } else {
+                    mark.radius(8.0)
+                        .border(theme.info.alpha(0.6))
+                        .background(theme.info.alpha(0.14))
+                }
             };
             parts.push(mark.name("drop here").place(Some(*y), None, None, Some(*x)));
         }

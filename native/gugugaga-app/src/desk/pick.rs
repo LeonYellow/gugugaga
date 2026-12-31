@@ -281,7 +281,16 @@ impl Desk {
             parts.push(line(theme.border));
             parts.push(
                 row([
-                    words(self.say("⌘↩ 完成", "⌘↩ to finish"), 11.5, quiet).grow(),
+                    words(
+                        if cfg!(windows) {
+                            self.say("Ctrl+Enter 完成", "Ctrl+Enter to finish")
+                        } else {
+                            self.say("⌘↩ 完成", "⌘↩ to finish")
+                        },
+                        11.5,
+                        quiet,
+                    )
+                    .grow(),
                     button(
                         theme,
                         self.say("取消", "Cancel"),

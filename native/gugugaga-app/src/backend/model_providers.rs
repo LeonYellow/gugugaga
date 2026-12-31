@@ -661,7 +661,11 @@ impl ModelProviders {
     /// Imports custom `[model_providers.*]` entries from `~/.codex/config.toml` if present and not
     /// already added, automatically binding Codex when it is not yet bound.
     fn import_from_codex(&self, backend: &Backend) -> Answer {
-        let cfg_path = backend.home.join(".codex/config.toml");
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| backend.home.join(".codex"));
+        let cfg_path = codex_home.join("config.toml");
         let text = std::fs::read_to_string(&cfg_path)
             .map_err(|_| format!("Config not found: {}", cfg_path.display()))?;
         let (active_pid, parsed) = parse_codex_toml_providers_with_active(&text);

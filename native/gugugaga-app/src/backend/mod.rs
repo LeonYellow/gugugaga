@@ -5,12 +5,12 @@
 //! network.
 
 mod agents;
-mod answers;
 mod attention;
 mod awake;
 pub mod chat;
 mod clock;
 mod control;
+mod doc_versions;
 mod document;
 mod door;
 mod files;
@@ -27,6 +27,7 @@ pub mod lsp;
 mod markdown;
 mod methods;
 pub mod model_providers;
+pub mod multitable;
 mod notebook;
 mod notices;
 mod permissions;
@@ -37,6 +38,7 @@ mod previews;
 mod programs;
 mod projects;
 mod resources;
+mod review_media;
 mod runtime;
 mod search;
 mod secrets;
@@ -49,6 +51,7 @@ mod terminals;
 mod watch;
 pub mod web;
 mod wire;
+mod workspace_state;
 mod wrappers;
 
 use serde_json::{json, Value};
@@ -154,7 +157,6 @@ pub struct Inner {
     notices: notices::Notices,
     pub watches: watch::Watches,
     shell: shell::Shell,
-    answers: answers::Answers,
 }
 
 impl std::ops::Deref for Backend {
@@ -205,7 +207,6 @@ impl Backend {
             notices: notices::Notices::default(),
             watches: watch::Watches::default(),
             shell: shell::Shell::default(),
-            answers: answers::Answers::load(),
             data,
             home,
         }));
@@ -326,8 +327,11 @@ impl Backend {
             .or_else(|| plugins::answer(self, call))
             .or_else(|| notebook::answer(self, call))
             .or_else(|| markdown::answer(self, call))
+            .or_else(|| multitable::answer(self, call))
+            .or_else(|| doc_versions::answer(self, call))
+            .or_else(|| review_media::answer(self, call))
+            .or_else(|| workspace_state::answer(self, call))
             .or_else(|| shell::answer(self, call))
-            .or_else(|| self.answers.answer(call))
     }
 
     /// Resolves the directory path for any workspace id (worktree, bot home, or folder workspace).

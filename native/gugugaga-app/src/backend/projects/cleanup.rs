@@ -6,11 +6,10 @@
 
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::super::runtime::Stream;
 use super::super::{new_id, now, preferences, Backend, Call, Document, Reply};
 pub use super::cleanup_eval::{
     evaluate_candidate, normalize_rules, read_git_cleanup_evidence, resolve_policy,
@@ -32,7 +31,6 @@ pub struct CleanupState {
     running: AtomicBool,
     active_scans: Mutex<HashMap<String, Arc<AtomicBool>>>,
     unsaved_editors: Mutex<HashMap<String, Vec<String>>>,
-    old_chat_previews: Mutex<HashMap<String, Vec<PathBuf>>>,
 }
 
 impl CleanupState {
@@ -43,17 +41,12 @@ impl CleanupState {
             running: AtomicBool::new(false),
             active_scans: Mutex::default(),
             unsaved_editors: Mutex::default(),
-            old_chat_previews: Mutex::default(),
         }
     }
 
     pub fn flush(&self) {
         self.runs.flush();
         self.cached_scan.flush();
-    }
-
-    pub fn cached_scan_value(&self) -> Value {
-        self.cached_scan.read().clone()
     }
 }
 
@@ -611,41 +604,6 @@ fn count_dir_files(dir: &Path) -> (u64, u64) {
         }
     }
     (bytes, count)
-}
-
-pub fn preview_old_chats(backend: &Backend) -> Value {
-    let preview_id = new_id();
-    lock(&backend.projects.cleanup.old_chat_previews).insert(preview_id.clone(), Vec::new());
-    json!({ "previewId": preview_id, "count": 0, "bytes": 0 })
-}
-
-pub fn delete_old_chats(backend: &Backend, preview_id: &str) -> Value {
-    lock(&backend.projects.cleanup.old_chat_previews).remove(preview_id);
-    json!({ "deleted": 0, "failed": 0, "freedBytes": 0 })
-}
-
-pub fn subscribe_scan_stream(backend: &Backend, stream: &Stream) -> Result<(), String> {
-    let own = backend.clone();
-    let stream = stream.clone();
-    std::thread::spawn(move || {
-        let mut args = stream.params.clone();
-        if args["scanId"].is_null() {
-            args["scanId"] = json!(new_id());
-        }
-        let result = scan(&own, &args, None, |progress| {
-            own.runtime.send(
-                &own,
-                &stream,
-                &json!({ "kind": "progress", "progress": progress }),
-            );
-        });
-        own.runtime.send(
-            &own,
-            &stream,
-            &json!({ "kind": "result", "result": result }),
-        );
-    });
-    Ok(())
 }
 
 // ---- IPC handlers ----

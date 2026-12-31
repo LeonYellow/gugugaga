@@ -772,25 +772,6 @@ impl Index {
         }
         Some(parsed)
     }
-
-    pub fn find_cached_or_parse(
-        &self,
-        agent: &str,
-        file_path: &str,
-        session_id: &str,
-    ) -> Option<CachedSession> {
-        if let Some(hit) = lock(&self.state).files.get(file_path).cloned() {
-            return Some(hit);
-        }
-        let p = Path::new(file_path);
-        if p.is_file() {
-            return self.read_or_parse_file(agent, p);
-        }
-        if !session_id.is_empty() {
-            return self.read_or_parse_file(agent, &self.find_transcript_path(agent, session_id)?);
-        }
-        None
-    }
 }
 
 fn parse_candidate(

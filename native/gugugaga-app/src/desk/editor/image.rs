@@ -394,6 +394,107 @@ impl Desk {
             .background(theme.sidebar);
 
         let bg = theme.editor;
+        if let Some((old_path, old_lbl, ratio)) = self.doc_stage.image_compare.get(&doc.path) {
+            if let Some(old_pic) = Thumb::open(old_path, (draw_w.max(draw_h) * 2.0).max(512.0)) {
+                let split_x = (draw_w * ratio.clamp(0.05, 0.95)).round();
+                let p_drag = doc.path.clone();
+                let p_exit = doc.path.clone();
+                let cur_ratio = *ratio;
+                let before_clip = stack([row([thumb(old_pic, draw_w, draw_h)])
+                    .size(draw_w, draw_h)
+                    .place(Some(0.0), None, None, Some(0.0))])
+                .size(split_x, draw_h)
+                .clip()
+                .place(Some(0.0), None, None, Some(0.0));
+                let handle_bar = row([row([]).size(2.0, draw_h).background(theme.primary)])
+                    .name("image compare slider handle")
+                    .hint(self.say(
+                        "左右拖动对比前后版本图片",
+                        "Drag horizontally to compare before/after image versions",
+                    ))
+                    .justify(Align::Center)
+                    .size(16.0, draw_h)
+                    .cursor(Cursor::ResizeColumns)
+                    .place(Some(0.0), None, None, Some((split_x - 8.0).max(0.0)))
+                    .on_drag(hears(move |desk: &mut Self, drag: Drag| {
+                        if let Some(entry) = desk.doc_stage.image_compare.get_mut(&p_drag) {
+                            entry.2 = (cur_ratio + drag.x / draw_w.max(1.0)).clamp(0.05, 0.95);
+                        }
+                    }));
+                let compare_stage = stack([
+                    row([thumb(Rc::clone(pic), draw_w, draw_h)]).size(draw_w, draw_h),
+                    before_clip,
+                    handle_bar,
+                    row([words(
+                        format!("Before ({old_lbl})"),
+                        11.0,
+                        theme.primary_foreground,
+                    )
+                    .semibold()])
+                    .pad(2.0, 7.0, 2.0, 7.0)
+                    .radius(5.0)
+                    .background(theme.primary.alpha(0.85))
+                    .place(Some(8.0), None, None, Some(8.0)),
+                    row([words(
+                        self.say("After (当前)", "After (Current)"),
+                        11.0,
+                        theme.foreground,
+                    )
+                    .semibold()])
+                    .pad(2.0, 7.0, 2.0, 7.0)
+                    .radius(5.0)
+                    .background(theme.popover.alpha(0.88))
+                    .place(Some(8.0), Some(8.0), None, None),
+                ])
+                .size(draw_w, draw_h)
+                .border(theme.primary.alpha(0.45));
+                let cmp_bar = row([
+                    icon("slider.horizontal.below.rectangle", 12.0, theme.primary),
+                    words(
+                        if self.chinese {
+                            format!(
+                                "图片版本对比滑块：{old_lbl} vs 当前（{:.0}%）",
+                                cur_ratio * 100.0
+                            )
+                        } else {
+                            format!(
+                                "Before/After Image Compare: {old_lbl} vs Current ({:.0}%)",
+                                cur_ratio * 100.0
+                            )
+                        },
+                        11.5,
+                        theme.foreground,
+                    )
+                    .medium()
+                    .grow(),
+                    button(
+                        theme,
+                        self.say("退出对比", "Exit Compare"),
+                        BtnKind::Secondary,
+                        on(move |desk| {
+                            desk.doc_stage.image_compare.remove(&p_exit);
+                        }),
+                    )
+                    .height(22.0),
+                ])
+                .gap(8.0)
+                .height(30.0)
+                .pad_x(10.0)
+                .background(theme.card);
+                let centered = column([compare_stage])
+                    .align(Align::Center)
+                    .justify(Align::Center)
+                    .background(bg)
+                    .grow();
+                return column([
+                    toolbar,
+                    line(theme.border),
+                    cmp_bar,
+                    line(theme.border),
+                    centered,
+                ]);
+            }
+        }
         let frame_content = if st.checkerboard {
             if let Some(checker) = checkerboard_thumb(theme.dark, draw_w, draw_h) {
                 stack([

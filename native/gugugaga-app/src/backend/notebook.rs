@@ -195,9 +195,10 @@ fn candidate_pythons(file_path: &str, root_path: Option<&str>) -> Vec<(PathBuf, 
                 add(entry.path().join("bin/python3"), "framework");
             }
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            add(PathBuf::from(home).join(".pyenv/shims/python3"), "pyenv");
-        }
+        add(
+            crate::platform::home_dir().join(".pyenv/shims/python3"),
+            "pyenv",
+        );
     }
     #[cfg(windows)]
     {

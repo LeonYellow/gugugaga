@@ -169,12 +169,24 @@ impl Desk {
         context_folder: Option<String>,
         first_prompt: Option<&str>,
     ) -> String {
+        self.start_global_chat_with_agent(None, context_ws, context_folder, first_prompt)
+    }
+
+    /// Opens or creates a standalone global chat targeting a specific agent (e.g., Goal Room DAG dispatch).
+    pub(in crate::desk) fn start_global_chat_with_agent(
+        &mut self,
+        agent_override: Option<String>,
+        context_ws: Option<String>,
+        context_folder: Option<String>,
+        first_prompt: Option<&str>,
+    ) -> String {
+        let agent_override = agent_override.filter(|s| !s.is_empty());
         let context_ws = context_ws.filter(|s| !s.is_empty());
         let context_folder = context_folder.filter(|s| !s.is_empty());
         let first_trimmed = first_prompt.map(str::trim).filter(|s| !s.is_empty());
 
-        // Reuse an already-blank active global chat if no prompt was supplied and context matches.
-        if first_trimmed.is_none() {
+        // Reuse an already-blank active global chat if no prompt/agent override was supplied and context matches.
+        if first_trimmed.is_none() && agent_override.is_none() {
             if let Some(cur) = self.active_chat.clone() {
                 let reusable = self.global_chats.get(&cur).is_some_and(|g| {
                     !g.has_messages
@@ -199,7 +211,12 @@ impl Desk {
 
         self.cleanup_unused_global_chat(None);
 
-        let (agent, model) = self.preferred_global_model();
+        let (pref_agent, pref_model) = self.preferred_global_model();
+        let (agent, model) = match agent_override {
+            Some(ag) if ag != pref_agent => (ag, None),
+            Some(ag) => (ag, pref_model),
+            None => (pref_agent, pref_model),
+        };
         let id = new_id();
         let mut options = json!({});
         if let Some(m) = &model {
@@ -459,7 +476,7 @@ impl Desk {
     pub(in crate::desk) fn pick_chat_context_folder(&mut self, chat_id: &str) {
         let own = chat_id.to_owned();
         self.client
-            .ask("shell:pickFolder", vec![], move |desk, chosen| {
+            .ask("shell:pickDirectory", vec![], move |desk, chosen| {
                 if let Some(path) = chosen
                     .ok()
                     .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -651,6 +668,8 @@ impl Desk {
             .is_some_and(|g| g.has_messages)
             || self.chats.get(chat_id).is_some_and(|c| !c.is_empty());
         if has_turns {
+            items.extend(self.session_header_extra_menu_items(chat_id));
+            items.push(Item::Line);
             let cid_fork = chat_id.to_owned();
             items.push(
                 item(
@@ -687,13 +706,18 @@ impl Desk {
             );
         }
         items.push(Item::Line);
-        items.push(
-            item(self.say("删除聊天", "Delete Chat"), move |desk| {
-                desk.delete_global_chat(&own_del);
-            })
-            .symbol("trash")
-            .into(),
-        );
+        items.push(Item::Heading(self.say("聊天设置", "Chat Settings").into()));
+        items.extend(self.chat_settings_menu());
+        if !has_turns {
+            items.push(Item::Line);
+            items.push(
+                item(self.say("删除聊天", "Delete Chat"), move |desk| {
+                    desk.delete_global_chat(&own_del);
+                })
+                .symbol("trash")
+                .into(),
+            );
+        }
         items
     }
 
@@ -1065,6 +1089,53 @@ impl Desk {
             );
         }
         head.push(space().drags_window());
+        if let Some(chat_ref) = self.chats.get(chat_id) {
+            head.extend(self.session_overview_pills(chat_ref));
+        }
+        let is_glide = self.stage.layout == crate::desk::stage::LayoutMode::Glide;
+        head.push(
+            row([
+                icon(
+                    if is_glide {
+                        "sparkles.rectangle.stack"
+                    } else {
+                        "rectangle.split.3x1"
+                    },
+                    11.0,
+                    if is_glide {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    },
+                ),
+                words(
+                    if is_glide {
+                        self.say("灵动", "Glide")
+                    } else {
+                        self.say("经典", "Classic")
+                    },
+                    11.0,
+                    if is_glide {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    },
+                )
+                .medium(),
+            ])
+            .name("layout mode toggle")
+            .hint(self.say(
+                "切换经典 / 灵动布局模式（右键顶栏可自定义工具栏）",
+                "Toggle Classic / Glide layout mode (right-click titlebar to customize tools)",
+            ))
+            .gap(4.0)
+            .height(22.0)
+            .pad_x(7.0)
+            .radius(6.0)
+            .background_if(is_glide, theme.primary.alpha(0.14))
+            .hover(theme.accent.alpha(0.7))
+            .on_click(on(Desk::toggle_layout_mode)),
+        );
         if self.chat_home(chat_id).is_some_and(|h| h.git) {
             let (add, rem) = self.chat_change_totals(chat_id);
             let mut pill_parts = vec![
@@ -1109,23 +1180,6 @@ impl Desk {
                 on(move |desk| desk.open_chat_handoff(&cid_handoff)),
             ));
         }
-        let gear_hint = self.say("聊天设置", "Chat settings");
-        head.push(
-            row([icon("gearshape", 13.0, theme.muted_foreground)])
-                .name(gear_hint)
-                .hint(gear_hint)
-                .justify(Align::Center)
-                .size(26.0, 26.0)
-                .radius(6.0)
-                .hover(theme.accent)
-                .opens(menu(|desk| desk.chat_settings_menu())),
-        );
-        head.push(symbol(
-            theme,
-            "square.and.pencil",
-            self.say("新聊天", "New Chat"),
-            on(Desk::new_global_chat),
-        ));
         let cid_menu = chat_id.to_owned();
         head.push(
             row([icon("ellipsis", 13.0, theme.muted_foreground)])
@@ -1168,10 +1222,10 @@ impl Desk {
             .background(theme.background)
     }
 
-    /// Inviting empty state shown inside a fresh global chat.
+    /// Inviting Greeting Starter Home shown inside a fresh global chat.
     pub(super) fn global_chat_beginning(&self, chat: &Chat) -> Element {
         let theme = &self.theme;
-        let heading = self.say("有什么可以帮你的？", "What can I help you with?");
+        let heading = crate::desk::stage::time_greeting(now(), self.chinese);
         let model_name = {
             let cur = chat.options["current"]["model"]
                 .as_str()
@@ -1214,10 +1268,38 @@ impl Desk {
                 }
             }
         };
+        let starter_chips: Vec<Element> = crate::desk::stage::starter_templates(self.chinese)
+            .into_iter()
+            .map(|(sym, label, prompt)| {
+                let cid = chat.id.clone();
+                let p_txt = prompt.to_owned();
+                row([
+                    icon(sym, 12.0, theme.primary),
+                    words(label, 12.0, theme.foreground).medium(),
+                ])
+                .name(format!("starter {label}"))
+                .gap(6.0)
+                .height(30.0)
+                .pad_x(12.0)
+                .radius(15.0)
+                .border(theme.border)
+                .background(theme.card)
+                .hover(theme.accent)
+                .on_click(on(move |desk| {
+                    desk.reuse_user_message(&cid, &p_txt, &[]);
+                }))
+            })
+            .collect();
         column([
-            agents::sign(theme, &chat.agent, 32.0),
-            words(heading, 19.0, theme.foreground).semibold(),
+            agents::sign(theme, &chat.agent, 34.0),
+            words(heading, 20.0, theme.foreground).semibold(),
             words(subtitle, 12.5, theme.muted_foreground),
+            row(starter_chips)
+                .name("starter templates")
+                .gap(8.0)
+                .wrap()
+                .justify(Align::Center)
+                .pad(10.0, 20.0, 0.0, 20.0),
         ])
         .gap(8.0)
         .align(Align::Center)

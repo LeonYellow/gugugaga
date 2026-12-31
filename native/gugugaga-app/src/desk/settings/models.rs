@@ -2,7 +2,6 @@
 //! one-click bind any OpenAI-compatible or Anthropic-native API provider to any agent.
 
 use gugugaga_kit::element::*;
-use gugugaga_kit::menu::Item;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -253,7 +252,11 @@ impl Desk {
     fn scan_quick_provider(&mut self) {
         let url = self.settings_view.models.quick_url.trim().to_owned();
         let key = self.settings_view.models.quick_key.trim().to_owned();
-        let protocol = self.settings_view.models.quick_protocol.clone();
+        let protocol = if self.settings_view.models.quick_protocol.trim().is_empty() {
+            "openai".to_owned()
+        } else {
+            self.settings_view.models.quick_protocol.clone()
+        };
         if url.is_empty() || key.is_empty() {
             self.settings_view.models.banner = Some((
                 self.say(
@@ -463,34 +466,6 @@ impl Desk {
         );
     }
 
-    fn import_providers_from_codex(&mut self) {
-        self.client.ask(
-            "modelProviders:importFromCodex",
-            vec![],
-            |desk, told| match told {
-                Ok(res) => {
-                    desk.settings_view.models.apply_snapshot(&res["snapshot"]);
-                    let added = res["added"].as_u64().unwrap_or(0);
-                    let msg = if desk.chinese {
-                        if added > 0 {
-                            format!("已从 ~/.codex/config.toml 导入 {added} 个接口")
-                        } else {
-                            "没有新的自定义接口需要导入".into()
-                        }
-                    } else if added > 0 {
-                        format!("Imported {added} provider(s) from ~/.codex/config.toml")
-                    } else {
-                        "No new custom providers to import".into()
-                    };
-                    desk.settings_view.models.banner = Some((msg, false));
-                }
-                Err(err) => {
-                    desk.settings_view.models.banner = Some((err, true));
-                }
-            },
-        );
-    }
-
     fn import_existing_model_configs(&mut self) {
         self.client.ask(
             "modelProviders:importExistingConfigs",
@@ -585,41 +560,7 @@ impl Desk {
         let own = &self.settings_view.models;
         let mut parts: Vec<Element> = Vec::new();
 
-        // Top action bar: "已接入 N" on left, "+ 添加接口" & preset menu on right.
-        let preset_menu = menu(|desk| {
-            let mut items: Vec<Item> = PRESETS
-                .iter()
-                .map(|(zh, en, proto, url)| {
-                    let title = desk.say(zh, en).to_owned();
-                    let p = (*proto).to_owned();
-                    let u = (*url).to_owned();
-                    let label = format!("{title}  ({u})");
-                    item(label, move |desk| desk.set_quick_provider(&p, &u)).into()
-                })
-                .collect();
-            items.push(Item::Line);
-            items.push(
-                item(
-                    desk.say(
-                        "从 ~/.codex/config.toml 导入",
-                        "Import from ~/.codex/config.toml",
-                    ),
-                    Self::import_providers_from_codex,
-                )
-                .into(),
-            );
-            items
-        });
-        let preset_btn = chooser(
-            theme,
-            self.say("快捷预设", "Presets"),
-            vec![words(
-                self.say("快捷预设", "Presets"),
-                12.5,
-                theme.foreground,
-            )],
-            preset_menu,
-        );
+        // Top action bar: "已接入 N" on left, "+ 添加接口" on right.
         let add_btn = button(
             theme,
             self.say("+ 添加接口", "+ Add Provider"),
@@ -779,7 +720,6 @@ impl Desk {
         parts.push(
             row([
                 words(count_title, 13.0, theme.foreground).semibold().grow(),
-                preset_btn,
                 add_btn,
             ])
             .gap(8.0),
@@ -925,12 +865,6 @@ impl Desk {
                         self.say("导入已有配置", "Import Existing Config"),
                         Kind::Secondary,
                         on(Self::import_existing_model_configs),
-                    ),
-                    button(
-                        theme,
-                        self.say("自定义端点", "Custom Endpoint"),
-                        Kind::Secondary,
-                        on(|desk| desk.begin_new_provider("", "openai", "")),
                     ),
                     button(
                         theme,

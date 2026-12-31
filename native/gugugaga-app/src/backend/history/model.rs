@@ -411,7 +411,11 @@ pub fn encode_claude_project_path(path: &str) -> String {
 pub fn norm_path(path: &str) -> String {
     let trimmed = path.trim();
     #[cfg(windows)]
-    let trimmed = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let stripped = crate::platform::strip_unc(std::path::PathBuf::from(trimmed));
+    #[cfg(windows)]
+    let trimmed = stripped.to_string_lossy();
+    #[cfg(windows)]
+    let trimmed = trimmed.as_ref();
     if trimmed == "/" {
         return "/".into();
     }

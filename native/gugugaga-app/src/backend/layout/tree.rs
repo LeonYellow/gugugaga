@@ -82,6 +82,23 @@ impl Tree {
         self.leaves().contains(&id)
     }
 
+    /// Atomically swaps two leaf IDs inside the split tree without removing or emptying groups.
+    pub fn swap_leaves(&mut self, a: &str, b: &str) {
+        match self {
+            Self::Leaf(id) => {
+                if id == a {
+                    *id = b.to_owned();
+                } else if id == b {
+                    *id = a.to_owned();
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.swap_leaves(a, b);
+                second.swap_leaves(a, b);
+            }
+        }
+    }
+
     fn first_leaf(&self) -> &str {
         match self {
             Self::Leaf(id) => id,

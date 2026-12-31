@@ -336,18 +336,6 @@ impl Desk {
         else {
             return;
         };
-        let dark = self.theme.dark;
-        let hex = |c: gugugaga_kit::theme::Rgba| {
-            format!("#{:02x}{:02x}{:02x}", c.rgb.0, c.rgb.1, c.rgb.2)
-        };
-        let (bg, fg, muted, border, surface, accent) = (
-            hex(self.theme.editor),
-            hex(self.theme.foreground),
-            hex(self.theme.muted_foreground),
-            hex(self.theme.border),
-            hex(self.theme.card),
-            hex(self.theme.info),
-        );
         let mut pending: Vec<(String, String)> = Vec::new();
         for cell in cells {
             if cell.kind != CellKind::Markdown {
@@ -367,50 +355,7 @@ impl Desk {
                 }
             }
         }
-        for (kind, source) in pending {
-            let key = (kind.clone(), source.clone(), dark);
-            if self.md.diagrams.contains_key(&key) {
-                continue;
-            }
-            self.md.diagrams.insert(key.clone(), DiagramEntry::Pending);
-            let req = json!({
-                "kind": kind,
-                "source": source,
-                "dark": dark,
-                "bg": bg,
-                "fg": fg,
-                "muted": muted,
-                "border": border,
-                "surface": surface,
-                "accent": accent,
-                "maxWidth": 720,
-            });
-            self.client
-                .ask("markdown:renderDiagram", vec![req], move |desk, answer| {
-                    let entry = match answer {
-                        Ok(val) if val["ok"] == true => {
-                            let bytes = val["png"]
-                                .as_str()
-                                .and_then(|s| STANDARD.decode(s).ok())
-                                .unwrap_or_default();
-                            match Thumb::read(&bytes, 720.0) {
-                                Some(thumb) => DiagramEntry::Ready(thumb, bytes),
-                                None => {
-                                    DiagramEntry::Failed("Could not decode diagram image".into())
-                                }
-                            }
-                        }
-                        Ok(val) => DiagramEntry::Failed(
-                            val["error"]
-                                .as_str()
-                                .unwrap_or("Diagram render failed")
-                                .to_owned(),
-                        ),
-                        Err(err) => DiagramEntry::Failed(err),
-                    };
-                    desk.md.diagrams.insert(key, entry);
-                });
-        }
+        self.ensure_diagrams(pending, 720, self.theme.editor);
     }
 
     pub(in crate::desk) fn load_notebook_envs(&mut self, path: &str) {

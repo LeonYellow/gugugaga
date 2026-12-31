@@ -168,6 +168,17 @@ pub fn wait(mut child: Child, most: usize, mut watch: impl FnMut(&Ended) -> bool
     }
 }
 
+/// Spawns a command with piped stdout/stderr and waits up to `timeout` using `finish::wait`.
+pub fn run_timeout(mut cmd: std::process::Command, timeout: Duration) -> Result<Ended> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn()?;
+    let started = Instant::now();
+    wait(child, 8 * 1024 * 1024, |_| started.elapsed() >= timeout)
+}
+
 /// Ends a program, and everything it started when it leads a group of its own.
 fn stop(mut child: Child) {
     #[cfg(unix)]

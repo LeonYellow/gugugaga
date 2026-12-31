@@ -224,6 +224,9 @@ pub fn items(messages: &[Value], goes_on: bool) -> Vec<Item> {
                         outcome: "success".into(),
                         agent: String::new(),
                         model: String::new(),
+                        user_item_id: None,
+                        context_used: None,
+                        context_window: None,
                         checkpoint: None,
                     }),
                 });

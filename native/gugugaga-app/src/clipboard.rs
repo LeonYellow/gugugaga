@@ -435,7 +435,21 @@ mod imp {
                         write_bytes(CF_UNICODETEXT, &bytes);
                     }
                     if let Some(html) = message["html"].as_str() {
-                        let mut bytes = html.as_bytes().to_vec();
+                        let framed = if html.starts_with("Version:") {
+                            html.to_owned()
+                        } else {
+                            let pre = "<html><body><!--StartFragment-->";
+                            let suf = "<!--EndFragment--></body></html>";
+                            let full = format!("{pre}{html}{suf}");
+                            let start_html = 105usize;
+                            let start_frag = start_html + pre.len();
+                            let end_frag = start_frag + html.len();
+                            let end_html = start_html + full.len();
+                            format!(
+                                "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n{full}"
+                            )
+                        };
+                        let mut bytes = framed.into_bytes();
                         bytes.push(0);
                         write_bytes(format_id("HTML Format"), &bytes);
                     }

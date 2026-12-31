@@ -40,8 +40,7 @@ fn all() -> Value {
     // SAFETY: both take nothing and only report.
     let (screen, control) = unsafe { (CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()) };
     // Only someone with full access may read this folder.
-    let home = std::env::var("HOME").unwrap_or_default();
-    let disk = std::fs::read_dir(format!("{home}/Library/Safari")).is_ok();
+    let disk = std::fs::read_dir(crate::platform::home_dir().join("Library/Safari")).is_ok();
     json!([
         { "id": "microphone", "status": capture("soun") },
         { "id": "camera", "status": capture("vide") },

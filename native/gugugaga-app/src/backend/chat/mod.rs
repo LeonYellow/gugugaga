@@ -524,6 +524,8 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
         "stopGoal" => chat.stop_goal().map(|value| chat.did(value)),
         "previewRewind" => chat.preview_rewind(params),
         "rewind" => chat.rewind(params).map(|value| chat.did(value)),
+        "rerun" => chat.rerun(params).map(|value| chat.did(value)),
+        "btw" => chat.btw(params),
         "setTargetSelection" => Ok(chat.did(json!({ "stagedTargetSelection": null }))),
         "options" => {
             let agent = chat.agent();
@@ -564,8 +566,17 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
             Ok(json!({ "closed": true }))
         }
         "delete" => {
+            let purge_native = params["purgeNative"] == true;
+            let provider_sid = chats.about.read()[id]["providerSession"]["id"]
+                .as_str()
+                .map(ToOwned::to_owned);
             chat.stop();
             chat.remove_files();
+            if purge_native {
+                if let Some(psid) = provider_sid.as_deref().filter(|s| !s.is_empty()) {
+                    purge_native_session_transcript(psid);
+                }
+            }
             lock(&chats.open).remove(id);
             chats.about.change(|all| {
                 if let Some(all) = all.as_object_mut() {
@@ -576,7 +587,7 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
             backend
                 .runtime
                 .publish(backend, "agentSession.subscribeStatus", &removed);
-            Ok(json!({ "deleted": true }))
+            Ok(json!({ "deleted": true, "purgedNative": purge_native }))
         }
         "handoffStatus" => Ok(json!({ "status": "none" })),
         "accountUsage" => Ok(Value::Null),
@@ -584,5 +595,50 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
         "mcp" => Ok(json!({ "servers": [] })),
         "continuationContext" => Ok(chat.continuation_context()),
         _ => Err(format!("agentSession.{method} is not available yet")),
+    }
+}
+
+/// Safely removes matching Claude/Codex native `.jsonl` transcript files when deep-deleting a session.
+fn purge_native_session_transcript(provider_sid: &str) {
+    if provider_sid.is_empty()
+        || provider_sid.contains('/')
+        || provider_sid.contains('\\')
+        || provider_sid.contains("..")
+    {
+        return;
+    }
+    let home = crate::platform::home_dir();
+    if home.as_os_str().is_empty() {
+        return;
+    }
+    let roots = [home.join(".claude/projects"), home.join(".codex/sessions")];
+    let target_jsonl = format!("{provider_sid}.jsonl");
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        let mut visited = 0usize;
+        while let Some(dir) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name == target_jsonl
+                        || (name.ends_with(".jsonl") && name.contains(provider_sid))
+                    {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
     }
 }

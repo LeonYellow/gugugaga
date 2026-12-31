@@ -157,6 +157,9 @@ pub fn update_folder_workspace(backend: &Backend, id: &str, updates: &Value) -> 
         let updated = backend.folders.change(id, updates);
         if !updated.is_null() {
             backend.emit_all("repos:changed", &json!([]));
+            if let Some(unread) = updates["isUnread"].as_bool() {
+                super::super::attention::marked(backend, &format!("folder:{id}"), unread);
+            }
             return Some(updated);
         }
     }
@@ -225,6 +228,9 @@ pub fn delete_folder_workspace(backend: &Backend, id: &str, args: &Value) -> Ans
         }
     }
     backend.terminals.abandon(backend, &format!("folder:{id}"));
+    if backend.folders.has(id) {
+        backend.folders.remove(id);
+    }
     backend.projects.all.change(|all| {
         if let Some(fws) = all["folderWorkspaces"].as_array_mut() {
             fws.retain(|item| item["id"] != id);
