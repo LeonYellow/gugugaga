@@ -451,6 +451,7 @@ fn path(value: &Value) -> PathBuf {
     PathBuf::from(text.unwrap_or_default())
 }
 
+#[cfg(not(windows))]
 fn run(program: &str, args: &[&str]) -> Answer {
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
