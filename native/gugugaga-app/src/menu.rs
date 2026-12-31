@@ -1,6 +1,8 @@
 //! The menu bar and context menus, built from the backend's description.
 
-use muda::accelerator::{Accelerator, Key, KeyAccelerator, Modifiers};
+use muda::accelerator::{Accelerator, KeyAccelerator};
+#[cfg(target_os = "macos")]
+use muda::accelerator::{Key, Modifiers};
 use muda::{
     AboutMetadata, CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuItem, PredefinedMenuItem,
     Submenu,

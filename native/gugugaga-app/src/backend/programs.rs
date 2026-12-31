@@ -2412,23 +2412,19 @@ fn fast_local_git() -> Option<(Command, HashMap<String, String>)> {
         .collect();
     let home = home_from_env(&inherited);
     let path_val = env_get_ci(&inherited, "PATH").unwrap_or_default();
+    #[cfg(not(windows))]
     let resolved = find_in_path_str("git", path_val, &home).or_else(|| {
-        #[cfg(not(windows))]
-        {
-            [
-                "/opt/homebrew/bin/git",
-                "/usr/local/bin/git",
-                "/usr/bin/git",
-            ]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| is_executable_file(p))
-        }
-        #[cfg(windows)]
-        {
-            None
-        }
+        [
+            "/opt/homebrew/bin/git",
+            "/usr/local/bin/git",
+            "/usr/bin/git",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| is_executable_file(p))
     })?;
+    #[cfg(windows)]
+    let resolved = find_in_path_str("git", path_val, &home)?;
     let cmd = build_raw_command(&resolved, path_val, &inherited);
     Some((cmd, inherited))
 }
