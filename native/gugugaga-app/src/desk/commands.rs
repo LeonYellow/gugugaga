@@ -769,7 +769,14 @@ mod tests {
                 assert!(map.commands[&chord].iter().any(|it| it.id == command.id));
             }
         }
-        assert_eq!(map.of("tab.nextAllTypes"), "⇧⌘]");
+        assert_eq!(
+            map.of("tab.nextAllTypes"),
+            if cfg!(target_os = "macos") {
+                "⇧⌘]"
+            } else {
+                "Ctrl+Shift+]"
+            }
+        );
         assert_eq!(map.of("terminal.clear"), "");
         // Both close something; which one depends on what there is.
         let close = &map.commands[&Chord::read("Mod+W").unwrap()];
@@ -791,12 +798,26 @@ mod tests {
             "terminal.clear": ["Mod+Shift+K"],
         });
         let map = Keymap::new(&own);
-        assert_eq!(map.of("worktree.palette"), "⇧⌘P");
+        assert_eq!(
+            map.of("worktree.palette"),
+            if cfg!(target_os = "macos") {
+                "⇧⌘P"
+            } else {
+                "Ctrl+Shift+P"
+            }
+        );
         assert_eq!(map.of("tab.newTerminal"), "");
         assert!(!map.commands.contains_key(&Chord::read("Mod+T").unwrap()));
         assert!(map.commands.contains_key(&Chord::read("Alt+4").unwrap()));
         assert!(!map.commands.contains_key(&Chord::read("Ctrl+4").unwrap()));
-        assert_eq!(map.of("terminal.clear"), "⇧⌘K");
+        assert_eq!(
+            map.of("terminal.clear"),
+            if cfg!(target_os = "macos") {
+                "⇧⌘K"
+            } else {
+                "Ctrl+Shift+K"
+            }
+        );
     }
 
     #[test]
@@ -811,6 +832,13 @@ mod tests {
         let more = json!({ "tab.close": ["Mod+W", "Mod+Shift+J"] });
         assert_eq!(first(more.clone(), "Mod+W"), "terminal.closePane");
         assert_eq!(first(more.clone(), "Mod+Shift+J"), "tab.close");
-        assert_eq!(Keymap::new(&more).of("tab.close"), "⌘W");
+        assert_eq!(
+            Keymap::new(&more).of("tab.close"),
+            if cfg!(target_os = "macos") {
+                "⌘W"
+            } else {
+                "Ctrl+W"
+            }
+        );
     }
 }
