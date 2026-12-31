@@ -23,7 +23,6 @@ mod textgen_parse;
 mod worktrees;
 mod worktrees_extra;
 
-#[cfg(target_os = "macos")]
 pub use hooks_yaml::sha256_hex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
