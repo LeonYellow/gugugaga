@@ -283,6 +283,9 @@ struct State {
     /// The text being written per producer ("" for root, sessionId for helper).
     writing: HashMap<String, Writing>,
     count: u64,
+    /// Monotonic plan epoch incremented across turns so `sessionUpdate: "plan"` never rewrites
+    /// an ancient item from an earlier turn (which pagination drops or older items mask).
+    plan_seq: u64,
     /// Tells the texts and tools of this start from those of earlier ones, which are counted alike.
     start: String,
     /// Its selectors for the model and for permissions, by the name it knows them.
@@ -440,11 +443,17 @@ impl Acp {
         let mut current = None;
         let mut effort_value = None;
         let mut mode_value = None;
+        let mut saw_config_options = false;
+        let mut saw_effort = false;
         for option in opened["configOptions"].as_array().into_iter().flatten() {
+            saw_config_options = true;
             let id = option["id"].as_str().unwrap_or_default().to_owned();
             let kind = match option["category"].as_str() {
                 Some("model") => "model",
-                Some("thought_level") => "effort",
+                Some("thought_level") => {
+                    saw_effort = true;
+                    "effort"
+                }
                 Some("mode") => "mode",
                 _ => continue,
             };
@@ -456,6 +465,10 @@ impl Acp {
                 _ => {}
             }
         }
+        if saw_config_options && !saw_effort {
+            lock(&self.state).selectors.remove("effort");
+            (self.hear)(Said::Effort(String::new()));
+        }
         if mode_value.is_none() {
             mode_value = opened["modes"]["currentModeId"]
                 .as_str()
@@ -466,9 +479,12 @@ impl Acp {
                 .as_str()
                 .map(ToOwned::to_owned);
         }
-        let models = super::models::parse_acp_session_models(opened);
-        if !models.is_empty() && (initial || opened["models"]["availableModels"].is_array()) {
-            (self.hear)(Said::Models(models));
+        let has_available_models = opened["models"]["availableModels"].is_array();
+        if has_available_models || (initial && opened["models"].is_null()) {
+            let models = super::models::parse_acp_session_models(opened);
+            if !models.is_empty() {
+                (self.hear)(Said::Models(models));
+            }
         }
         if let Some(current) = current {
             (self.hear)(Said::Model(current));
@@ -581,10 +597,66 @@ impl Acp {
             } else {
                 Vec::new()
             };
+            let re_apply_effort = if !is_mode {
+                if let (Ok(ref body), Some(acp)) = (&answer, own.upgrade()) {
+                    if body["configOptions"].is_array() {
+                        let re_apply = if model_value.is_some() {
+                            let wanted = lock(&acp.state)
+                                .options
+                                .get("effort")
+                                .map(ToOwned::to_owned);
+                            wanted.and_then(|w| {
+                                let tl = body["configOptions"]
+                                    .as_array()?
+                                    .iter()
+                                    .find(|o| o["category"] == "thought_level")?;
+                                let cur = tl["currentValue"].as_str().unwrap_or_default();
+                                let allowed = tl["options"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|o| o["value"] == w.as_str());
+                                (allowed && cur != w).then_some(w)
+                            })
+                        } else {
+                            None
+                        };
+                        if re_apply.is_some() {
+                            // Refresh selectors right away without flashing the server's temporary
+                            // reset effort before `acp.choose("effort", ...)` restores the user's tier.
+                            let mut state = lock(&acp.state);
+                            for option in body["configOptions"].as_array().into_iter().flatten() {
+                                let id = option["id"].as_str().unwrap_or_default().to_owned();
+                                let kind = match option["category"].as_str() {
+                                    Some("model") => "model",
+                                    Some("thought_level") => "effort",
+                                    Some("mode") => "mode",
+                                    _ => continue,
+                                };
+                                if !id.is_empty() {
+                                    state.selectors.insert(kind, id);
+                                }
+                            }
+                        } else {
+                            acp.offers(body, false);
+                        }
+                        re_apply
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             match (answer, model_value) {
                 (Ok(_), Some(model)) => hear(Said::Model(model)),
                 (Err(error), Some(_)) => hear(Said::Note(error)),
                 _ => {}
+            }
+            if let (Some(effort), Some(acp)) = (re_apply_effort, own.upgrade()) {
+                acp.choose("effort", &effort);
             }
             if !to_send.is_empty() {
                 if let Some(acp) = own.upgrade() {
@@ -854,7 +926,10 @@ impl Acp {
 
     /// Keeps the whole plan, of which the activity tells only the current step.
     fn plan(&self, entries: &Value) {
-        let id = format!("acp-plan:{}", lock(&self.state).start);
+        let id = {
+            let state = lock(&self.state);
+            format!("acp-plan:{}:{}", state.start, state.plan_seq)
+        };
         (self.hear)(Said::Tool {
             id: id.clone(),
             name: "update_steps".into(),
@@ -974,12 +1049,17 @@ impl Acp {
         let (name, input) = describe(&whole);
         let id = format!("acp-tool:{}:{key}", lock(&self.state).start);
         let calls = name == "Agent" && is_root;
+        let is_plan_tool =
+            is_root && matches!(name.as_str(), "update_steps" | "TodoWrite" | "update_plan");
         (self.hear)(Said::Tool {
             id: id.clone(),
             name,
             input,
             helper,
         });
+        if is_plan_tool {
+            lock(&self.state).plan_seq += 1;
+        }
         if calls {
             let mut state = lock(&self.state);
             let known = state.called.contains(&id) || state.helpers.values().any(|it| *it == id);
@@ -1152,6 +1232,7 @@ impl Acp {
             let mut state = lock(&self.state);
             state.tools.clear();
             state.called.clear();
+            state.plan_seq += 1;
             (state.began.take(), std::mem::take(&mut state.helpers))
         };
         // Nothing tells when they are done, but the agent does not end before they are.
@@ -1496,6 +1577,10 @@ fn describe(tool: &Value) -> (String, Value) {
     match tool["name"].as_str() {
         Some("ExitPlanMode" | "exit_plan_mode") => return ("ExitPlanMode".into(), input),
         Some("update_steps") => return ("update_steps".into(), input),
+        Some("TodoWrite" | "todowrite" | "todo_write") => return ("TodoWrite".into(), input),
+        Some("update_plan") => return ("update_plan".into(), input),
+        Some("TaskCreate") => return ("TaskCreate".into(), input),
+        Some("TaskUpdate") => return ("TaskUpdate".into(), input),
         Some("invoke_subagent") => {
             let about = json!({
                 "description": input["Role"], "prompt": input["Prompt"], "subagent_type": input["TypeName"],
@@ -1625,6 +1710,7 @@ impl Driver for Acp {
                     }
                 }
             } else {
+                state.plan_seq += 1;
                 state.in_flight_prompt = Some((message.clone(), answering_question));
                 if state.mode_writes > 0 || waiting_for_turn_end {
                     state.queued_prompts.push_back((None, prompt_params));
@@ -2927,5 +3013,53 @@ done"#;
         );
         assert!(!driver.awaits_prompt_reply());
         driver.stop();
+    }
+
+    #[test]
+    fn acp_plan_uses_distinct_item_ids_across_turns_and_normalizes_todo_tools() {
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let own = Arc::clone(&events);
+        let acp = Acp {
+            own: Weak::new(),
+            rpc: OnceLock::new(),
+            hear: Arc::new(move |said| {
+                if let Said::Tool { id, name, .. } = said {
+                    lock(&own).push(json!([id, name]));
+                }
+            }),
+            program: &PROGRAMS[0],
+            state: Mutex::new(State {
+                start: "s1".into(),
+                ..State::default()
+            }),
+        };
+        // Turn 1: two `plan` updates share one turn-scoped ID.
+        acp.update(
+            &json!({ "sessionUpdate": "plan", "entries": [{ "content": "A", "status": "in_progress" }] }),
+            None,
+        );
+        acp.update(
+            &json!({ "sessionUpdate": "plan", "entries": [{ "content": "A", "status": "completed" }] }),
+            None,
+        );
+        // Turn 1 ends -> plan_seq bumps so Turn 2 creates a brand-new item ID at the tail.
+        acp.ended(Ok(json!({ "stopReason": "end_turn" })));
+        acp.update(
+            &json!({ "sessionUpdate": "plan", "entries": [{ "content": "B", "status": "in_progress" }] }),
+            None,
+        );
+        let got = lock(&events).clone();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], json!(["acp-plan:s1:0", "update_steps"]));
+        assert_eq!(got[1], json!(["acp-plan:s1:0", "update_steps"]));
+        assert_eq!(got[2], json!(["acp-plan:s1:1", "update_steps"]));
+
+        // ACP `describe()` normalizes todo/plan tool aliases regardless of display title.
+        let (todo_name, _) = describe(&json!({
+            "name": "todowrite",
+            "title": "Run todowrite",
+            "rawInput": { "todos": [] }
+        }));
+        assert_eq!(todo_name, "TodoWrite");
     }
 }

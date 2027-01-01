@@ -80,12 +80,9 @@ impl Desk {
         parts.extend(self.trouble_bar(document));
         parts.extend(self.clash_bar(document));
         parts.extend(self.advice_bar(document));
-        if is_markdown(&document.path) {
-            parts.extend(self.md_notes_bar(document));
-            if document.md_mode == MdMode::Rich && !document.contrast {
-                parts.push(self.md_toolbar());
-                parts.push(line(self.theme.border));
-            }
+        if is_markdown(&document.path) && document.md_mode == MdMode::Split && !document.contrast {
+            parts.push(self.md_toolbar());
+            parts.push(line(self.theme.border));
         }
         let contrast = self.contrast_of(&document.path);
         let is_md = is_markdown(&document.path);
@@ -135,10 +132,7 @@ impl Desk {
                 }
                 _ if self.is_read(document) && document.blocks.is_some() => {
                     let main_w = area.0 - if document.show_toc { 200.0 } else { 0.0 };
-                    let main_view = if is_markdown(&document.path)
-                        && (document.md_mode == MdMode::Rich
-                            || document.text().is_some_and(|t| t.contains(":::columns")))
-                    {
+                    let main_view = if is_markdown(&document.path) {
                         self.block_doc_view(document, main_w)
                     } else {
                         self.reading(document, main_w)
@@ -174,17 +168,10 @@ impl Desk {
                     if let Some(hover) = self.hover_card_layer(document, area) {
                         layers = layers.with(hover);
                     }
-                    if is_md
-                        && matches!(document.md_mode, MdMode::Split | MdMode::Rich)
-                        && document.blocks.is_some()
-                    {
+                    if is_md && document.md_mode == MdMode::Split && document.blocks.is_some() {
                         let toc_w = if document.show_toc { 200.0 } else { 0.0 };
                         let preview_w = ((area.0 - toc_w) * 0.5).max(160.0);
-                        let preview = if document.md_mode == MdMode::Rich {
-                            self.block_doc_view(document, preview_w)
-                        } else {
-                            self.reading(document, preview_w)
-                        };
+                        let preview = self.reading(document, preview_w);
                         let split_view = row([
                             layers.share(1.0),
                             upright_line(self.theme.border),
@@ -311,9 +298,8 @@ impl Desk {
             };
             parts.push(
                 row([
-                    way("预览", "Preview", MdMode::Preview),
+                    way("阅读", "Preview", MdMode::Preview),
                     way("分屏", "Split", MdMode::Split),
-                    way("富文本", "Rich", MdMode::Rich),
                     way("源码", "Source", MdMode::Source),
                 ])
                 .gap(1.0)

@@ -76,13 +76,12 @@ impl Runtime {
     }
 
     fn status(&self) -> Value {
-        static STATUS: OnceLock<Value> = OnceLock::new();
-        let status = STATUS.get_or_init(|| {
-            serde_json::from_str(include_str!("defaults/runtime-status.json")).unwrap_or_default()
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut status = json!({
+            "runtimeId": self.id(),
+            "hostPlatform": crate::platform::PLATFORM,
+            "graphStatus": "ready",
         });
-        let mut status = status.clone();
-        status["runtimeId"] = json!(self.id());
-        status["hostPlatform"] = json!(crate::platform::PLATFORM);
         #[cfg(windows)]
         if let Ok(name) = std::env::var("COMPUTERNAME") {
             if !name.trim().is_empty() {
@@ -97,12 +96,9 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
     let runtime = &backend.runtime;
     let request = call.arg(0);
     Reply::ok(match call.channel.as_str() {
-        "runtime:getStatus" => runtime.status(),
         "runtime:syncWindowGraph" => {
             backend.tabs.shown(backend, &request["viewByWorkspace"]);
-            let mut status = runtime.status();
-            status["graphStatus"] = json!("ready");
-            status
+            runtime.status()
         }
         "runtime:call" => return run(backend, request),
         "runtime:subscribe" => {
@@ -162,27 +158,16 @@ type Streams = fn(&Backend, &Stream) -> Option<Result<(), String>>;
 
 /// The parts of the backend that have methods. Each answers only its own.
 const METHODS: &[Methods] = &[
-    super::tabs::call,
     super::chat::answer,
     super::history::call,
     super::steering::call,
     super::projects::call,
     super::methods::call,
 ];
-const STREAMS: &[Streams] = &[
-    super::tabs::subscribe,
-    super::chat::subscribe,
-    super::history::subscribe,
-    super::projects::subscribe,
-];
+const STREAMS: &[Streams] = &[super::chat::subscribe, super::history::subscribe];
 
 /// Methods that only read or change what is in memory, and are answered in the order asked.
-const QUICK: [&str; 4] = [
-    "layout.apply",
-    "session.tabs.list",
-    "session.tabs.listAll",
-    "status.get",
-];
+const QUICK: [&str; 2] = ["layout.apply", "status.get"];
 /// Chats keep their own order, and must keep that of what the user sends.
 const CHATS: &str = "agentSession.";
 

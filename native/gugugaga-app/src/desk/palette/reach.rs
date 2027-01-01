@@ -111,14 +111,20 @@ impl Desk {
     fn first_sections(&self, reach: &Reach, wide: &Wide) -> Vec<Section> {
         let mut spaces = self.space_goals(reach, &[]);
         spaces.retain(|it| Some(it.key.as_str()) != self.key_of_here().as_deref());
+        let urgent = self.tab_goals(reach, true);
+        let urgent_ids: std::collections::HashSet<&str> = urgent
+            .iter()
+            .filter_map(|it| it.key.strip_prefix("news "))
+            .collect();
+        let mut recent = self.recent_goals(reach);
+        recent.retain(|it| {
+            it.key
+                .strip_prefix("recent ")
+                .is_none_or(|id| !urgent_ids.contains(id))
+        });
         vec![
-            Section::new(self.say("需要你", "Needs you"), self.tab_goals(reach, true))
-                .cut(FEW, wide),
-            Section::new(
-                self.say("最近的标签", "Recent tabs"),
-                self.recent_goals(reach),
-            )
-            .cut(TABS, wide),
+            Section::new(self.say("需要你", "Needs you"), urgent).cut(FEW, wide),
+            Section::new(self.say("最近的标签", "Recent tabs"), recent).cut(TABS, wide),
             Section::new(self.say("最近的工作区", "Recent workspaces"), spaces).cut(FEW, wide),
             Section::new(self.say("快捷命令", "Quick commands"), self.quick_goals()).cut(FEW, wide),
             Section::new(self.say("命令", "Commands"), self.act_goals()).cut(FEW, wide),
@@ -330,29 +336,39 @@ impl Desk {
     fn setting_goals(&self) -> Vec<Goal> {
         let quiet = self.theme.muted_foreground;
         let all = everything(|it| self.matters(it));
-        let settings = all.into_iter().map(|hit| {
-            let (page, title) = (hit.page, hit.title);
-            let within = self.say(hit.within.0, hit.within.1);
-            let name = title.map_or(within, |it| self.say(it.0, it.1));
-            let of_page = if title.is_none() {
-                "设置 settings"
-            } else {
-                ""
-            };
-            Goal {
-                key: format!("setting {page:?} {}", title.map_or("", |it| it.0)),
-                sign: icon(hit.symbol, 14.0, quiet),
-                title: name.into(),
-                detail: String::new(),
-                words: format!("{of_page} {}", hit.words),
-                tail: if title.is_some() {
-                    within.into()
+        let settings = all
+            .into_iter()
+            // `view.plugins` and `app.shortcuts` already expose these pages in Commands (with shortcuts).
+            .filter(|hit| {
+                !(hit.title.is_none()
+                    && matches!(
+                        hit.page,
+                        crate::desk::settings::Page::Plugins | crate::desk::settings::Page::Keys
+                    ))
+            })
+            .map(|hit| {
+                let (page, title) = (hit.page, hit.title);
+                let within = self.say(hit.within.0, hit.within.1);
+                let name = title.map_or(within, |it| self.say(it.0, it.1));
+                let of_page = if title.is_none() {
+                    "设置 settings"
                 } else {
-                    self.say("设置", "Settings").into()
-                },
-                go: Rc::new(move |desk| desk.show_setting(page, title)),
-            }
-        });
+                    ""
+                };
+                Goal {
+                    key: format!("setting {page:?} {}", title.map_or("", |it| it.0)),
+                    sign: icon(hit.symbol, 14.0, quiet),
+                    title: name.into(),
+                    detail: String::new(),
+                    words: format!("{of_page} {}", hit.words),
+                    tail: if title.is_some() {
+                        within.into()
+                    } else {
+                        self.say("设置", "Settings").into()
+                    },
+                    go: Rc::new(move |desk| desk.show_setting(page, title)),
+                }
+            });
         let projects = self.shown_projects().map(|project| {
             let id = project.id.clone();
             Goal {

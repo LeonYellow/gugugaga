@@ -459,10 +459,10 @@ impl Editor {
             return;
         }
         let lang = self.0.language.borrow().clone();
-        let prefix = match lang.as_str() {
-            "python" | "ruby" | "shell" | "bash" | "zsh" | "yaml" | "toml" | "dockerfile" => "# ",
-            "sql" | "lua" | "haskell" => "-- ",
-            _ => "// ",
+        let sign = match lang.as_str() {
+            "python" | "ruby" | "shell" | "bash" | "zsh" | "yaml" | "toml" | "dockerfile" => "#",
+            "sql" | "lua" | "haskell" => "--",
+            _ => "//",
         };
         let (first, last) = self.selected_lines();
         let mut text_lines: Vec<String> = self
@@ -478,22 +478,13 @@ impl Editor {
         let end_i = last
             .saturating_sub(1)
             .min(text_lines.len().saturating_sub(1));
-        let all_commented = (start_i..=end_i)
-            .filter(|&i| !text_lines[i].trim().is_empty())
-            .all(|i| text_lines[i].trim_start().starts_with(prefix.trim()));
+        let slice: Vec<&str> = text_lines[start_i..=end_i]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let replaced = crate::typing::commented(&slice, sign);
         self.0.push_undo();
-        for line in &mut text_lines[start_i..=end_i] {
-            if all_commented {
-                if let Some(pos) = line.find(prefix) {
-                    line.replace_range(pos..pos + prefix.len(), "");
-                } else if let Some(pos) = line.find(prefix.trim()) {
-                    line.replace_range(pos..pos + prefix.trim().len(), "");
-                }
-            } else if !line.trim().is_empty() {
-                let indent = line.len() - line.trim_start().len();
-                line.insert_str(indent, prefix);
-            }
-        }
+        text_lines.splice(start_i..=end_i, replaced);
         let next = text_lines.join("\n");
         self.0.text.replace(next.clone());
         self.0.lines.replace(lines_of(&next));
@@ -583,7 +574,7 @@ impl Editor {
             return;
         }
         let text = self.0.text.borrow().clone();
-        let places = scan::places(&text, &needle, true);
+        let places = scan::places(&text, &needle, r.is_empty());
         let mut carets = self.0.carets.borrow_mut();
         let primary = Caret {
             anchor: r.start,
@@ -621,7 +612,7 @@ impl Editor {
             return;
         };
         let text = self.0.text.borrow().clone();
-        let places = scan::places(&text, &needle, true);
+        let places = scan::places(&text, &needle, r.is_empty());
         self.0.sel.set((first_range.start, first_range.end));
         let seed = Caret {
             anchor: first_range.start,
@@ -1503,22 +1494,7 @@ fn lines_len(lines: &Lines) -> usize {
     lines.end(lines.count().saturating_sub(1))
 }
 
-fn utf16_to_byte(text: &str, unit: usize) -> usize {
-    let mut u = 0;
-    for (idx, ch) in text.char_indices() {
-        if u >= unit {
-            return idx;
-        }
-        u += ch.len_utf16();
-    }
-    text.len()
-}
-
-fn utf16_slice(text: &str, start: usize, end: usize) -> String {
-    let a = utf16_to_byte(text, start);
-    let b = utf16_to_byte(text, end.max(start));
-    text[a..b].to_owned()
-}
+use gugugaga_core::util::{utf16_slice, utf16_to_byte};
 
 fn replace_utf16(text: &str, start: usize, end: usize, replacement: &str) -> String {
     let a = utf16_to_byte(text, start);

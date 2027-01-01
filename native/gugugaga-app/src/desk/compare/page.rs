@@ -433,18 +433,9 @@ impl Desk {
                     .radius(5.0)
                     .hover(theme.accent)
                     .opens(menu(move |desk| {
-                        let (h_send, h_copy, h_clear) =
-                            (home_menu.clone(), home_menu.clone(), home_menu.clone());
-                        let total = desk.notes_of(&h_send).len();
-                        let fresh = desk.notes_of(&h_send).iter().filter(|it| !it.sent).count();
+                        let (h_copy, h_clear) = (home_menu.clone(), home_menu.clone());
+                        let total = desk.notes_of(&h_copy).len();
                         vec![
-                            item(
-                                desk.say("发送未发笔记给 Agent", "Send Unsent Notes to Agent"),
-                                move |desk| desk.send_notes(&h_send, None),
-                            )
-                            .symbol("paperplane")
-                            .enabled(fresh > 0)
-                            .into(),
                             item(
                                 desk.say("复制所有笔记", "Copy All Notes"),
                                 move |desk| {

@@ -41,15 +41,18 @@ impl Desk {
     }
 
     pub(super) fn add_project(&mut self) {
-        self.client
-            .ask("repos:pickFolders", vec![], |desk, chosen| match chosen {
+        self.client.ask(
+            "shell:pickDirectory",
+            vec![json!({ "multiple": true })],
+            |desk, chosen| match chosen {
                 Ok(paths) => {
                     let paths = paths.as_array().into_iter().flatten();
                     let paths = paths.filter_map(|it| it.as_str().map(ToOwned::to_owned));
                     desk.add_several(paths.collect());
                 }
                 Err(error) => desk.complain(error),
-            });
+            },
+        );
     }
 
     /// Adds what was let go over the sidebar.

@@ -156,7 +156,7 @@ fn extend(document: &mut Value, updates: &Value) {
 pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
     let preferences = &backend.preferences;
     Reply::ok(match call.channel.as_str() {
-        "settings:get" | "settings:get-sync" => preferences.settings(),
+        "settings:get" => preferences.settings(),
         "settings:set" => {
             let mut updates = call.arg(0).clone();
             if let Some(updates) = updates.as_object_mut() {
@@ -165,18 +165,7 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             change_settings(backend, &updates, Some(call.window));
             preferences.settings()
         }
-        "settings:set-active-runtime-environment-preference" => {
-            let id = call.arg(0)["environmentId"].clone();
-            change_settings(
-                backend,
-                &json!({ "activeRuntimeEnvironmentId": id }),
-                Some(call.window),
-            );
-            preferences.settings()
-        }
         "settings:listFonts" => return Reply::later(|| Ok(json!(super::shell::fonts()))),
-        "settings:file-status" => Value::Null,
-        "settings:get-agent-hook-rows" => json!([]),
         "ui:get" => preferences.ui(),
         "ui:set" => {
             preferences.change_ui(call.arg(0));
@@ -188,17 +177,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             let told = json!([preferences.ui()]);
             backend.emit_others(call.window, "ui:stateChanged", &told);
             return Reply::done();
-        }
-        "ui:recordFeatureInteraction" => {
-            let id = call.arg(0).as_str().unwrap_or_default().to_owned();
-            let mut interactions = preferences.ui()["featureInteractions"].clone();
-            let count = interactions[&id]["interactionCount"].as_u64().unwrap_or(0);
-            interactions[&id] = json!({
-                "firstInteractedAt": interactions[&id]["firstInteractedAt"].as_u64().unwrap_or_else(super::now),
-                "interactionCount": count + 1,
-            });
-            preferences.change_ui(&json!({ "featureInteractions": interactions }));
-            preferences.ui()
         }
         "onboarding:get" => preferences.onboarding.read().clone(),
         "onboarding:update" => {

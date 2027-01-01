@@ -4,10 +4,7 @@
 //! Claude and Antigravity tell of theirs themselves; see [`super::readings`]. Nobody's keychain is read.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::mpsc::channel;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -289,72 +286,25 @@ pub fn map_codex_limits(raw: &CodexRateLimits, spend: Option<Value>, now: i64) -
 
 /// Queries live Codex limits via `codex app-server` when Codex auth exists on disk.
 fn probe_codex_rpc(index: &Index) -> Option<CodexRateLimits> {
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| index.home().join(".codex"));
+    let codex_home = crate::backend::installed::codex_home(index.home(), None);
     if !codex_home.join("auth.json").is_file() {
         return None;
     }
     programs::find("codex")?;
     let mut cmd = programs::command("codex");
-    cmd.arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let stdout = child.stdout.take()?;
-
-    let (tx, rx) = channel::<Option<Value>>();
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let mut got_init = false;
-        while reader.read_line(&mut line).ok().unwrap_or(0) > 0 {
-            if let Ok(msg) = serde_json::from_str::<Value>(&line) {
-                if msg["id"] == 1 && !got_init {
-                    got_init = true;
-                    let _ = tx.send(Some(json!("init")));
-                } else if msg["id"] == 2 {
-                    let _ = tx.send(msg.get("result").cloned());
-                    return;
-                }
-            }
-            line.clear();
-        }
-        let _ = tx.send(None);
-    });
-
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": { "clientInfo": { "name": "gugugaga", "title": "GuguGaga", "version": VERSION } },
-    });
-    let _ = writeln!(stdin, "{init}");
-    let _ = stdin.flush();
-    if rx.recv_timeout(RPC_TIMEOUT).ok().flatten().is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    let _ = writeln!(
-        stdin,
-        "{}",
-        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })
-    );
-    let _ = writeln!(
-        stdin,
-        "{}",
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {} })
-    );
-    let _ = stdin.flush();
-    let result = rx.recv_timeout(RPC_TIMEOUT).ok().flatten();
-    let _ = child.kill();
-    let _ = child.wait();
-    let res = result?;
-    parse_codex_rate_limits(&res["rateLimits"], now_ms())
+    cmd.arg("app-server");
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "gugugaga", "title": "GuguGaga", "version": VERSION } },
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {} }),
+    ];
+    let answer = crate::backend::chat::models::run_jsonrpc_until(cmd, &requests, 2, RPC_TIMEOUT)?;
+    parse_codex_rate_limits(&answer["result"]["rateLimits"], now_ms())
 }
 
 #[cfg(test)]

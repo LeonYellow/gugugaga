@@ -56,7 +56,7 @@ impl Rgb {
 
 impl Rgb {
     /// How bright it looks, from 0 to 1.
-    fn light(self) -> f64 {
+    pub fn light(self) -> f64 {
         let part = |it: f64| {
             if it <= 0.03928 {
                 it / 12.92

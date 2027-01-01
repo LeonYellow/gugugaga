@@ -145,6 +145,7 @@ pub struct Inner {
     pub agents: agents::Agents,
     pub chats: chat::Chats,
     pub history: history::History,
+    pub workspace_state: workspace_state::WorkspaceState,
     pub door: door::Door,
     pub tabs: tabs::Tabs,
     pub previews: previews::Previews,
@@ -195,6 +196,7 @@ impl Backend {
             agents: agents::Agents::open(&state),
             chats: chat::Chats::open(&state),
             history: history::History::open(&state, &home),
+            workspace_state: workspace_state::WorkspaceState::open(&state),
             door: door::Door::at(&data),
             tabs: tabs::Tabs::default(),
             previews: previews::Previews::default(),
@@ -462,6 +464,7 @@ impl Backend {
         self.chats.flush();
         self.model_providers.flush();
         self.history.flush();
+        self.workspace_state.flush();
         self.lsp.stop_all();
     }
 }

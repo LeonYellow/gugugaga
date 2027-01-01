@@ -25,10 +25,7 @@ impl Chord {
             code.to_owned()
         };
         #[cfg(target_os = "windows")]
-        let (command, control) = (
-            value["control"] == true || value["meta"] == true,
-            value["control"] == true,
-        );
+        let (command, control) = (value["control"] == true || value["meta"] == true, false);
         #[cfg(not(target_os = "windows"))]
         let (command, control) = (value["meta"] == true, value["control"] == true);
         Some(Self {
@@ -236,6 +233,18 @@ impl Chord {
             shift: has(Modifiers::SHIFT),
             key,
         }
+        .normalize_for_platform(cfg!(windows))
+    }
+
+    /// Normalizes modifiers for the target platform. On Windows, physical `Ctrl` is the primary
+    /// shortcut modifier (`command` / `Mod`), so any `control` bit folds into `command` to stay
+    /// consistent with `surface.ts` and `Chord::from_guest`.
+    pub fn normalize_for_platform(mut self, windows: bool) -> Self {
+        if windows && self.control {
+            self.command = true;
+            self.control = false;
+        }
+        self
     }
 
     /// The same with another key.

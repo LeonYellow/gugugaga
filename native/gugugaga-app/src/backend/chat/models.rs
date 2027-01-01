@@ -20,6 +20,7 @@ use super::{acp, served};
 use crate::host::lock;
 
 const CACHE_TTL_MS: u64 = 6 * 60 * 60 * 1000;
+const CATALOG_VERSION: &str = "v4";
 const FAIL_BACKOFF_MS: u64 = 60 * 1000;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -58,18 +59,56 @@ impl Catalog {
         self.saved.read()[agent].clone()
     }
 
-    /// Stores models observed during a live chat session.
+    /// Stores models observed during a live chat session, preserving richer per-model efforts
+    /// from an existing fresh cache of the same basis so partial updates never drop effort tiers.
     pub fn record_live(&self, backend: &Backend, agent: &str, models: Vec<Value>) {
         if models.is_empty() {
             return;
         }
-        let offered = json!({
-            "origin": "live-session",
-            "models": models,
-            "fetchedAt": now(),
-            "basis": basis_of(backend, agent),
+        let basis = basis_of(backend, agent);
+        self.saved.change(|all| {
+            let prev_models = all[agent]
+                .as_object()
+                .filter(|obj| obj.get("basis").and_then(Value::as_str) == Some(basis.as_str()))
+                .and_then(|obj| obj.get("models"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let merged: Vec<Value> = models
+                .into_iter()
+                .map(|mut m| {
+                    let id = m["id"].as_str().unwrap_or_default();
+                    let cur_len = m["efforts"].as_array().map_or(0, Vec::len);
+                    if let Some(prev) = prev_models.iter().find(|p| p["id"] == id) {
+                        let prev_efforts = prev["efforts"].as_array();
+                        let prev_len = prev_efforts.map_or(0, Vec::len);
+                        if prev_len > cur_len {
+                            let cur_is_subset = m["efforts"].as_array().is_none_or(|cur| {
+                                cur.iter().all(|c| {
+                                    prev_efforts.is_some_and(|pe| {
+                                        pe.iter().any(|p| p["value"] == c["value"])
+                                    })
+                                })
+                            });
+                            if cur_is_subset {
+                                m["efforts"] = prev["efforts"].clone();
+                                if m["defaultEffort"].is_null() && !prev["defaultEffort"].is_null()
+                                {
+                                    m["defaultEffort"] = prev["defaultEffort"].clone();
+                                }
+                            }
+                        }
+                    }
+                    m
+                })
+                .collect();
+            all[agent] = json!({
+                "origin": "live-session",
+                "models": merged,
+                "fetchedAt": now(),
+                "basis": basis,
+            });
         });
-        self.saved.change(|all| all[agent] = offered);
         lock(&self.failed_at).remove(agent);
         lock(&self.last_error).remove(agent);
     }
@@ -194,18 +233,6 @@ impl Catalog {
             json!({ "origin": "unknown" })
         };
         self.with_error(agent, base)
-    }
-
-    /// Synchronous probe helper for `git:discoverCommitMessageModels` and CLI-only pickers.
-    pub fn discover_sync(&self, backend: &Backend, agent: &str, force: bool) -> Option<Vec<Value>> {
-        let answer = self.read(
-            backend,
-            &json!({ "agent": agent, "waitForListing": true, "relist": force }),
-        );
-        answer["models"]
-            .as_array()
-            .filter(|it| !it.is_empty())
-            .cloned()
     }
 
     fn in_turn<T>(&self, probe: impl FnOnce() -> T) -> T {
@@ -351,7 +378,7 @@ fn basis_of(backend: &Backend, agent: &str) -> String {
         })
         .unwrap_or_default();
     format!(
-        "{} {} {custom_sig} {bound_sig} {more}",
+        "{CATALOG_VERSION} {} {} {custom_sig} {bound_sig} {more}",
         program.0, program.1
     )
 }
@@ -427,7 +454,7 @@ fn kill_child(child: &mut Child) {
 }
 
 /// Runs a JSON-RPC stdio server, writes `requests`, and returns the response matching `target_id`.
-pub(super) fn run_jsonrpc_until(
+pub(crate) fn run_jsonrpc_until(
     mut command: Command,
     requests: &[Value],
     target_id: i64,
@@ -554,7 +581,11 @@ pub fn parse_claude_models(stdout: &str) -> Vec<Value> {
     }) else {
         return Vec::new();
     };
+    parse_claude_model_entries(&raw_models)
+}
 
+/// Canonical parser for Claude CLI `supported_models` entries (shared by both probe & live chat).
+pub fn parse_claude_model_entries(raw_models: &[Value]) -> Vec<Value> {
     let entries: Vec<&Value> = raw_models
         .iter()
         .filter(|it| {
@@ -592,30 +623,19 @@ pub fn parse_claude_models(stdout: &str) -> Vec<Value> {
         let is_default = default_resolved
             .as_deref()
             .is_some_and(|def| def == id || base_model_id(def) == base_model_id(&id));
-        rows.push(claude_model_row(&id, &label, entry, is_default));
-    }
-
-    // Preserve shorthand aliases (`opus`, `sonnet`, `haiku`, `fable`) if their resolved model was keyed first.
-    for entry in entries.iter().filter(|it| it["value"] != "default") {
-        let value = entry["value"].as_str().unwrap_or_default().trim();
-        if !seen_ids.insert(value.to_owned()) {
-            continue;
-        }
-        let raw_label = entry["displayName"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(value);
-        let mut label = strip_claude_vendor(raw_label);
-        if rows.iter().any(|row| row["label"] == label) {
-            label = capitalize_words(value);
-        }
-        rows.push(claude_model_row(value, &label, entry, false));
+        let alias = (value != id).then_some(value);
+        rows.push(claude_model_row(&id, &label, entry, is_default, alias));
     }
     rows
 }
 
-fn claude_model_row(id: &str, label: &str, entry: &Value, is_default: bool) -> Value {
+fn claude_model_row(
+    id: &str,
+    label: &str,
+    entry: &Value,
+    is_default: bool,
+    alias: Option<&str>,
+) -> Value {
     let efforts: Vec<Value> = if entry["supportsEffort"] == true {
         entry["supportedEffortLevels"]
             .as_array()
@@ -627,6 +647,14 @@ fn claude_model_row(id: &str, label: &str, entry: &Value, is_default: bool) -> V
     } else {
         Vec::new()
     };
+    let default_effort = if !efforts.is_empty() {
+        ["high", "medium"]
+            .into_iter()
+            .find(|cand| efforts.iter().any(|e| e["value"] == *cand))
+            .or_else(|| efforts.first().and_then(|e| e["value"].as_str()))
+    } else {
+        None
+    };
     let mut row = json!({
         "id": id,
         "label": label,
@@ -634,6 +662,9 @@ fn claude_model_row(id: &str, label: &str, entry: &Value, is_default: bool) -> V
         "efforts": efforts,
         "supportsFastMode": entry["supportsFastMode"] == true,
     });
+    if let Some(def) = default_effort {
+        row["defaultEffort"] = json!(def);
+    }
     if let Some(desc) = entry["description"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -645,6 +676,9 @@ fn claude_model_row(id: &str, label: &str, entry: &Value, is_default: bool) -> V
         .filter(|s| !s.trim().is_empty())
     {
         row["resolvedModel"] = json!(res);
+    }
+    if let Some(alias) = alias.filter(|s| !s.is_empty()) {
+        row["alias"] = json!(alias);
     }
     if let Some(auto) = entry["supportsAutoMode"].as_bool() {
         row["supportsAutoMode"] = json!(auto);
@@ -954,8 +988,11 @@ fn acp_probe_requests(cwd: &Path) -> [Value; 2] {
 }
 
 pub fn parse_acp_session_models(opened: &Value) -> Vec<Value> {
-    // Read thought_level configOptions when present (e.g. Antigravity `low`/`medium`/`high`/`xhigh`).
+    // Read thought_level configOptions when present. Note that servers like Antigravity only list
+    // thought levels for the *currently active* model in `configOptions`, whereas
+    // `models.availableModels` always enumerates every concrete `<modelId>-<effort>` combination.
     let mut global_efforts: Vec<(String, Value)> = Vec::new();
+    let mut global_effort_labels: HashMap<String, String> = HashMap::new();
     let mut default_effort: Option<String> = None;
     for option in opened["configOptions"].as_array().into_iter().flatten() {
         if option["category"] != "thought_level" {
@@ -982,18 +1019,24 @@ pub fn parse_acp_session_models(opened: &Value) -> Vec<Value> {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| effort_label(val));
-                global_efforts.push((val.to_owned(), json!({ "value": val, "label": label })));
+                global_effort_labels
+                    .entry(val.to_owned())
+                    .or_insert_with(|| label.clone());
+                if !global_efforts.iter().any(|(v, _)| v == val) {
+                    global_efforts.push((val.to_owned(), json!({ "value": val, "label": label })));
+                }
             }
         }
     }
-    let available_ids: HashSet<String> = opened["models"]["availableModels"]
+    let available_models: Vec<String> = opened["models"]["availableModels"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|it| it["modelId"].as_str().map(ToOwned::to_owned))
         .collect();
 
-    let mut models = Vec::new();
+    let mut base_entries: Vec<(String, String, bool, Option<String>)> = Vec::new();
+    let mut base_ids: HashSet<String> = HashSet::new();
     for option in opened["configOptions"].as_array().into_iter().flatten() {
         if option["category"] != "model" {
             continue;
@@ -1011,39 +1054,107 @@ pub fn parse_acp_session_models(opened: &Value) -> Vec<Value> {
             });
         for it in choices {
             if let Some(id) = it["value"].as_str().filter(|s| !s.is_empty()) {
+                if !base_ids.insert(id.to_owned()) {
+                    continue;
+                }
                 let label = it["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-                let efforts: Vec<Value> = if global_efforts.is_empty() {
-                    Vec::new()
-                } else if !available_ids.is_empty() {
-                    // Match per-model supported thought levels (e.g. `gemini-4-neon-high`).
-                    global_efforts
-                        .iter()
-                        .filter(|(val, _)| available_ids.contains(&format!("{id}-{val}")))
-                        .map(|(_, obj)| obj.clone())
-                        .collect()
-                } else {
-                    global_efforts.iter().map(|(_, obj)| obj.clone()).collect()
-                };
-                let mut row = json!({
-                    "id": id,
-                    "label": label,
-                    "isDefault": current.as_str() == Some(id),
-                    "efforts": efforts,
-                });
-                if let Some(def) = default_effort.as_deref() {
-                    if row["efforts"]
-                        .as_array()
-                        .is_some_and(|arr| arr.iter().any(|e| e["value"] == def))
-                    {
-                        row["defaultEffort"] = json!(def);
-                    }
-                }
-                if let Some(desc) = it["description"].as_str().filter(|s| !s.is_empty()) {
-                    row["description"] = json!(desc);
-                }
-                models.push(row);
+                let desc = it["description"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                base_entries.push((
+                    id.to_owned(),
+                    label.to_owned(),
+                    current.as_str() == Some(id),
+                    desc,
+                ));
             }
         }
+    }
+
+    let mut models = Vec::new();
+    for (id, label, is_default, desc) in base_entries {
+        let mut efforts_pairs: Vec<(String, Value)> = if !available_models.is_empty() {
+            // Derive each model's full supported thought levels directly from `availableModels`
+            // (e.g. `gemini-4-neon-{low,medium,high,xhigh}`), so starting/resuming on a 3-tier or
+            // 0-tier model never truncates another model's 4 effort tiers.
+            let prefix = format!("{id}-");
+            let mut found: Vec<(String, Value)> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for avail in &available_models {
+                if base_ids.contains(avail) {
+                    continue;
+                }
+                let Some(suffix) = avail.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if suffix.is_empty()
+                    || (!is_known_effort_value(suffix)
+                        && !global_effort_labels.contains_key(suffix))
+                {
+                    continue;
+                }
+                if seen.insert(suffix.to_owned()) {
+                    let lbl = global_effort_labels
+                        .get(suffix)
+                        .cloned()
+                        .unwrap_or_else(|| effort_label(suffix));
+                    found.push((suffix.to_owned(), json!({ "value": suffix, "label": lbl })));
+                }
+            }
+            // If this is the currently active model and the server returned `thought_level`
+            // options whose values don't appear as `<id>-<val>` suffixes, keep them.
+            if found.is_empty()
+                && is_default
+                && !global_efforts.is_empty()
+                && available_models.iter().all(|a| !a.starts_with(&prefix))
+            {
+                let any_has_suffix = available_models.iter().any(|a| {
+                    !base_ids.contains(a)
+                        && a.rsplit_once('-')
+                            .is_some_and(|(_, s)| is_known_effort_value(s))
+                });
+                if !any_has_suffix {
+                    found = global_efforts.clone();
+                }
+            }
+            found
+        } else {
+            global_efforts.clone()
+        };
+
+        efforts_pairs.sort_by_key(|(val, _)| {
+            let pos = global_efforts
+                .iter()
+                .position(|(v, _)| v == val)
+                .unwrap_or(usize::MAX);
+            (effort_rank(val), pos)
+        });
+        let efforts: Vec<Value> = efforts_pairs.into_iter().map(|(_, obj)| obj).collect();
+        let mut row = json!({
+            "id": id,
+            "label": label,
+            "isDefault": is_default,
+            "efforts": efforts,
+        });
+        if let Some(arr) = row["efforts"].as_array().filter(|a| !a.is_empty()) {
+            let pick_def = default_effort
+                .as_deref()
+                .filter(|def| arr.iter().any(|e| e["value"] == *def))
+                .or_else(|| {
+                    ["high", "medium"]
+                        .into_iter()
+                        .find(|cand| arr.iter().any(|e| e["value"] == *cand))
+                })
+                .or_else(|| arr.first().and_then(|e| e["value"].as_str()));
+            if let Some(def) = pick_def {
+                row["defaultEffort"] = json!(def);
+            }
+        }
+        if let Some(desc) = desc {
+            row["description"] = json!(desc);
+        }
+        models.push(row);
     }
     if models.is_empty() {
         let older = &opened["models"];
@@ -1065,6 +1176,111 @@ pub fn parse_acp_session_models(opened: &Value) -> Vec<Value> {
         }
     }
     models
+}
+
+pub fn effort_rank(val: &str) -> u8 {
+    match val.to_ascii_lowercase().as_str() {
+        "none" | "off" => 0,
+        "minimal" | "min" => 1,
+        "low" => 2,
+        "medium" | "med" => 3,
+        "high" => 4,
+        "xhigh" | "extra-high" | "extra_high" => 5,
+        "max" | "maximum" => 6,
+        "ultra" => 7,
+        "persistent" => 8,
+        "default" => 9,
+        _ => 10,
+    }
+}
+
+pub fn is_known_effort_value(val: &str) -> bool {
+    matches!(
+        val.to_ascii_lowercase().as_str(),
+        "none"
+            | "off"
+            | "minimal"
+            | "min"
+            | "low"
+            | "medium"
+            | "med"
+            | "high"
+            | "xhigh"
+            | "extra-high"
+            | "extra_high"
+            | "max"
+            | "maximum"
+            | "ultra"
+            | "persistent"
+    )
+}
+
+/// Finds the catalog row matching `chosen` (exact `id`/`resolvedModel`, or base ID after stripping
+/// an effort suffix such as `gemini-4-neon-high` -> `gemini-4-neon`).
+/// Falls back to `isDefault` (or the first row) ONLY when `chosen` is empty or `"default"`, so an
+/// unlisted/custom model ID is never falsely displayed with another model's effort tiers.
+pub fn find_model<'a>(models: &'a [Value], chosen: &str) -> Option<&'a Value> {
+    let chosen = chosen.trim();
+    if !chosen.is_empty() && chosen != "default" {
+        if let Some(hit) = models
+            .iter()
+            .find(|it| it["id"] == chosen || it["resolvedModel"] == chosen || it["alias"] == chosen)
+        {
+            return Some(hit);
+        }
+        if let Some((base, suffix)) = chosen.rsplit_once('-') {
+            if is_known_effort_value(suffix) {
+                if let Some(hit) = models.iter().find(|it| {
+                    it["id"] == base || it["resolvedModel"] == base || it["alias"] == base
+                }) {
+                    return Some(hit);
+                }
+            }
+        }
+        return None;
+    }
+    models
+        .iter()
+        .find(|it| it["isDefault"] == true)
+        .or_else(|| models.first())
+}
+
+/// Resolves the effective effort value for `model` given an optional `wanted` effort:
+/// - Returns `None` if `model` has no effort tiers.
+/// - Preserves `wanted` when supported by `model`.
+/// - When `wanted` is unsupported by `model` (e.g., switching from 4-tier `xhigh` to 3-tier
+///   `low/medium/high`, or from `ultra` to `low..max`), clamps to the nearest supported tier by
+///   `effort_rank` (tie-breaking toward `defaultEffort`).
+/// - When `wanted` is absent/empty, uses `defaultEffort`, then `"high"`, `"medium"`, or the first.
+pub fn resolve_effort_for_model<'a>(model: &'a Value, wanted: Option<&str>) -> Option<&'a str> {
+    let efforts = model["efforts"].as_array().filter(|arr| !arr.is_empty())?;
+    let valid: Vec<&str> = efforts
+        .iter()
+        .filter_map(|e| e["value"].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let def = model["defaultEffort"]
+        .as_str()
+        .filter(|d| valid.contains(d));
+    if let Some(w) = wanted.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(&exact) = valid.iter().find(|&&v| v == w) {
+            return Some(exact);
+        }
+        let target = effort_rank(w);
+        return valid.iter().copied().min_by_key(|&v| {
+            let dist = effort_rank(v).abs_diff(target);
+            let not_def = u8::from(def != Some(v));
+            (dist, not_def, effort_rank(v))
+        });
+    }
+    def.or_else(|| {
+        ["high", "medium"]
+            .into_iter()
+            .find(|cand| valid.contains(cand))
+    })
+    .or_else(|| valid.first().copied())
 }
 
 fn effort_label(value: &str) -> String {
@@ -1129,12 +1345,13 @@ mod tests {
         })
         .to_string();
         let rows = parse_claude_models(&sample);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], "claude-opus-5-6");
+        assert_eq!(rows[0]["alias"], "opus");
         assert_eq!(rows[0]["label"], "Opus 5.6");
         assert_eq!(rows[0]["isDefault"], true);
         assert_eq!(rows[0]["efforts"][1]["label"], "Extra high");
-        assert_eq!(rows[1]["id"], "opus");
+        assert_eq!(find_model(&rows, "opus").unwrap()["id"], "claude-opus-5-6");
     }
 
     #[test]
@@ -1204,5 +1421,141 @@ mod tests {
             ),
             "HTTP 421 org settings"
         );
+    }
+
+    #[test]
+    fn acp_preserves_all_four_neon_efforts_even_when_opened_on_3_tier_or_0_tier_model() {
+        // Real `agy acp` returns unsorted `availableModels` with all concrete `<id>-<effort>` pairs,
+        // while `configOptions[thought_level]` ONLY lists levels for the *active* model.
+        let available = json!([
+            { "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" },
+            { "modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)" },
+            { "modelId": "gemini-4-neon-medium", "name": "Gemini Neon (Medium)" },
+            { "modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)" },
+            { "modelId": "gemini-4-carbon-high", "name": "Gemini Carbon (High)" },
+            { "modelId": "gemini-4-carbon-medium", "name": "Gemini Carbon (Medium)" },
+            { "modelId": "gemini-4-carbon-low", "name": "Gemini Carbon (Low)" },
+            { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" },
+            { "modelId": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)" }
+        ]);
+        let model_options = json!([
+            { "value": "gemini-4-neon", "name": "Gemini Neon" },
+            { "value": "gemini-4-carbon", "name": "Gemini Carbon" },
+            { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" },
+            { "value": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)" }
+        ]);
+
+        // Case 1: Session opened on 3-tier Gemini Carbon (thought_level lacks `xhigh`).
+        let from_carbon = parse_acp_session_models(&json!({
+            "models": { "currentModelId": "gemini-4-carbon-medium", "availableModels": available },
+            "configOptions": [
+                { "id": "model", "category": "model", "currentValue": "gemini-4-carbon", "options": model_options },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": "medium",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ]
+        }));
+        let neon_efforts: Vec<&str> = from_carbon[0]["efforts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["value"].as_str())
+            .collect();
+        let carbon_efforts: Vec<&str> = from_carbon[1]["efforts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["value"].as_str())
+            .collect();
+        assert_eq!(neon_efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(carbon_efforts, vec!["low", "medium", "high"]);
+        assert_eq!(from_carbon[2]["efforts"].as_array().unwrap().len(), 0);
+        assert_eq!(from_carbon[3]["efforts"].as_array().unwrap().len(), 0);
+
+        // Case 2: Session opened on 0-tier Orchestrator (no `thought_level` configOption at all).
+        let from_orch = parse_acp_session_models(&json!({
+            "models": { "currentModelId": "gemini-pro-orchestrator-neon", "availableModels": available },
+            "configOptions": [
+                { "id": "model", "category": "model", "currentValue": "gemini-pro-orchestrator-neon", "options": model_options }
+            ]
+        }));
+        let neon_efforts_orch: Vec<&str> = from_orch[0]["efforts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["value"].as_str())
+            .collect();
+        assert_eq!(neon_efforts_orch, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(from_orch[0]["defaultEffort"], "high");
+        assert_eq!(from_orch[1]["efforts"].as_array().unwrap().len(), 3);
+        assert_eq!(from_orch[2]["efforts"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn find_model_and_effort_clamping_handle_all_switches_cleanly() {
+        let catalog = vec![
+            json!({
+                "id": "gemini-4-neon",
+                "isDefault": true,
+                "defaultEffort": "high",
+                "efforts": [
+                    { "value": "low" }, { "value": "medium" }, { "value": "high" }, { "value": "xhigh" }
+                ]
+            }),
+            json!({
+                "id": "gemini-4-carbon",
+                "isDefault": false,
+                "defaultEffort": "medium",
+                "efforts": [
+                    { "value": "low" }, { "value": "medium" }, { "value": "high" }
+                ]
+            }),
+            json!({
+                "id": "gemini-pro-orchestrator-neon",
+                "isDefault": false,
+                "efforts": []
+            }),
+            json!({
+                "id": "gpt-6-luna",
+                "isDefault": false,
+                "defaultEffort": "low",
+                "efforts": [
+                    { "value": "low" }, { "value": "medium" }, { "value": "high" }, { "value": "xhigh" }, { "value": "max" }
+                ]
+            }),
+        ];
+        // Empty / "default" resolves to default model; unlisted custom ID does NOT hijack default.
+        assert_eq!(find_model(&catalog, "").unwrap()["id"], "gemini-4-neon");
+        assert_eq!(
+            find_model(&catalog, "default").unwrap()["id"],
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            find_model(&catalog, "gemini-4-neon-xhigh").unwrap()["id"],
+            "gemini-4-neon"
+        );
+        assert!(find_model(&catalog, "custom-unlisted-model").is_none());
+
+        // Switching Neon(xhigh) -> Carbon clamps to nearest ("high"), not default ("medium").
+        assert_eq!(
+            resolve_effort_for_model(&catalog[1], Some("xhigh")),
+            Some("high")
+        );
+        // Switching Astra(ultra) -> Luna clamps to nearest ("max"), not default ("low").
+        assert_eq!(
+            resolve_effort_for_model(&catalog[3], Some("ultra")),
+            Some("max")
+        );
+        // Switching to 0-tier Orchestrator yields None.
+        assert_eq!(resolve_effort_for_model(&catalog[2], Some("high")), None);
+        // Absence of wanted effort uses defaultEffort.
+        assert_eq!(resolve_effort_for_model(&catalog[1], None), Some("medium"));
     }
 }

@@ -11,6 +11,7 @@ mod parse_other;
 mod pricing;
 mod readings;
 mod search;
+mod sqlite;
 mod time;
 mod transcript;
 mod usage;
@@ -59,6 +60,10 @@ impl History {
         self.index.flush();
         self.usage_prefs.flush();
         self.limits.readings.flush();
+    }
+
+    pub fn evict(&self, file_path: &str) {
+        self.index.evict(file_path);
     }
 }
 

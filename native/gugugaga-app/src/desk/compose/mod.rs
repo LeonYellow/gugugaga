@@ -535,12 +535,13 @@ impl Desk {
     }
 
     fn choose_folder(&mut self) {
-        self.client.ask("repos:pickFolder", vec![], |desk, chosen| {
-            let chosen = chosen.unwrap_or_default();
-            if let Some(path) = chosen.as_str() {
-                desk.edit_draft(|it| (it.folder, it.error) = (Some(path.to_owned()), None));
-            }
-        });
+        self.client
+            .ask("shell:pickDirectory", vec![], |desk, chosen| {
+                let chosen = chosen.unwrap_or_default();
+                if let Some(path) = chosen.as_str() {
+                    desk.edit_draft(|it| (it.folder, it.error) = (Some(path.to_owned()), None));
+                }
+            });
     }
 
     // ---- what it looks like ----

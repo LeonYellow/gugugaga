@@ -1730,8 +1730,55 @@ impl Chat {
                 inner.options.0.insert(name.into(), json!(value));
             }
             let mut provider_changed = false;
+            let mut effort_changed = false;
+            let agent_name = inner.agent.clone();
             if name == "model" {
                 inner.model = (!value.is_empty()).then(|| value.into());
+                // Clamp or clear stale effort (from either `options["effort"]` or live `inner.effort`)
+                // whenever the newly chosen model has different or zero effort tiers.
+                if !value.is_empty() {
+                    let catalog_models = self
+                        .backend
+                        .model_providers
+                        .catalog_models_for(&self.backend, &inner.agent)
+                        .or_else(|| {
+                            self.backend.chats.models.peek(&inner.agent)["models"]
+                                .as_array()
+                                .cloned()
+                        })
+                        .unwrap_or_default();
+                    if let Some(m) = super::models::find_model(&catalog_models, value) {
+                        let prev_effort = inner
+                            .options
+                            .get("effort")
+                            .map(ToOwned::to_owned)
+                            .or_else(|| inner.effort.clone());
+                        let efforts = m["efforts"].as_array();
+                        match efforts {
+                            Some(list) if list.is_empty() => {
+                                let removed_opt = inner.options.0.shift_remove("effort").is_some();
+                                let removed_live = inner.effort.take().is_some();
+                                effort_changed = removed_opt || removed_live;
+                            }
+                            Some(list) => {
+                                if let Some(cur_e) = prev_effort {
+                                    if !list.iter().any(|e| e["value"] == cur_e.as_str()) {
+                                        if let Some(fb) =
+                                            super::models::resolve_effort_for_model(m, Some(&cur_e))
+                                        {
+                                            inner.options.0.insert("effort".into(), json!(fb));
+                                        } else {
+                                            inner.options.0.shift_remove("effort");
+                                        }
+                                        inner.effort = None;
+                                        effort_changed = true;
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 let resolved_pid = self
                     .backend
                     .model_providers
@@ -1753,9 +1800,18 @@ impl Chat {
             drop(inner);
             if provider_changed {
                 self.reset_provider_driver();
-            } else if driver.is_some_and(|it| !it.set(name, &options)) && name == "model" {
-                // Only a program that was started later knows this model, and so does the next one.
-                self.rest(Some(Duration::ZERO));
+            } else if let Some(driver) = driver {
+                let kept = driver.set(name, &options);
+                if !kept && name == "model" {
+                    // Only a program that was started later knows this model, and so does the next one.
+                    self.rest(Some(Duration::ZERO));
+                } else if kept
+                    && name == "model"
+                    && effort_changed
+                    && matches!(agent_name.as_str(), "claude" | "codex")
+                {
+                    let _ = driver.set("effort", &options);
+                }
             }
         }
         json!({ "key": name, "value": value })
@@ -2316,7 +2372,13 @@ impl Chat {
                 inner.model = Some(model);
                 self.save(&inner);
             }
-            Said::Effort(effort) => inner.effort = Some(effort),
+            Said::Effort(effort) => {
+                let next = (!effort.is_empty()).then_some(effort);
+                if inner.effort != next {
+                    inner.effort = next;
+                    self.tell_status(&mut inner);
+                }
+            }
             Said::PlanMode(on) => {
                 let target = if on { "plan" } else { "default" };
                 if inner.options.get("interactionMode").unwrap_or("default") == target {
@@ -2956,6 +3018,22 @@ impl Chat {
             current["effort"] = json!(effort);
             if let Some(confirmed) = current["confirmed"].as_array_mut() {
                 confirmed.push(json!("effort"));
+            }
+        }
+        // Never report a stale effort value that is unsupported by the currently active model.
+        let chosen_id = current["model"].as_str().unwrap_or_default();
+        if let Some(m) = super::models::find_model(&models, chosen_id) {
+            let cur_e = current["effort"].as_str().map(ToOwned::to_owned);
+            match super::models::resolve_effort_for_model(m, cur_e.as_deref()) {
+                None => {
+                    if let Some(obj) = current.as_object_mut() {
+                        obj.shift_remove("effort");
+                    }
+                }
+                Some(valid) if cur_e.is_some() && cur_e.as_deref() != Some(valid) => {
+                    current["effort"] = json!(valid);
+                }
+                _ => {}
             }
         }
         let own = matches!(inner.agent.as_str(), "claude" | "codex");

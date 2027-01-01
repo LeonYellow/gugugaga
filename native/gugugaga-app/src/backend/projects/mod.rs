@@ -7,7 +7,7 @@ mod base_sync;
 mod cleanup;
 mod cleanup_eval;
 mod folder_workspaces;
-mod fork;
+pub(crate) mod fork;
 mod groups;
 mod hooks;
 mod hooks_archive;
@@ -33,7 +33,7 @@ use super::programs::{git, git_command};
 use super::{finish, new_id, now, Answer, Backend, Call, Document, Reply};
 
 pub use rename::maybe_auto_rename_branch;
-pub use rpc::{call, subscribe};
+pub use rpc::call;
 
 /// The checkout a repository began with.
 pub fn main_checkout(folder: &Path) -> Option<PathBuf> {
@@ -321,42 +321,6 @@ impl Projects {
         self.repos()
             .iter()
             .flat_map(|repo| self.workspaces(repo).unwrap_or_default())
-            .collect()
-    }
-
-    /// Cached workspaces of a project from persisted metadata without running git.
-    pub(crate) fn known_workspaces(&self, repo: &Value) -> Vec<Value> {
-        let repo_id = repo["id"].as_str().unwrap_or_default();
-        let main_path = repo["path"].as_str().unwrap_or_default();
-        let mut checkouts = vec![worktrees::Checkout {
-            path: main_path.to_owned(),
-            head: String::new(),
-            branch: String::new(),
-            bare: false,
-            locked: false,
-            prunable: false,
-        }];
-        let prefix = format!("{repo_id}::");
-        if let Some(workspaces) = self.all.read()["workspaces"].as_object() {
-            for id in workspaces.keys() {
-                if let Some(path) = id.strip_prefix(&prefix) {
-                    if path != main_path {
-                        checkouts.push(worktrees::Checkout {
-                            path: path.to_owned(),
-                            head: String::new(),
-                            branch: String::new(),
-                            bare: false,
-                            locked: false,
-                            prunable: false,
-                        });
-                    }
-                }
-            }
-        }
-        checkouts
-            .iter()
-            .enumerate()
-            .map(|(index, checkout)| self.describe(repo, checkout, index == 0))
             .collect()
     }
 
@@ -685,11 +649,6 @@ fn answer_repos(backend: &Backend, call: &Call) -> Option<Reply> {
             }
             repos.into()
         }
-        "repos:listHostCatalogSnapshots" => json!({}),
-        "repos:listWslMoved" => json!([]),
-        "repos:isGitAvailable" => {
-            return Reply::later(|| Ok(json!(super::programs::find("git").is_some())))
-        }
         "repos:getDefaultCreateProjectParent" => json!(projects.home.join("gugugaga/projects")),
         "repos:add" => {
             return Reply::later(move || {
@@ -740,26 +699,10 @@ fn answer_repos(backend: &Backend, call: &Call) -> Option<Reply> {
             }
             return Reply::done();
         }
-        "repos:removeForHost" | "repos:remove" => {
+        "repos:remove" => {
             projects.change_repos(|repos| repos.retain(|repo| repo["id"] != repo_id.as_str()));
             changed(backend);
             return Reply::done();
-        }
-        "repos:reorder" | "repos:reorderForHost" => {
-            let order: Vec<&str> = ["orderedIds", "repoIds"]
-                .iter()
-                .find_map(|field| args[*field].as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            let place = |repo: &Value| {
-                let id = repo["id"].as_str().unwrap_or_default();
-                order.iter().position(|it| *it == id).unwrap_or(usize::MAX)
-            };
-            projects.change_repos(|repos| repos.sort_by_key(place));
-            changed(backend);
-            json!({ "status": "applied" })
         }
         "repos:update" => {
             let id = repo_id.strip_prefix("repo:").unwrap_or(&repo_id).to_owned();
@@ -777,24 +720,6 @@ fn answer_repos(backend: &Backend, call: &Call) -> Option<Reply> {
             });
             changed(backend);
             updated.unwrap_or_default()
-        }
-        "repos:pickFolder" | "repos:pickDirectory" | "repos:pickFolders" => {
-            let many = call.channel == "repos:pickFolders";
-            return Reply::later(move || {
-                let mut properties = vec!["openDirectory", "createDirectory"];
-                if many {
-                    properties.push("multiSelections");
-                }
-                let chosen = own.ask_shell(
-                    json!({ "op": "dialog.open", "win": window, "properties": properties }),
-                );
-                let folders = chosen["filePaths"].as_array().cloned().unwrap_or_default();
-                Ok(if many {
-                    Value::Array(folders)
-                } else {
-                    folders.into_iter().next().unwrap_or_default()
-                })
-            });
         }
         "repos:getBaseRefDefault" => {
             return Reply::later(move || {

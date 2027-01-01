@@ -931,44 +931,27 @@ impl Desk {
             return;
         }
         let own_leaf = leaf.to_owned();
+        let prefix = host.clone().unwrap_or_else(|| "local".to_owned());
+        let mut req = json!({ "filePaths": ask });
         if let Some(conn) = host {
-            let sent = ask.clone();
-            self.client.ask(
-                "fs:pathsExist",
-                vec![json!({ "connectionId": conn, "filePaths": ask })],
-                move |desk, ans| {
-                    let now_t = std::time::Instant::now();
-                    let list = ans
-                        .ok()
-                        .and_then(|v| v.as_array().cloned())
-                        .unwrap_or_default();
-                    for (i, p) in sent.into_iter().enumerate() {
-                        let key = format!("{conn}::{p}");
-                        desk.terminals.paths_pending.remove(&key);
-                        let exists = list.get(i).is_some_and(|v| v["exists"] == true);
-                        desk.terminals.paths_exist.insert(key, (exists, now_t));
-                    }
-                    let _ = own_leaf;
-                },
-            );
-        } else {
-            let sent = ask.clone();
-            self.client
-                .ask("shell:pathsExist", vec![json!(ask)], move |desk, ans| {
-                    let now_t = std::time::Instant::now();
-                    let list = ans
-                        .ok()
-                        .and_then(|v| v.as_array().cloned())
-                        .unwrap_or_default();
-                    for (i, p) in sent.into_iter().enumerate() {
-                        let key = format!("local::{p}");
-                        desk.terminals.paths_pending.remove(&key);
-                        let exists = list.get(i).is_some_and(|v| *v == true);
-                        desk.terminals.paths_exist.insert(key, (exists, now_t));
-                    }
-                    let _ = own_leaf;
-                });
+            req["connectionId"] = json!(conn);
         }
+        let sent = ask;
+        self.client
+            .ask("fs:pathsExist", vec![req], move |desk, ans| {
+                let now_t = std::time::Instant::now();
+                let list = ans
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                for (i, p) in sent.into_iter().enumerate() {
+                    let key = format!("{prefix}::{p}");
+                    desk.terminals.paths_pending.remove(&key);
+                    let exists = list.get(i).is_some_and(|v| v["exists"] == true);
+                    desk.terminals.paths_exist.insert(key, (exists, now_t));
+                }
+                let _ = own_leaf;
+            });
     }
 
     /// Finds the best verified link at `(col, row)` of a terminal and its screen cells.

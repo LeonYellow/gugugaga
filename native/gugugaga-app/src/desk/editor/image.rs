@@ -287,7 +287,6 @@ impl Desk {
             format!("{meta_w}×{meta_h} px · {fmt}")
         };
 
-        let reveal_path = doc.path.clone();
         let mut bar_parts = vec![
             words(info, 11.5, theme.muted_foreground).mono().shrink(),
             space(),
@@ -370,18 +369,6 @@ impl Desk {
                     self.say("全屏", "Lightbox"),
                     BtnKind::Secondary,
                     on(move |desk: &mut Self| desk.open_document_lightbox(id)),
-                )
-                .height(22.0),
-            );
-            bar_parts.push(
-                button(
-                    theme,
-                    self.reveal_in_files(),
-                    BtnKind::Secondary,
-                    on(move |desk: &mut Self| {
-                        desk.client
-                            .tell("shell:openInFileManager", json!(reveal_path));
-                    }),
                 )
                 .height(22.0),
             );

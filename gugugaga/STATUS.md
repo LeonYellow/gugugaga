@@ -6,7 +6,7 @@ Read this page before making changes. Keep it concise and under 80 lines.
 
 - **Standalone Open-Source Slim-Core Edition**: **咕咕嘎嘎 / GuguGaga** (pure Rust, macOS native AppKit + Windows x64 WebView2 surface & ConPTY, zero Electron, MIT License). Packed app bundles: `dist/咕咕嘎嘎.app` (macOS) and `dist/GuguGaga-win64.zip` (Windows portable).
 - Unified Cargo workspace (`native/Cargo.toml`) with shared `.git/gugugaga-target` cache, minimal `objc2-*` features, `--quick` dev profile, atomic `.app` staging, Windows `build.rs` icon/manifest embedding, and `.woff2`-only KaTeX fonts.
-- Unit tests & lint: `gugugaga-core` (18 passed), `gugugaga-kit` (86 passed), `gugugaga-app` (444 passed, 1 ignored); macOS passes `cargo clippy --workspace --all-targets -- -D warnings`, and `gugugaga-core`/`gugugaga-kit` pass `x86_64-pc-windows-gnu` cross-check.
+- Unit tests & lint: `gugugaga-core` (19 passed), `gugugaga-kit` (86 passed), `gugugaga-app` (451 passed, 1 ignored); macOS passes `cargo clippy --workspace --all-targets -- -D warnings`, and `gugugaga-core`/`gugugaga-kit` pass `x86_64-pc-windows-gnu` cross-check.
 - Removed non-core modules: Bots, Automations, Phone/LAN server, GitHub PR/Issue integration, Local Todos, SSH remote hosts, Built-in WebKit browser, and Ports panel.
 - Crates:
   - `native/gugugaga-core/`: Pure-Rust `#![forbid(unsafe_code)]` core (document buffer, LSP codec, symbol indexer, pricing, wire helpers, shared `util` for SHA-256 / percent decode / HTML escape).

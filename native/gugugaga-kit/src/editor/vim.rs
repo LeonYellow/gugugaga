@@ -75,15 +75,10 @@ pub struct Vim {
     visual_anchor: usize,
 }
 
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
+use gugugaga_core::util::{utf16_len, utf16_slice};
 
 fn unit_slice(doc: &str, range: Range<usize>) -> String {
-    let units: Vec<u16> = doc.encode_utf16().collect();
-    let end = range.end.min(units.len());
-    let start = range.start.min(end);
-    String::from_utf16_lossy(&units[start..end])
+    utf16_slice(doc, range.start, range.end)
 }
 
 fn line_text(doc: &str, lines: &Lines, line: usize) -> String {

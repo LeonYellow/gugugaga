@@ -27,6 +27,7 @@ struct Codex {
 struct State {
     thread: String,
     turn: Option<String>,
+    plan_seq: u64,
     options: Options,
     /// Options that were active when the running turn started; changes require a fresh `turn/start`.
     applied_options: Option<Options>,
@@ -158,38 +159,17 @@ fn begin(codex: &Arc<Codex>, rpc: &Rpc, start: &Start) -> Result<(), String> {
         json!({ "includeHidden": true }),
         move |answer| {
             let models = answer.unwrap_or_default();
-            let models = models["data"].as_array().into_iter().flatten();
-            let names = models.clone().filter_map(|it| it["model"].as_str());
+            let names = models["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|it| it["model"].as_str());
             lock(&own.state).models = names.map(Into::into).collect();
-            let shown = models.filter(|it| it["hidden"] != true);
-            (own.hear)(Said::Models(shown.map(model).collect()));
+            (own.hear)(Said::Models(super::models::parse_codex_models(&models)));
         },
     );
     (codex.hear)(Said::Ready);
     Ok(())
-}
-
-fn model(it: &Value) -> Value {
-    let efforts = it["supportedReasoningEfforts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|it| {
-            let value = it["reasoningEffort"].as_str().unwrap_or_default();
-            let mut label = value.to_owned();
-            if let Some(first) = label.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            json!({ "value": value, "label": label, "description": it["description"] })
-        });
-    json!({
-        "id": it["model"],
-        "label": it["displayName"],
-        "description": it["description"],
-        "isDefault": it["isDefault"],
-        "defaultEffort": it["defaultReasoningEffort"],
-        "efforts": efforts.collect::<Value>(),
-    })
 }
 
 /// What stands in the journal for the call of a helper.
@@ -305,6 +285,7 @@ impl Codex {
             "turn/started" => {
                 let mut state = lock(&self.state);
                 state.turn = params["turn"]["id"].as_str().map(Into::into);
+                state.plan_seq += 1;
                 state.retrying = false;
                 state.interrupting = false;
                 drop(state);
@@ -403,7 +384,16 @@ impl Codex {
                 self.item(item, true, helper);
             }
             "turn/plan/updated" => {
-                let id = format!("codex-plan:{}", text("turnId"));
+                let tid = text("turnId");
+                let id = if tid.is_empty() {
+                    let state = lock(&self.state);
+                    match state.turn.as_deref().filter(|s| !s.is_empty()) {
+                        Some(cur) => format!("codex-plan:{cur}"),
+                        None => format!("codex-plan:seq-{}", state.plan_seq),
+                    }
+                } else {
+                    format!("codex-plan:{tid}")
+                };
                 let input = json!({ "plan": params["plan"], "explanation": params["explanation"] });
                 hear(Said::Tool {
                     id: id.clone(),

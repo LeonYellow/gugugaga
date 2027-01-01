@@ -292,12 +292,4 @@ fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     STANDARD.decode(rest).ok()
 }
 
-fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1 << 20 {
-        format!("{:.1} MB", bytes as f64 / (1 << 20) as f64)
-    } else if bytes >= 1024 {
-        format!("{:.0} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
+use gugugaga_core::util::format_bytes;

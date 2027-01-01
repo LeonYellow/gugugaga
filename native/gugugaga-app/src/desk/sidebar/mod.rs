@@ -26,7 +26,10 @@ use super::parts::*;
 use super::{Desk, Mode};
 
 /// What stands above the projects and can be hidden: the setting that says so, and its name.
-pub const ENTRIES: [(&str, &str, &str); 1] = [("showHistoryButton", "历史会话", "Session History")];
+pub const ENTRIES: [(&str, &str, &str); 2] = [
+    ("showHistoryButton", "历史会话", "Session History"),
+    ("showMissionButton", "指挥室", "Mission Control"),
+];
 
 pub const NARROWEST: f64 = 200.0;
 pub const WIDEST: f64 = 480.0;
@@ -344,7 +347,7 @@ impl Desk {
                 "target",
                 "指挥室",
                 "Mission Control",
-                "",
+                "view.mission",
                 None,
                 on(Desk::open_mission_control),
             ),
@@ -826,7 +829,7 @@ impl Desk {
             )
             .hover(theme.sidebar_accent)
             .on_click(on(move |desk| desk.open_global_chat(&cid_open)))
-            .on_menu(menu(move |desk| desk.global_chat_menu(&cid_menu)))
+            .on_menu(menu(move |desk| desk.global_chat_menu(&cid_menu, false)))
             .pad_x(6.0)
     }
 

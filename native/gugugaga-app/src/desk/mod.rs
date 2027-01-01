@@ -864,7 +864,17 @@ impl Desk {
         layers.extend(self.fork_prompt_modal_layer());
         layers.extend(self.export_modal_layer());
         layers.extend(self.distribute_modal_layer());
-        layers.extend(self.global_review_drawer_layer());
+        if let Some(card) = self.global_review_card() {
+            let stack_col = gugugaga_kit::element::column([card])
+                .align(gugugaga_kit::element::Align::End)
+                .gap(10.0)
+                .place(None, Some(16.0), Some(42.0), None);
+            layers.push(
+                gugugaga_kit::element::row([stack_col])
+                    .key("bottom right overlay stack")
+                    .lets_through(),
+            );
+        }
         layers.extend(self.resources_modal_layer());
         layers.extend(self.handoff_layer());
         layers.extend(self.fork_modal_layer());

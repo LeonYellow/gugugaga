@@ -246,7 +246,7 @@ mod imp {
                 png = Some(STANDARD.encode(&raw));
                 types.push("image/png".to_owned());
             } else if let Some(dib) = read_bytes(CF_DIB) {
-                if let Some(encoded) = dib_to_png(&dib) {
+                if let Some(encoded) = gugugaga_kit::clipboard::dib_to_png(&dib) {
                     png = Some(STANDARD.encode(&encoded));
                     types.push("image/png".to_owned());
                 }
@@ -265,64 +265,6 @@ mod imp {
             "files": files,
             "png": png,
         })
-    }
-
-    fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
-        if dib.len() < 40 {
-            return None;
-        }
-        let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
-        let width = i32::from_le_bytes(dib[4..8].try_into().ok()?);
-        let height = i32::from_le_bytes(dib[8..12].try_into().ok()?);
-        let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
-        let comp = u32::from_le_bytes(dib[16..20].try_into().ok()?);
-        if width <= 0 || height == 0 || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3) {
-            return None;
-        }
-        let w = width as usize;
-        let h = height.unsigned_abs() as usize;
-        let top_down = height < 0;
-        let mask_extra = if comp == 3 && header_size == 40 {
-            12
-        } else {
-            0
-        };
-        let offset = header_size + mask_extra;
-        let stride = (w * bpp as usize).div_ceil(32) * 4;
-        if dib.len() < offset + stride * h {
-            return None;
-        }
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 0..h {
-            let src_y = if top_down { y } else { h - 1 - y };
-            let row = &dib[offset + src_y * stride..offset + (src_y + 1) * stride];
-            for x in 0..w {
-                let dst = (y * w + x) * 4;
-                if bpp == 32 {
-                    let b = row[x * 4];
-                    let g = row[x * 4 + 1];
-                    let r = row[x * 4 + 2];
-                    let a = row[x * 4 + 3];
-                    rgba[dst] = r;
-                    rgba[dst + 1] = g;
-                    rgba[dst + 2] = b;
-                    rgba[dst + 3] = if a == 0 { 255 } else { a };
-                } else {
-                    rgba[dst] = row[x * 3 + 2];
-                    rgba[dst + 1] = row[x * 3 + 1];
-                    rgba[dst + 2] = row[x * 3];
-                    rgba[dst + 3] = 255;
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(&rgba).ok()?;
-        drop(writer);
-        Some(out)
     }
 
     /// Converts PNG bytes to a 32-bit top-down Windows `CF_DIB` (`BITMAPINFOHEADER` + BGRA)

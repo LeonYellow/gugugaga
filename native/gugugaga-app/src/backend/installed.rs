@@ -468,23 +468,40 @@ fn agent_diagnostics(backend: &Backend) -> Value {
     Value::Object(map)
 }
 
-/// Reads the user's `~/.codex/config.toml` (or `CODEX_HOME/config.toml`) summary so Settings ->
-/// Agents -> Codex can show the active custom provider & model without shelling out.
-fn codex_config_info(backend: &Backend) -> Value {
-    let custom = own(backend, "codex");
-    let codex_home = custom
-        .env
-        .get("CODEX_HOME")
+/// Returns an explicitly configured `CODEX_HOME` directory (from per-agent env, process env, or
+/// user shell environment), expanded relative to `home`.
+pub fn custom_codex_home(
+    home: &Path,
+    custom_env: Option<&serde_json::Map<String, Value>>,
+) -> Option<PathBuf> {
+    custom_env
+        .and_then(|env| env.get("CODEX_HOME"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .map(|s| expand(s, &backend.home))
+        .map(|s| expand(s, home))
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|s| !s.is_empty())
+                .map(|s| expand(&s.to_string_lossy(), home))
+        })
         .or_else(|| {
             programs::environment()
                 .get("CODEX_HOME")
                 .filter(|s| !s.trim().is_empty())
-                .map(|s| expand(s, &backend.home))
+                .map(|s| expand(s, home))
         })
-        .unwrap_or_else(|| backend.home.join(".codex"));
+}
+
+/// Resolves the active Codex home directory (`CODEX_HOME` if configured, otherwise `<home>/.codex`).
+pub fn codex_home(home: &Path, custom_env: Option<&serde_json::Map<String, Value>>) -> PathBuf {
+    custom_codex_home(home, custom_env).unwrap_or_else(|| home.join(".codex"))
+}
+
+/// Reads the user's `~/.codex/config.toml` (or `CODEX_HOME/config.toml`) summary so Settings ->
+/// Agents -> Codex can show the active custom provider & model without shelling out.
+fn codex_config_info(backend: &Backend) -> Value {
+    let custom = own(backend, "codex");
+    let codex_home = codex_home(&backend.home, Some(&custom.env));
     let config_path = codex_home.join("config.toml");
     let exists = config_path.is_file();
     let mut provider = String::new();
@@ -866,7 +883,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
         "preflight:refreshAgents" => Reply::later(move || {
             let read = programs::read_again();
             own.chats.models.clear_all();
-            own.chats.publish_availability(&own);
             Ok(json!({
                 "agents": agents(&own, enabled_only),
                 "paths": agent_paths(&own),
@@ -879,8 +895,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                 "pathFailureReason": if read { "none" } else { "timeout" },
             }))
         }),
-        "preflight:detectRemoteAgents" => Reply::ok(json!([])),
-        "preflight:zcodeInteractiveCapability" => Reply::ok(Value::Null),
         "cli:getInstallStatus" => Reply::ok(command_status(backend)),
         "cli:install" => Reply::later(move || change_command(&own, true)),
         "cli:remove" => Reply::later(move || change_command(&own, false)),

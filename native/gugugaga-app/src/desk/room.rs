@@ -836,13 +836,9 @@ impl Desk {
                 };
                 parts.push(small(sign, hint, on(Self::toggle_expanded)));
             }
-            if several || !tab.pinned {
+            if several {
                 let closed = (tab.id.clone(), leaf.to_owned());
-                let hint = if several {
-                    self.say("关闭窗格", "Close pane")
-                } else {
-                    self.say("关闭选项卡", "Close tab")
-                };
+                let hint = self.say("关闭窗格", "Close pane");
                 let close = on(move |desk| desk.close_pane(&closed.0, &closed.1));
                 parts.push(small("xmark", hint, close));
             }

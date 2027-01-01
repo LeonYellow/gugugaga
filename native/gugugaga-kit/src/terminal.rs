@@ -2349,22 +2349,8 @@ pub(crate) fn is_graphic_glyph(ch: char) -> bool {
     matches!(ch, '\u{2500}'..='\u{259F}' | '\u{E0A4}'..='\u{E0D6}')
 }
 
-fn luminance(color: Rgb) -> f64 {
-    let channel = |v: u8| {
-        let v = f64::from(v) / 255.0;
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(color.0) + 0.7152 * channel(color.1) + 0.0722 * channel(color.2)
-}
-
 pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
-    let (la, lb) = (luminance(a), luminance(b));
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
+    a.contrast(b)
 }
 
 /// Nudges `fg` lighter or darker until its WCAG contrast against `bg` reaches `wanted`.
@@ -2397,7 +2383,7 @@ pub fn adjust_contrast(bg: Rgb, fg: Rgb, wanted: f64) -> Rgb {
         }
         c
     };
-    let prefer_light = luminance(fg) >= luminance(bg);
+    let prefer_light = fg.light() >= bg.light();
     let first = step(fg, prefer_light);
     if contrast_ratio(bg, first) >= wanted {
         return first;

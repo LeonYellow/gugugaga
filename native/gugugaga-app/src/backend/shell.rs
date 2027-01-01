@@ -260,23 +260,23 @@ fn exit(backend: &Backend) {
 pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
     let window = call.window;
     let shell = &backend.shell;
-    Reply::ok(match call.channel.as_str() {
+    match call.channel.as_str() {
         "window:request-close" => {
             request_close(backend, window.max(MAIN));
-            return Reply::done();
+            Reply::done()
         }
         "window:confirm-close" => {
             backend.flush();
             backend.tell_shell(json!({ "op": "window.destroy", "win": window }));
-            return Reply::done();
+            Reply::done()
         }
         "window:close-cancelled" => {
             shell.quitting.store(false, Ordering::Release);
-            return Reply::done();
+            Reply::done()
         }
         "gugugaga:focus" => {
             backend.tell_shell(json!({ "op": "window.focus", "win": window }));
-            return Reply::done();
+            Reply::done()
         }
         "app:setUnreadDockBadgeCount" => {
             let count = call.arg(0).as_u64().unwrap_or(0);
@@ -286,27 +286,20 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                 Value::Null
             };
             backend.tell_shell(json!({ "op": "app.badge", "text": text }));
-            return Reply::done();
+            Reply::done()
         }
         "shell:openUrl" => {
             let url = call.arg(0).as_str().unwrap_or(call.text("url"));
             open_link(url);
-            return Reply::done();
+            Reply::done()
         }
-        "shell:pathsExist" => call
-            .arg(0)
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|it| path(it).exists())
-            .collect(),
         "shell:openPath" => {
             let target = call.arg(0).as_str().unwrap_or_default().to_owned();
-            return Reply::later(move || open(&[&target]));
+            Reply::later(move || open(&[&target]))
         }
         "shell:openInFileManager" => {
             let target = path(call.arg(0));
-            return Reply::later(move || open(&["-R", &target.to_string_lossy()]));
+            Reply::later(move || open(&["-R", &target.to_string_lossy()]))
         }
         "shell:openInExternalEditor" => {
             let target = path(call.arg(0)).to_string_lossy().into_owned();
@@ -316,7 +309,7 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                 .or_else(|| call.arg(0)["command"].as_str())
                 .unwrap_or("code")
                 .to_owned();
-            return Reply::later(move || {
+            Reply::later(move || {
                 #[cfg(windows)]
                 {
                     let words = super::projects::split_shell_words(&command);
@@ -340,110 +333,102 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                         .map(|_| json!({ "ok": true }))
                         .map_err(|error| error.to_string())
                 }
-            });
+            })
         }
-        "shell:openPrivacySettings" => {
-            return Reply::later(move || {
-                #[cfg(target_os = "macos")]
-                {
-                    open(&[
-                        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                    ])
+        "shell:openPrivacySettings" => Reply::later(move || {
+            #[cfg(target_os = "macos")]
+            {
+                open(&["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"])
+            }
+            #[cfg(windows)]
+            {
+                open(&["ms-settings:privacy"])
+            }
+            #[cfg(all(not(target_os = "macos"), not(windows)))]
+            {
+                Err("System privacy settings shortcut is not available on this OS.".into())
+            }
+        }),
+        "shell:captureArea" => Reply::later(move || {
+            let out_path =
+                std::env::temp_dir().join(format!("gugugaga-area-shot-{}.png", super::now()));
+            #[cfg(target_os = "macos")]
+            {
+                let mut cmd = std::process::Command::new("screencapture");
+                cmd.args(["-i", "-x", out_path.to_str().unwrap_or_default()]);
+                let _ = super::finish::run_timeout(cmd, std::time::Duration::from_secs(60));
+                if out_path.is_file() {
+                    Ok(json!({ "ok": true, "path": out_path.to_string_lossy() }))
+                } else {
+                    Ok(json!({ "ok": false, "cancelled": true }))
                 }
-                #[cfg(windows)]
-                {
-                    open(&["ms-settings:privacy"])
+            }
+            #[cfg(windows)]
+            {
+                let ps = format!(
+                    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+                     $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; \
+                     $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); \
+                     $g=[System.Drawing.Graphics]::FromImage($bmp); \
+                     $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); \
+                     $bmp.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png); \
+                     $g.Dispose(); $bmp.Dispose()",
+                    out_path.to_string_lossy().replace('\'', "''"),
+                );
+                let mut cmd = std::process::Command::new("powershell");
+                cmd.args(["-NoProfile", "-Command", &ps]);
+                crate::platform::hide_console(&mut cmd);
+                let _ = super::finish::run_timeout(cmd, std::time::Duration::from_secs(10));
+                if out_path.is_file() {
+                    Ok(json!({ "ok": true, "path": out_path.to_string_lossy() }))
+                } else {
+                    Ok(json!({ "ok": false, "cancelled": true }))
                 }
-                #[cfg(all(not(target_os = "macos"), not(windows)))]
-                {
-                    Err("System privacy settings shortcut is not available on this OS.".into())
-                }
-            });
-        }
-        "shell:captureArea" => {
-            return Reply::later(move || {
-                let out_path =
-                    std::env::temp_dir().join(format!("gugugaga-area-shot-{}.png", super::now()));
-                #[cfg(target_os = "macos")]
-                {
-                    let mut cmd = std::process::Command::new("screencapture");
-                    cmd.args(["-i", "-x", out_path.to_str().unwrap_or_default()]);
-                    let _ = super::finish::run_timeout(cmd, std::time::Duration::from_secs(60));
-                    if out_path.is_file() {
-                        Ok(json!({ "ok": true, "path": out_path.to_string_lossy() }))
-                    } else {
-                        Ok(json!({ "ok": false, "cancelled": true }))
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    let ps = format!(
-                        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
-                         $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; \
-                         $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); \
-                         $g=[System.Drawing.Graphics]::FromImage($bmp); \
-                         $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); \
-                         $bmp.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png); \
-                         $g.Dispose(); $bmp.Dispose()",
-                        out_path.to_string_lossy().replace('\'', "''"),
-                    );
-                    let mut cmd = std::process::Command::new("powershell");
-                    cmd.args(["-NoProfile", "-Command", &ps]);
-                    crate::platform::hide_console(&mut cmd);
-                    let _ = super::finish::run_timeout(cmd, std::time::Duration::from_secs(10));
-                    if out_path.is_file() {
-                        Ok(json!({ "ok": true, "path": out_path.to_string_lossy() }))
-                    } else {
-                        Ok(json!({ "ok": false, "cancelled": true }))
-                    }
-                }
-                #[cfg(all(not(target_os = "macos"), not(windows)))]
-                Ok(json!({ "ok": false, "error": "Unsupported platform for screen capture" }))
-            });
-        }
-        "net:diagnoseEgress" => {
-            return Reply::later(move || {
-                use std::net::{TcpStream, ToSocketAddrs};
-                use std::time::Duration;
-                let env_get = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
-                let http_proxy = env_get("HTTPS_PROXY")
-                    .or_else(|| env_get("https_proxy"))
-                    .or_else(|| env_get("HTTP_PROXY"))
-                    .or_else(|| env_get("http_proxy"))
-                    .or_else(|| env_get("ALL_PROXY"))
-                    .or_else(|| env_get("all_proxy"));
-                let extra_ca = env_get("NODE_EXTRA_CA_CERTS");
-                let probe = |host: &str| -> Value {
-                    let start = std::time::Instant::now();
-                    let addr = match format!("{host}:443").to_socket_addrs() {
-                        Ok(mut it) => it.next(),
-                        Err(e) => {
-                            return json!({ "host": host, "ok": false, "stage": "dns", "error": e.to_string() })
-                        }
-                    };
-                    let Some(sock) = addr else {
-                        return json!({ "host": host, "ok": false, "stage": "dns", "error": "no address" });
-                    };
-                    match TcpStream::connect_timeout(&sock, Duration::from_millis(2500)) {
-                        Ok(_) => {
-                            json!({ "host": host, "ok": true, "ms": start.elapsed().as_millis() as u64 })
-                        }
-                        Err(e) => {
-                            json!({ "host": host, "ok": false, "stage": "tcp", "error": e.to_string() })
-                        }
+            }
+            #[cfg(all(not(target_os = "macos"), not(windows)))]
+            Ok(json!({ "ok": false, "error": "Unsupported platform for screen capture" }))
+        }),
+        "net:diagnoseEgress" => Reply::later(move || {
+            use std::net::{TcpStream, ToSocketAddrs};
+            use std::time::Duration;
+            let env_get = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
+            let http_proxy = env_get("HTTPS_PROXY")
+                .or_else(|| env_get("https_proxy"))
+                .or_else(|| env_get("HTTP_PROXY"))
+                .or_else(|| env_get("http_proxy"))
+                .or_else(|| env_get("ALL_PROXY"))
+                .or_else(|| env_get("all_proxy"));
+            let extra_ca = env_get("NODE_EXTRA_CA_CERTS");
+            let probe = |host: &str| -> Value {
+                let start = std::time::Instant::now();
+                let addr = match format!("{host}:443").to_socket_addrs() {
+                    Ok(mut it) => it.next(),
+                    Err(e) => {
+                        return json!({ "host": host, "ok": false, "stage": "dns", "error": e.to_string() })
                     }
                 };
-                Ok(json!({
-                    "proxy": http_proxy,
-                    "extraCa": extra_ca,
-                    "probes": [probe("api.openai.com"), probe("api.anthropic.com")],
-                }))
-            });
-        }
-        channel if channel.starts_with("shell:pick") => return pick(backend, call),
-        channel if channel.starts_with("clipboard:") => return clipboard(backend, call),
-        _ => return None,
-    })
+                let Some(sock) = addr else {
+                    return json!({ "host": host, "ok": false, "stage": "dns", "error": "no address" });
+                };
+                match TcpStream::connect_timeout(&sock, Duration::from_millis(2500)) {
+                    Ok(_) => {
+                        json!({ "host": host, "ok": true, "ms": start.elapsed().as_millis() as u64 })
+                    }
+                    Err(e) => {
+                        json!({ "host": host, "ok": false, "stage": "tcp", "error": e.to_string() })
+                    }
+                }
+            };
+            Ok(json!({
+                "proxy": http_proxy,
+                "extraCa": extra_ca,
+                "probes": [probe("api.openai.com"), probe("api.anthropic.com")],
+            }))
+        }),
+        channel if channel.starts_with("shell:pick") => pick(backend, call),
+        channel if channel.starts_with("clipboard:") => clipboard(backend, call),
+        _ => None,
+    }
 }
 
 fn path(value: &Value) -> PathBuf {
@@ -658,17 +643,12 @@ fn pick(backend: &Backend, call: &Call) -> Option<Reply> {
         });
     }
     let kinds: &[&str] = match call.channel.as_str() {
-        "shell:pickImage" | "shell:pickRepoIconImage" => {
-            &["png", "jpg", "jpeg", "gif", "webp", "svg", "icns", "ico"]
-        }
-        "shell:pickAudio" => &["mp3", "wav", "m4a", "aiff", "ogg", "flac"],
+        "shell:pickRepoIconImage" => &["png", "jpg", "jpeg", "gif", "webp", "svg", "icns", "ico"],
         _ => &[],
     };
-    let folder = matches!(
-        call.channel.as_str(),
-        "shell:pickDirectory" | "shell:pickFolder"
-    );
-    let many = call.channel == "shell:pickAttachments";
+    let folder = call.channel == "shell:pickDirectory";
+    let many =
+        call.channel == "shell:pickAttachments" || (folder && call.arg(0)["multiple"] == true);
     let is_icon = call.channel == "shell:pickRepoIconImage";
     let is_program = call.channel == "shell:pickProgram";
     let mut properties = vec![if folder { "openDirectory" } else { "openFile" }];

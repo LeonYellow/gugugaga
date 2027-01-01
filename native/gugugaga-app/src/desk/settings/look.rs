@@ -287,8 +287,26 @@ impl Desk {
             let items = menu(move |desk| {
                 let chosen = desk.settings[key].as_str().unwrap_or(usual);
                 let one = |title: &str, id: &str| -> Item {
-                    let value = json!(id);
-                    let choose = item(title, move |desk| desk.set_setting(key, value.clone()));
+                    let chosen_id = id.to_owned();
+                    let choose = item(title, move |desk| {
+                        let other_key = names(!dark).1;
+                        let other_id = desk.settings[other_key].as_str().unwrap_or_default();
+                        let used: Vec<Value> = desk
+                            .settings_view
+                            .looks
+                            .shades
+                            .iter()
+                            .filter(|s| {
+                                let sid = s["id"].as_str().unwrap_or_default();
+                                sid == chosen_id || sid == other_id
+                            })
+                            .cloned()
+                            .collect();
+                        desk.change_settings(json!({
+                            key: chosen_id,
+                            "terminalPluginPalettes": used,
+                        }));
+                    });
                     choose.checked(id == chosen).into()
                 };
                 let mut items: Vec<Item> = own_palettes().keys().map(|it| one(it, it)).collect();

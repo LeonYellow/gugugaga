@@ -1514,7 +1514,7 @@ fn probe_toolchain_bin_dirs(
         })
         .ok()?;
         ended.status.filter(|s| s.success())?;
-        let raw = strip_ansi_codes(&String::from_utf8_lossy(&ended.stdout));
+        let raw = gugugaga_core::util::strip_ansi(&String::from_utf8_lossy(&ended.stdout));
         let line = raw.lines().map(str::trim).rfind(|l| !l.is_empty())?;
         let base = expand_tilde_dir(line, home);
         let dir = if append_unix_bin && !cfg!(windows) {
@@ -1559,58 +1559,11 @@ pub fn shell() -> String {
     }
 }
 
-/// Strips ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) escape sequences emitted by noisy shell prompts.
-fn strip_ansi_codes(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            match bytes.get(i + 1).copied() {
-                Some(b'[') => {
-                    i += 2;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        i += 1;
-                        if (0x40..=0x7e).contains(&b) {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                Some(b']') => {
-                    i += 2;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 /// Parses `command env` output bounded by `ENV_START_MARK` and `ENV_END_MARK`, supporting multiline
 /// values while ignoring `BASH_FUNC_*` exported shell functions and transient prompt variables.
 #[cfg(any(not(windows), test))]
 fn parse_shell_env_output(raw: &str) -> Option<HashMap<String, String>> {
-    let cleaned = strip_ansi_codes(&raw.replace("\r\n", "\n"));
+    let cleaned = gugugaga_core::util::strip_ansi(&raw.replace("\r\n", "\n"));
     let start_idx = cleaned.find(ENV_START_MARK)? + ENV_START_MARK.len();
     let after_start = &cleaned[start_idx..];
     let end_idx = after_start.find(ENV_END_MARK)?;

@@ -4,7 +4,6 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 use super::super::programs::git;
-use super::super::runtime::Stream;
 use super::super::{Answer, Backend};
 use super::{base_sync, cleanup, groups};
 
@@ -37,10 +36,6 @@ pub fn call(backend: &Backend, method: &str, params: &Value) -> Option<Answer> {
         "git" => git_extra(backend, action, params),
         _ => None,
     }
-}
-
-pub fn subscribe(_backend: &Backend, _stream: &Stream) -> Option<Result<(), String>> {
-    None
 }
 
 fn repo(backend: &Backend, action: &str, params: &Value) -> Option<Answer> {

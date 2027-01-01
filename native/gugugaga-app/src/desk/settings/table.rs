@@ -143,6 +143,9 @@ pub const SHEETS: &[Sheet] = &[
                     ("里面有命令在跑，或 Agent 在干活时", "When a command or an agent is at work in there"), Kind::Reversed),
                 row("confirmClosePinnedTab", ("关闭固定的标签前先问", "Ask Before Closing Pinned Tabs"), NONE, Kind::Switch),
             ] },
+            Part { title: ("删除", "Deleting"), rows: &[
+                row("skipDeleteChatConfirm", ("删除聊天前先问", "Ask Before Deleting Chats"), NONE, Kind::Reversed),
+            ] },
             Part { title: ("电脑", "Computer"), rows: &[
                 row("keepComputerAwakeWhileAgentsRun", ("Agent 干活时不让电脑睡", "Stay Awake While Agents Work"),
                     ("做完就恢复。合上盖子仍会睡", "Until they are done. Closing the lid still puts it to sleep"), Kind::Switch),
@@ -165,19 +168,20 @@ pub const SHEETS: &[Sheet] = &[
                     ("关掉后它们不再接收消息，也不按时运行；文件、记忆和聊天都留着", "Without it they hear nothing and run nothing. Their files, memories and chats stay"), Kind::Switch),
             ] },
             Part { title: ("侧栏上方显示", "At the Top of the Sidebar"), rows: &[
-                row("showTodosButton", ("待办", "Todos"),
-                    ("藏起来的在菜单栏和 ⌘K 里都还找得到", "What is hidden is still in the menu bar and in ⌘K"), Kind::Switch),
-                row("showTasksButton", ("GitHub", "GitHub"), NONE, Kind::Switch),
-                row("showAutomationsButton", ("自动化", "Automations"), NONE, Kind::Switch),
-                row("showHistoryButton", ("历史会话", "Session History"), NONE, Kind::Switch),
-                row("showRemoteHostsButton", ("远程主机", "Remote Hosts"), NONE, Kind::Switch),
+                row("showTodosButton", ("在侧栏显示待办", "Show Todos in Sidebar"),
+                    ("藏起来的在菜单栏和命令面板里都还找得到", "What is hidden is still in the menu bar and command palette"), Kind::Switch),
+                row("showTasksButton", ("在侧栏显示 GitHub", "Show GitHub in Sidebar"), NONE, Kind::Switch),
+                row("showAutomationsButton", ("在侧栏显示自动化", "Show Automations in Sidebar"), NONE, Kind::Switch),
+                row("showHistoryButton", ("在侧栏显示历史会话", "Show Session History in Sidebar"), NONE, Kind::Switch),
+                row("showMissionButton", ("在侧栏显示指挥室", "Show Mission Control in Sidebar"), NONE, Kind::Switch),
+                row("showRemoteHostsButton", ("在侧栏显示远程主机", "Show Remote Hosts in Sidebar"), NONE, Kind::Switch),
             ] },
         ],
     },
     Sheet { page: Page::Usage, symbol: "chart.bar", title: ("用量", "Usage"), words: "费用 token cost 额度 limit", parts: &[] },
     Sheet {
         page: Page::Agents, symbol: "sparkles", title: ("智能体", "Agents"),
-        words: "agent claude codex antigravity opencode kimi 默认 default 权限 permission 思考 额度 自动更新 模型替换 命令 command 参数 arguments 环境变量 env",
+        words: "agent claude codex antigravity opencode kimi 默认 default 权限 permission 额度 模型替换 命令 command 参数 arguments 环境变量 env",
         parts: &[],
     },
     Sheet {

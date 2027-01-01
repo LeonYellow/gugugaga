@@ -408,8 +408,7 @@ impl Desk {
 
     /// Extra items added to the session `…` menu (AI rename, Copy Resume Command, Launch Args, Export, Distribute, Deep Delete).
     pub(super) fn session_header_extra_menu_items(&self, chat_id: &str) -> Vec<Item> {
-        let (c1, c2, c3, c4, c5, c6, c7) = (
-            chat_id.to_owned(),
+        let (c1, c2, c4, c5, c6, c7) = (
             chat_id.to_owned(),
             chat_id.to_owned(),
             chat_id.to_owned(),
@@ -435,15 +434,6 @@ impl Desk {
                 move |desk| desk.edit_session_launch_args(&c6),
             )
             .symbol("slider.horizontal.3")
-            .into(),
-            item(
-                self.say(
-                    "打开对话概览 (轮次/产物/来源/评论)",
-                    "Open Conversation Overview",
-                ),
-                move |desk| desk.toggle_chat_overview(&c3),
-            )
-            .symbol("rectangle.3.group")
             .into(),
             Item::Line,
             item(
@@ -567,8 +557,6 @@ impl Desk {
         let stats = compute_session_stats(chat);
         let tab = chat.overview_tab;
         let cid_close = chat.id.clone();
-        let cid_copy = chat.id.clone();
-        let cid_ai = chat.id.clone();
 
         let outcome = stats.outcome();
         let outcome_color = match outcome {
@@ -592,20 +580,6 @@ impl Desk {
                 .radius(5.0)
                 .background(outcome_color.alpha(0.14)),
             space(),
-            symbol(
-                theme,
-                "sparkles",
-                self.say("智能命名建议", "Suggest Name"),
-                on(move |desk| desk.apply_ai_title_suggestion(&cid_ai)),
-            )
-            .size(22.0, 22.0),
-            symbol(
-                theme,
-                "terminal",
-                self.say("复制原生恢复命令", "Copy Resume Command"),
-                on(move |desk| desk.copy_chat_resume_command(&cid_copy)),
-            )
-            .size(22.0, 22.0),
             symbol(
                 theme,
                 "xmark",

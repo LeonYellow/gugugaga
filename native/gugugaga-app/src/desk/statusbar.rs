@@ -631,19 +631,12 @@ impl Desk {
             .radius(4.0)
             .hover(theme.accent)
             .opens(menu(Desk::status_usage_menu));
-        let refresh = if self.status_bar.limits_loading {
-            row([spinner(10.0)]).justify(Align::Center).size(18.0, 18.0)
+        if self.status_bar.limits_loading {
+            let spin = row([spinner(10.0)]).justify(Align::Center).size(18.0, 18.0);
+            row([cluster, spin]).gap(2.0)
         } else {
-            row([icon("arrow.clockwise", 10.5, theme.muted_foreground)])
-                .name("status-usage-refresh")
-                .hint(self.say("刷新额度", "Refresh quotas"))
-                .justify(Align::Center)
-                .size(18.0, 18.0)
-                .radius(4.0)
-                .hover(theme.accent)
-                .on_click(on(Self::refresh_limits))
-        };
-        row([cluster, refresh]).gap(2.0)
+            cluster
+        }
     }
 
     fn status_usage_menu(&self) -> Vec<Item> {

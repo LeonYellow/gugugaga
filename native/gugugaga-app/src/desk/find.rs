@@ -138,10 +138,11 @@ impl Desk {
         }
     }
 
-    /// ⌘G and ⇧⌘G go on while something is looked for, wherever the keyboard is.
+    /// ⌘G / ⇧⌘G (and F3 / Shift+F3) step through matches while a find/seek bar is active.
     pub(super) fn take_find_key(&mut self, chord: &Chord) -> bool {
-        let goes_on = chord.command && !chord.option && !chord.control && chord.key == "G";
-        if !goes_on {
+        let is_cmd_g = chord.command && !chord.option && !chord.control && chord.key == "G";
+        let is_f3 = !chord.command && !chord.option && !chord.control && chord.key == "F3";
+        if !is_cmd_g && !is_f3 {
             return false;
         }
         let by = if chord.shift { -1 } else { 1 };

@@ -179,6 +179,102 @@ pub fn escape_html(s: &str) -> String {
     out
 }
 
+/// Short English month abbreviations (`Jan` .. `Dec`).
+pub const MONTHS_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Returns the UTF-16 code unit length of `s`.
+pub fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Converts a UTF-16 code unit offset into a valid UTF-8 byte offset within `text`.
+pub fn utf16_to_byte(text: &str, u16_pos: usize) -> usize {
+    let mut cur = 0;
+    for (byte, ch) in text.char_indices() {
+        if cur >= u16_pos {
+            return byte;
+        }
+        cur += ch.len_utf16();
+    }
+    text.len()
+}
+
+/// Converts a UTF-8 byte offset into a UTF-16 code unit offset within `text`.
+pub fn byte_to_utf16(text: &str, byte_pos: usize) -> usize {
+    let mut clamped = byte_pos.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    text[..clamped].encode_utf16().count()
+}
+
+/// Slices `text` by a `[start, end)` UTF-16 code unit range.
+pub fn utf16_slice(text: &str, start: usize, end: usize) -> String {
+    let a = utf16_to_byte(text, start);
+    let b = utf16_to_byte(text, end.max(start));
+    text.get(a..b).unwrap_or_default().to_owned()
+}
+
+/// Strips ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) terminal escape sequences.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                let mut prev_esc = false;
+                for ch in chars.by_ref() {
+                    if ch == '\x07' || (prev_esc && ch == '\\') {
+                        break;
+                    }
+                    prev_esc = ch == '\x1b';
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Formats a byte count into a human-readable binary size string (`B` / `KB` / `MB` / `GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats a token count into a compact string (`1.2M` / `45.3k` / `980`).
+pub fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +289,19 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn utf16_strip_ansi_and_formatters_work() {
+        let s = "a😀中b";
+        assert_eq!(utf16_len(s), 5);
+        assert_eq!(utf16_slice(s, 1, 4), "😀中");
+        assert_eq!(byte_to_utf16(s, utf16_to_byte(s, 3)), 3);
+        assert_eq!(strip_ansi("\x1b[31mhi\x1b[0m\x1b]0;title\x07!"), "hi!");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_tokens(50_000), "50.0k");
+        assert_eq!(format_tokens(1_250_000), "1.2M");
     }
 
     #[test]

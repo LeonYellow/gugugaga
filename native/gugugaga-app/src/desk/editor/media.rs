@@ -373,8 +373,6 @@ impl Desk {
     pub(super) fn media_view(&self, doc: &Document, media: &MediaState) -> Element {
         let theme = &self.theme;
         let id = doc.id;
-        let open_path = doc.path.clone();
-        let reveal_path = doc.path.clone();
         let badge = media.format_badge(&doc.path);
         let mut bar_parts = vec![
             row([words(badge, 11.0, theme.foreground).mono().medium()])
@@ -385,29 +383,6 @@ impl Desk {
             words(format_size(media.size_bytes), 11.5, theme.muted_foreground).mono(),
             space(),
         ];
-        if doc.home.host.is_none() {
-            bar_parts.push(
-                button(
-                    theme,
-                    self.say("用默认程序打开", "Open Default"),
-                    BtnKind::Secondary,
-                    on(move |desk: &mut Self| desk.open_with_its_program(&open_path)),
-                )
-                .height(22.0),
-            );
-            bar_parts.push(
-                button(
-                    theme,
-                    self.reveal_in_files(),
-                    BtnKind::Secondary,
-                    on(move |desk: &mut Self| {
-                        desk.client
-                            .tell("shell:openInFileManager", json!(reveal_path));
-                    }),
-                )
-                .height(22.0),
-            );
-        }
         let viewport = row([])
             .key(format!("media-viewport-{id}"))
             .name(format!("media-viewport-{id}"))

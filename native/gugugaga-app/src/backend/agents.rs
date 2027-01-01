@@ -657,22 +657,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             lock(&agents.rows).remove(&pane);
             return Reply::done();
         }
-        "agentStatus:dropByTabPrefix" => {
-            lock(&agents.rows).retain(|key, _| !key.starts_with(&format!("{pane}:")));
-            return Reply::done();
-        }
-        "agentStatus:reconcileEndedProcess" | "agentStatus:retirePaneAuthority" => {
-            agents.forget(backend, &pane);
-            return Reply::done();
-        }
-        "agentStatus:transferPaneAuthority" => {
-            let to = call.text("toPaneKey").to_owned();
-            let mut rows = lock(&agents.rows);
-            if let Some(row) = rows.remove(call.text("fromPaneKey")) {
-                rows.insert(to, row);
-            }
-            return Reply::done();
-        }
         // An agent interrupted at the keyboard may never say so itself.
         "agentStatus:inferInterrupt" => {
             let mut inferred = false;
@@ -697,17 +681,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             });
             json!(inferred)
         }
-        "agentStatus:hasVerifiableAgentProcess" => {
-            let own = backend.clone();
-            return Reply::later(move || {
-                let place = own.layout.pane(&pane);
-                let id = place.and_then(|place| own.layout.leaf(&place)?.pty);
-                Ok(json!(
-                    id.is_some_and(|id| own.terminals.runs_something(&own, &id))
-                ))
-            });
-        }
-        "agentStatus:listVerdicts" | "agentStatus:restorePaneAuthority" => return Reply::done(),
         _ => return None,
     })
 }

@@ -3,7 +3,7 @@
 use gugugaga_kit::element::*;
 use serde_json::{json, Value};
 
-use crate::desk::commands::{Act, Command, COMMANDS};
+use crate::desk::commands::{default_keys, legacy_alias, Act, Command, COMMANDS};
 use crate::desk::keys::Chord;
 use crate::desk::parts::*;
 use crate::desk::Desk;
@@ -20,15 +20,21 @@ pub struct KeysState {
 impl Desk {
     /// The keys a command has now, and whether the user chose them.
     fn keys_of(&self, command: &Command) -> (Vec<Chord>, bool) {
-        let own = self.settings_view.keys.file["overrides"][command.id].as_array();
-        let read = |it: &str| Chord::read(it);
+        let overrides = &self.settings_view.keys.file["overrides"];
+        let own = overrides[command.id]
+            .as_array()
+            .or_else(|| legacy_alias(command.id).and_then(|old| overrides[old].as_array()));
+        let read = |it: &str| Chord::read(it).map(|c| c.normalize_for_platform(cfg!(windows)));
         match own {
             Some(own) => {
                 let own = own.iter().filter_map(Value::as_str).filter_map(read);
                 (own.collect(), true)
             }
             None => (
-                command.keys.iter().filter_map(|it| read(it)).collect(),
+                default_keys(command)
+                    .iter()
+                    .filter_map(|it| read(it))
+                    .collect(),
                 false,
             ),
         }

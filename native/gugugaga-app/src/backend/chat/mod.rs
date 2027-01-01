@@ -60,13 +60,6 @@ impl Chats {
         self.models.flush();
     }
 
-    pub fn publish_availability(&self, backend: &Backend) {
-        let piece = availability(backend);
-        backend
-            .runtime
-            .publish(backend, "agentSession.subscribeAvailability", &piece);
-    }
-
     /// What to start Codex with outside of a chat, so that it knows the same models as in one.
     pub fn codex_arguments(folder: &str) -> Vec<String> {
         served::codex_arguments(Some(folder))
@@ -239,18 +232,6 @@ fn is_installed(backend: &Backend, agent: &str) -> bool {
     super::installed::is_agent_installed(backend, agent, fallback)
 }
 
-fn availability(backend: &Backend) -> Value {
-    let agents = catalogue().into_iter().map(|it| {
-        let there = is_installed(backend, it["agent"].as_str().unwrap_or_default());
-        json!({
-            "agent": it["agent"],
-            "state": if there { "available" } else { "unknown" },
-            "chatProgram": if there { "available" } else { "missing" },
-        })
-    });
-    json!({ "type": "availability", "agents": agents.collect::<Value>() })
-}
-
 /// What an agent in a chat can be told it may do by itself.
 pub fn permissions(agent: &str) -> Vec<&'static str> {
     let decides = match agent {
@@ -393,12 +374,6 @@ fn begin(backend: &Backend, stream: &Stream) -> Result<(), String> {
                 "conversationNames": names.collect::<Value>(), "sessions": sessions,
             });
             backend.runtime.begin(backend, stream, &piece);
-        }
-        "agentSession.subscribeAvailability" => {
-            let own = backend.clone();
-            let stream = stream.clone();
-            backend.runtime.follow(&stream);
-            std::thread::spawn(move || own.runtime.send(&own, &stream, &availability(&own)));
         }
         "agentSession.subscribeTurnCompletions" => backend.runtime.follow(stream),
         _ => return Err("structured_agent_session_unsupported".into()),
@@ -574,7 +549,7 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
             chat.remove_files();
             if purge_native {
                 if let Some(psid) = provider_sid.as_deref().filter(|s| !s.is_empty()) {
-                    purge_native_session_transcript(psid);
+                    purge_native_session_transcript(backend, psid);
                 }
             }
             lock(&chats.open).remove(id);
@@ -598,8 +573,9 @@ fn call(backend: &Backend, method: &str, params: &Value) -> Answer {
     }
 }
 
-/// Safely removes matching Claude/Codex native `.jsonl` transcript files when deep-deleting a session.
-fn purge_native_session_transcript(provider_sid: &str) {
+/// Safely removes matching Claude/Codex native `.jsonl` transcript files (and Claude's companion
+/// folder) when deep-deleting a session, respecting `CODEX_HOME` and evicting them from the index.
+fn purge_native_session_transcript(backend: &Backend, provider_sid: &str) {
     if provider_sid.is_empty()
         || provider_sid.contains('/')
         || provider_sid.contains('\\')
@@ -607,16 +583,23 @@ fn purge_native_session_transcript(provider_sid: &str) {
     {
         return;
     }
-    let home = crate::platform::home_dir();
+    let home = &backend.home;
     if home.as_os_str().is_empty() {
         return;
     }
-    let roots = [home.join(".claude/projects"), home.join(".codex/sessions")];
+    let mut roots = vec![home.join(".claude/projects"), home.join(".codex/sessions")];
+    if let Some(custom_codex) = super::installed::custom_codex_home(home, None) {
+        let sess = custom_codex.join("sessions");
+        if !roots.contains(&sess) {
+            roots.push(sess);
+        }
+    }
     let target_jsonl = format!("{provider_sid}.jsonl");
     for root in roots {
         if !root.is_dir() {
             continue;
         }
+        let is_claude = root.ends_with(".claude/projects");
         let mut stack = vec![root];
         let mut visited = 0usize;
         while let Some(dir) = stack.pop() {
@@ -635,7 +618,20 @@ fn purge_native_session_transcript(provider_sid: &str) {
                     if name == target_jsonl
                         || (name.ends_with(".jsonl") && name.contains(provider_sid))
                     {
-                        let _ = std::fs::remove_file(&p);
+                        if std::fs::remove_file(&p).is_ok() {
+                            backend.history.evict(&p.to_string_lossy());
+                        }
+                        if is_claude {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                let comp = dir.join(stem);
+                                if comp.is_dir()
+                                    && !std::fs::symlink_metadata(&comp)
+                                        .is_ok_and(|m| m.file_type().is_symlink())
+                                {
+                                    let _ = std::fs::remove_dir_all(&comp);
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -12,10 +12,9 @@ use std::time::{Duration, Instant};
 use super::super::finish;
 use super::super::programs::{command, find, git, git_read};
 use super::super::{Backend, Call, Reply};
-pub use super::fork::sync_fork;
 use super::textgen_parse::agent_label;
 pub use super::textgen_parse::{
-    clean_generated_text, discover_models, format_commit_message, parse_pr_fields, strip_ansi,
+    clean_generated_text, format_commit_message, parse_pr_fields, strip_ansi,
 };
 use crate::host::lock;
 
@@ -668,79 +667,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             );
             Reply::done()
         }
-        "git:discoverCommitMessageModels" => {
-            let agent = args["agentId"].as_str().unwrap_or("claude").to_owned();
-            let force = args["forceRefresh"] == true || args["relist"] == true;
-            Reply::later(move || {
-                if let Some(live) = own.chats.models.discover_sync(&own, &agent, force) {
-                    let converted: Vec<Value> = live
-                        .iter()
-                        .filter_map(|m| {
-                            let id = m["id"].as_str()?;
-                            let label = m["label"].as_str().unwrap_or(id);
-                            let efforts: Vec<Value> = m["efforts"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|e| {
-                                    let ev = e["value"].as_str()?;
-                                    let el = e["label"].as_str().unwrap_or(ev);
-                                    Some(json!({ "id": ev, "label": el }))
-                                })
-                                .collect();
-                            let mut row = json!({ "id": id, "label": label });
-                            if m["isDefault"] == true {
-                                row["isDefault"] = json!(true);
-                            }
-                            if !efforts.is_empty() {
-                                row["thinkingLevels"] = Value::Array(efforts);
-                            }
-                            if let Some(def) = m["defaultEffort"].as_str() {
-                                row["defaultThinkingLevel"] = json!(def);
-                            }
-                            Some(row)
-                        })
-                        .collect();
-                    if !converted.is_empty() {
-                        let default_id = converted
-                            .iter()
-                            .find(|m| m["isDefault"] == true)
-                            .or_else(|| converted.first())
-                            .and_then(|m| m["id"].as_str())
-                            .unwrap_or("default")
-                            .to_owned();
-                        let mut fallback = discover_models(&agent);
-                        let label = fallback["capability"]["label"]
-                            .as_str()
-                            .unwrap_or(&agent)
-                            .to_owned();
-                        fallback = json!({
-                            "success": true,
-                            "capability": {
-                                "id": agent,
-                                "label": label,
-                                "modelSource": "dynamic",
-                                "models": converted,
-                                "defaultModelId": default_id,
-                            },
-                            "models": converted,
-                            "defaultModelId": default_id,
-                            "catalogOrigin": "probe",
-                        });
-                        return Ok(fallback);
-                    }
-                }
-                Ok(discover_models(&agent))
-            })
-        }
-        "git:syncFork" => Reply::later(move || {
-            let folder = PathBuf::from(args["worktreePath"].as_str().unwrap_or_default());
-            let res = sync_fork(&folder, &args)?;
-            if res["status"] == "synced" {
-                own.git_changed(&folder.to_string_lossy());
-            }
-            Ok(res)
-        }),
         _ => None,
     }
 }

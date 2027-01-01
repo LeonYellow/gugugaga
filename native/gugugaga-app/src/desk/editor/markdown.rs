@@ -16,7 +16,7 @@ use super::{is_markdown, Content, Document};
 use crate::desk::files::Opening;
 use crate::desk::home::{split, Home};
 use crate::desk::palette::{Goal, Palette};
-use crate::desk::parts::{button, on, Dialog, Kind as BtnKind};
+use crate::desk::parts::{on, Dialog};
 use crate::desk::Desk;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,7 +24,6 @@ pub enum MdMode {
     #[default]
     Preview,
     Split,
-    Rich,
     Source,
 }
 
@@ -37,12 +36,7 @@ pub enum MdFormat {
     Italic,
     Code,
     Link,
-    List,
-    Task,
-    Quote,
-    Table,
     Math,
-    Mermaid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,20 +162,7 @@ pub fn extract_headings(text: &str, blocks: &[Block]) -> Vec<Heading> {
     out
 }
 
-fn utf16_to_byte(text: &str, u16_pos: usize) -> usize {
-    let mut cur = 0;
-    for (byte, ch) in text.char_indices() {
-        if cur >= u16_pos {
-            return byte;
-        }
-        cur += ch.len_utf16();
-    }
-    text.len()
-}
-
-fn byte_to_utf16(text: &str, byte_pos: usize) -> usize {
-    text[..byte_pos.min(text.len())].encode_utf16().count()
-}
+use gugugaga_core::util::{byte_to_utf16, utf16_to_byte};
 
 /// Computes `(replace_utf16_range, replacement_text)` for a Markdown formatting action.
 pub fn apply_format(text: &str, sel: Range<usize>, action: MdFormat) -> (Range<usize>, String) {
@@ -226,18 +207,7 @@ pub fn apply_format(text: &str, sel: Range<usize>, action: MdFormat) -> (Range<u
                 (sel, format!("[{picked}](https://)"))
             }
         }
-        MdFormat::List => prefix_lines("- "),
-        MdFormat::Task => prefix_lines("- [ ] "),
-        MdFormat::Quote => prefix_lines("> "),
-        MdFormat::Table => (
-            sel,
-            "\n| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |\n".into(),
-        ),
         MdFormat::Math => (sel, "\n$$\nE = mc^2\n$$\n".into()),
-        MdFormat::Mermaid => (
-            sel,
-            "\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n".into(),
-        ),
     }
 }
 
@@ -493,7 +463,7 @@ impl Desk {
         let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) else {
             return;
         };
-        if !matches!(doc.md_mode, MdMode::Split | MdMode::Rich) {
+        if doc.md_mode != MdMode::Split {
             return;
         }
         let Some(line) = doc.editor().map(|e| e.caret().line) else {
@@ -644,7 +614,7 @@ impl Desk {
             doc.md_mode = if content.is_empty() {
                 MdMode::Source
             } else {
-                MdMode::Rich
+                MdMode::Split
             };
             doc.reads = false;
             doc.content = Content::Text(content.to_owned());
@@ -656,7 +626,7 @@ impl Desk {
             doc.md_mode = if content.is_empty() {
                 MdMode::Source
             } else {
-                MdMode::Rich
+                MdMode::Split
             };
             self.documents.push(doc);
         }
@@ -768,10 +738,16 @@ impl Desk {
             let trimmed = body.trim().to_owned();
             desk.close_dialog();
             if !trimmed.is_empty() {
-                desk.add_markdown_note(&home, &short, (line, line), &trimmed);
-                if let Some(doc) = desk.document_mut(&path) {
-                    doc.show_notes = true;
-                }
+                let anchor_line = line.max(1);
+                desk.add_review_item(
+                    super::review_loop::ReviewAnchor::Text {
+                        path: path.clone(),
+                        start_line: anchor_line,
+                        end_line: anchor_line,
+                    },
+                    trimmed,
+                );
+                desk.review_loop.drawer_open = true;
             }
         });
         dialog.field = Some((
@@ -806,13 +782,7 @@ impl Desk {
             btn("I", "Italic", MdFormat::Italic),
             btn("<>", "Inline Code", MdFormat::Code),
             btn("[]()", "Link", MdFormat::Link),
-            upright_line(theme.border).height(14.0),
-            btn("•", "Bullet List", MdFormat::List),
-            btn("☐", "Task Item", MdFormat::Task),
-            btn("❝", "Quote", MdFormat::Quote),
-            btn("⊞", "Table", MdFormat::Table),
             btn("∑", "Math", MdFormat::Math),
-            btn("◇", "Mermaid", MdFormat::Mermaid),
         ])
         .name("md-toolbar")
         .gap(3.0)
@@ -903,81 +873,6 @@ impl Desk {
             .name("md-toc")
             .width(200.0)
             .background(theme.sidebar),
-        )
-    }
-
-    pub(super) fn md_notes_bar(&self, doc: &Document) -> Option<Element> {
-        let short = doc.short();
-        let all = self.notes_of(&doc.home);
-        let mine: Vec<_> = all.iter().filter(|n| n.path == short).cloned().collect();
-        if !doc.show_notes && mine.is_empty() {
-            return None;
-        }
-        if !doc.show_notes {
-            return None;
-        }
-        let theme = &self.theme;
-        let home = doc.home.clone();
-        let mut rows = vec![row([
-            icon("text.bubble", 12.0, theme.muted_foreground),
-            words(
-                format!(
-                    "{} ({})",
-                    self.say("文档批注", "Markdown Notes"),
-                    mine.len()
-                ),
-                12.0,
-                theme.foreground,
-            )
-            .medium()
-            .grow(),
-            button(
-                theme,
-                self.say("添加批注", "Add Note"),
-                BtnKind::Secondary,
-                on(Self::open_markdown_note_dialog),
-            )
-            .height(22.0),
-            button(
-                theme,
-                self.say("发给智能体", "Send to Agent"),
-                BtnKind::Primary,
-                on(move |desk| desk.send_notes(&home, None)),
-            )
-            .height(22.0),
-        ])
-        .gap(8.0)
-        .pad(6.0, 10.0, 6.0, 12.0)];
-        for note in mine {
-            let note_id = note.id.clone();
-            let home_del = doc.home.clone();
-            let where_label = if note.line > 0 {
-                format!("L{}: ", note.line)
-            } else {
-                String::new()
-            };
-            rows.push(
-                row([
-                    words(where_label, 11.5, theme.info).mono(),
-                    words(&note.body, 12.0, theme.foreground).lines(2).grow(),
-                    row([icon("trash", 11.0, theme.muted_foreground)])
-                        .name(format!("delete note {}", note.id))
-                        .size(20.0, 20.0)
-                        .radius(4.0)
-                        .justify(Align::Center)
-                        .hover(theme.accent)
-                        .on_click(on(move |desk| {
-                            desk.drop_notes(&home_del, |it| it.id == note_id);
-                        })),
-                ])
-                .gap(6.0)
-                .pad(3.0, 10.0, 3.0, 14.0),
-            );
-        }
-        Some(
-            column([column(rows), line(theme.border)])
-                .name("md-notes")
-                .background(theme.sidebar),
         )
     }
 }

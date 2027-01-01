@@ -757,24 +757,25 @@ impl Desk {
         }
     }
 
+    pub(in crate::desk) fn has_doc_stage_strip(&self, doc: &Document) -> bool {
+        is_markdown(&doc.path)
+            || super::is_csv(&doc.path)
+            || super::is_multitable(&doc.path)
+            || matches!(
+                doc.content,
+                super::Content::Picture(_) | super::Content::Pdf(_) | super::Content::Media(_)
+            )
+            || is_office(&doc.path)
+            || is_3d_model(&doc.path)
+    }
+
     /// Rich Document Stage control strip (Width / Serif / Focus / Word Count / Slides / MultiTable / Versions / Review Loop).
     pub(super) fn doc_stage_strip(&self, doc: &Document) -> Option<Element> {
         let is_md = is_markdown(&doc.path);
         let is_csv = super::is_csv(&doc.path);
         let is_mt = super::is_multitable(&doc.path);
         let is_img = matches!(doc.content, super::Content::Picture(_));
-        let is_pdf_or_media = matches!(
-            doc.content,
-            super::Content::Pdf(_) | super::Content::Media(_)
-        );
-        if !is_md
-            && !is_csv
-            && !is_mt
-            && !is_img
-            && !is_pdf_or_media
-            && !is_office(&doc.path)
-            && !is_3d_model(&doc.path)
-        {
+        if !self.has_doc_stage_strip(doc) {
             return None;
         }
         let theme = &self.theme;
@@ -936,47 +937,49 @@ impl Desk {
                 .background(theme.warning.alpha(0.14)),
             );
         }
-        // Version Snapshot & History drawer toggle
-        let ver_count = self.doc_stage.versions.get(&p).map_or(0, Vec::len);
-        let p_snap = p.clone();
-        let p_hist = p.clone();
-        let hist_open = self.doc_stage.history_open.as_deref() == Some(p.as_str());
         items.push(space());
-        items.push(
-            button(
-                theme,
-                self.say("存版本快照", "Snapshot"),
-                Kind::Quiet,
-                on(move |desk| desk.save_doc_version_snapshot(&p_snap)),
-            )
-            .height(22.0),
-        );
-        let hist_lbl = if ver_count > 0 {
-            format!("{} ({ver_count})", self.say("版本历史", "Versions"))
-        } else {
-            self.say("版本历史", "Versions").to_owned()
-        };
-        items.push(
-            button(
-                theme,
-                &hist_lbl,
-                if hist_open {
-                    Kind::Primary
-                } else {
-                    Kind::Quiet
-                },
-                on(move |desk| {
-                    if desk.doc_stage.history_open.as_deref() == Some(p_hist.as_str()) {
-                        desk.doc_stage.history_open = None;
+        // Version Snapshot & History drawer toggle (only for snapshot-capable text/image documents).
+        if is_md || is_csv || is_mt || is_img {
+            let ver_count = self.doc_stage.versions.get(&p).map_or(0, Vec::len);
+            let p_snap = p.clone();
+            let p_hist = p.clone();
+            let hist_open = self.doc_stage.history_open.as_deref() == Some(p.as_str());
+            items.push(
+                button(
+                    theme,
+                    self.say("存版本快照", "Snapshot"),
+                    Kind::Quiet,
+                    on(move |desk| desk.save_doc_version_snapshot(&p_snap)),
+                )
+                .height(22.0),
+            );
+            let hist_lbl = if ver_count > 0 {
+                format!("{} ({ver_count})", self.say("版本历史", "Versions"))
+            } else {
+                self.say("版本历史", "Versions").to_owned()
+            };
+            items.push(
+                button(
+                    theme,
+                    &hist_lbl,
+                    if hist_open {
+                        Kind::Primary
                     } else {
-                        desk.doc_stage.history_open = Some(p_hist.clone());
-                        desk.load_doc_versions(&p_hist);
-                    }
-                }),
-            )
-            .name("doc versions toggle")
-            .height(22.0),
-        );
+                        Kind::Quiet
+                    },
+                    on(move |desk| {
+                        if desk.doc_stage.history_open.as_deref() == Some(p_hist.as_str()) {
+                            desk.doc_stage.history_open = None;
+                        } else {
+                            desk.doc_stage.history_open = Some(p_hist.clone());
+                            desk.load_doc_versions(&p_hist);
+                        }
+                    }),
+                )
+                .name("doc versions toggle")
+                .height(22.0),
+            );
+        }
         // Universal 8-Media Review Drawer toggle
         items.push(self.review_drawer_button(&p));
         Some(

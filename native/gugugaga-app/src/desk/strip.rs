@@ -195,13 +195,6 @@ impl Desk {
                 .hover(theme.accent)
                 .on_click(act)
         };
-        if self.expanded.as_ref().is_some_and(|it| it.0 == tab.id) {
-            let hint = self.say("还原窗格", "Restore the panes");
-            let sign = "arrow.down.right.and.arrow.up.left";
-            let sign = icon(sign, 9.0, theme.muted_foreground);
-            let act = on(Self::toggle_expanded);
-            parts.push(small(sign, format!("restore {title}"), hint, act));
-        }
         let close = if self.is_unsaved(tab) {
             icon("circle.fill", 7.0, theme.foreground)
         } else {

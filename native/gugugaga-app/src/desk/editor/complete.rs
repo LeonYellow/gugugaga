@@ -353,20 +353,7 @@ fn settings_defaults() -> &'static Value {
     })
 }
 
-fn utf16_to_byte(text: &str, u16_pos: usize) -> usize {
-    let mut cur = 0;
-    for (byte, ch) in text.char_indices() {
-        if cur >= u16_pos {
-            return byte;
-        }
-        cur += ch.len_utf16();
-    }
-    text.len()
-}
-
-fn byte_to_utf16(text: &str, byte_pos: usize) -> usize {
-    text[..byte_pos.min(text.len())].encode_utf16().count()
-}
+use gugugaga_core::util::{byte_to_utf16, utf16_to_byte};
 
 pub fn completions_for(
     path: &str,

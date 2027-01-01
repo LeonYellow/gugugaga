@@ -128,7 +128,9 @@ impl Desk {
     }
 
     pub(super) fn refresh_settings_on_focus(&mut self) {
-        if self.mode == Mode::Settings && self.settings_view.page == Page::General {
+        if self.mode == Mode::Settings
+            && matches!(self.settings_view.page, Page::Rights | Page::Notices)
+        {
             self.load_rights();
         }
         self.recount_limits();
@@ -637,12 +639,14 @@ impl Desk {
         controls: Vec<Element>,
     ) -> Element {
         let theme = &self.theme;
+        let title_shown = platform_keys_copy(title);
+        let about_shown = platform_keys_copy(about);
         let mut said = Vec::new();
-        if !title.is_empty() {
-            said.push(words(title, 13.0, theme.foreground).lines(2));
+        if !title_shown.is_empty() {
+            said.push(words(title_shown.as_ref(), 13.0, theme.foreground).lines(2));
         }
-        if !about.is_empty() {
-            said.push(words(about, 12.0, theme.muted_foreground).lines(4));
+        if !about_shown.is_empty() {
+            said.push(words(about_shown.as_ref(), 12.0, theme.muted_foreground).lines(4));
         }
         let lit = self.is_landing(title);
         let shown = row([column(said).gap(3.0).grow(), row(controls).gap(8.0)])
@@ -672,8 +676,7 @@ impl Desk {
                 .name(title)
             }
             Way::Choice(all) => {
-                let choices = all.iter();
-                let choices = choices.map(|it| (it.0, self.say(it.1 .0, it.1 .1)));
+                let choices = all.iter().map(|it| (it.0, self.say(it.1 .0, it.1 .1)));
                 self.choice(
                     title,
                     choices.collect(),
@@ -713,12 +716,14 @@ impl Desk {
         }
         let choose = Rc::new(choose);
         let shown = all.iter().find(|it| it.0 == chosen).map(|it| it.1);
-        let shown = words(shown.unwrap_or(chosen), 12.5, theme.foreground).shrink();
+        let shown_text = platform_keys_copy(shown.unwrap_or(chosen));
+        let shown = words(shown_text.as_ref(), 12.5, theme.foreground).shrink();
         let chosen = chosen.to_owned();
         let items = Rc::new(move || {
             let one = |it: &(&'static str, &'static str)| -> Item {
                 let (id, choose) = (it.0, Rc::clone(&choose));
-                let one = item(it.1, move |desk| choose(desk, id));
+                let label = platform_keys_copy(it.1);
+                let one = item(label.as_ref(), move |desk| choose(desk, id));
                 one.checked(id == chosen).into()
             };
             all.iter().map(one).collect()
@@ -742,7 +747,8 @@ impl Desk {
             } else {
                 theme.muted_foreground
             };
-            row([words(*title, 12.5, color).medium()])
+            let shown = platform_keys_copy(title);
+            row([words(shown.as_ref(), 12.5, color).medium()])
                 .name(format!("{name}: {title}"))
                 .justify(Align::Center)
                 .height(24.0)
@@ -887,9 +893,66 @@ impl Desk {
     }
 }
 
+/// Translates macOS modifier glyphs in static `const SHEETS` copy to Windows labels at render time.
+fn platform_keys_copy(text: &str) -> std::borrow::Cow<'_, str> {
+    if !cfg!(windows)
+        || !text.chars().any(|c| {
+            matches!(
+                c,
+                '\u{2318}' | '\u{21E7}' | '\u{2325}' | '\u{2303}' | '\u{21A9}'
+            )
+        })
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(map_mac_symbols_for_windows(text))
+}
+
+fn map_mac_symbols_for_windows(text: &str) -> String {
+    text.replace("\u{2318}\u{21A9}/Ctrl+Enter", "Ctrl+Enter")
+        .replace("\u{2318}/Ctrl", "Ctrl")
+        .replace("\u{21E7}\u{2318} ", "Ctrl+Shift ")
+        .replace("\u{21E7}\u{2318}", "Ctrl+Shift")
+        .replace("\u{2318}+ ", "Ctrl++ ")
+        .replace("\u{2318}+", "Ctrl+")
+        .replace("\u{2318} ", "Ctrl+")
+        .replace('\u{2318}', "Ctrl+")
+        .replace("\u{21E7} ", "Shift+")
+        .replace('\u{21E7}', "Shift+")
+        .replace("\u{2325}+", "Alt+")
+        .replace("\u{2325} ", "Alt+")
+        .replace('\u{2325}', "Alt+")
+        .replace('\u{2303}', "Ctrl+")
+        .replace('\u{21A9}', "Enter")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_static_setting_shortcuts_for_windows() {
+        assert_eq!(
+            map_mac_symbols_for_windows("选择 \u{2318} Enter 或 \u{21E7} Enter"),
+            "选择 Ctrl+Enter 或 Shift+Enter"
+        );
+        assert_eq!(
+            map_mac_symbols_for_windows("\u{2318}+ 和 \u{2318}- 也能调"),
+            "Ctrl++ 和 Ctrl+- 也能调"
+        );
+        assert_eq!(
+            map_mac_symbols_for_windows("\u{2318}+点击始终直接打开"),
+            "Ctrl+点击始终直接打开"
+        );
+        assert_eq!(
+            map_mac_symbols_for_windows("按住 \u{21E7}\u{2318} 点"),
+            "按住 Ctrl+Shift 点"
+        );
+        assert_eq!(
+            map_mac_symbols_for_windows("按住 \u{2318}/Ctrl 或 \u{2318}\u{21A9}/Ctrl+Enter"),
+            "按住 Ctrl 或 Ctrl+Enter"
+        );
+    }
 
     #[test]
     fn changes_a_part_of_a_setting() {

@@ -78,10 +78,6 @@ pub struct ModelsState {
     pub scanning: HashSet<String>,
     pub verifying: HashSet<String>,
     pub banner: Option<(String, bool)>,
-    /// The always-visible quick scan form used by the reference model page.
-    pub quick_url: String,
-    pub quick_key: String,
-    pub quick_protocol: String,
     pub local_models: Vec<Value>,
     pub local_loading: bool,
 }
@@ -220,13 +216,14 @@ impl Desk {
         self.client.ask(
             "modelProviders:bind",
             vec![json!({ "agent": ag, "providerId": pid })],
-            move |desk, told| {
-                if let Ok(snap) = told {
+            move |desk, told| match told {
+                Ok(snap) => {
                     desk.settings_view.models.apply_snapshot(&snap);
                     if desk.has_models(&ag) {
                         desk.reload_models(&ag);
                     }
                 }
+                Err(err) => desk.complain(err),
             },
         );
     }
@@ -240,64 +237,6 @@ impl Desk {
             base_url: base_url.to_owned(),
             ..ProviderDraft::default()
         });
-    }
-
-    fn set_quick_provider(&mut self, protocol: &str, base_url: &str) {
-        self.settings_view.models.quick_protocol = protocol.to_owned();
-        self.settings_view.models.quick_url = base_url.to_owned();
-        self.settings_view.models.quick_key.clear();
-        self.settings_view.models.banner = None;
-    }
-
-    fn scan_quick_provider(&mut self) {
-        let url = self.settings_view.models.quick_url.trim().to_owned();
-        let key = self.settings_view.models.quick_key.trim().to_owned();
-        let protocol = if self.settings_view.models.quick_protocol.trim().is_empty() {
-            "openai".to_owned()
-        } else {
-            self.settings_view.models.quick_protocol.clone()
-        };
-        if url.is_empty() || key.is_empty() {
-            self.settings_view.models.banner = Some((
-                self.say(
-                    "请先填写接口地址和 API Key",
-                    "Enter the endpoint and API key first",
-                )
-                .to_owned(),
-                true,
-            ));
-            return;
-        }
-        let name = url
-            .split("://")
-            .nth(1)
-            .and_then(|it| it.split('/').next())
-            .filter(|it| !it.is_empty())
-            .unwrap_or("Custom Provider")
-            .to_owned();
-        self.client.ask(
-            "modelProviders:save",
-            vec![json!({
-                "name": name,
-                "protocol": protocol,
-                "baseUrl": url,
-                "apiKey": key,
-                "pinnedModels": []
-            })],
-            |desk, told| match told {
-                Ok(res) => {
-                    desk.settings_view.models.quick_key.clear();
-                    desk.settings_view.models.apply_snapshot(&res["snapshot"]);
-                    if let Some(id) = res["id"].as_str() {
-                        let id = id.to_owned();
-                        desk.scan_provider(&id);
-                    }
-                }
-                Err(error) => {
-                    desk.settings_view.models.banner = Some((error, true));
-                }
-            },
-        );
     }
 
     fn begin_edit_provider(&mut self, provider: &Value) {
@@ -560,37 +499,18 @@ impl Desk {
         let own = &self.settings_view.models;
         let mut parts: Vec<Element> = Vec::new();
 
-        // Top action bar: "已接入 N" on left, "+ 添加接口" on right.
+        // Top action bar: "已接入 N" on left, "+ 添加接口" on right, plus preset quick-fill chips.
         let add_btn = button(
             theme,
             self.say("+ 添加接口", "+ Add Provider"),
             Kind::Primary,
             on(|desk| desk.begin_new_provider("", "openai", "")),
         );
-
-        let mut quick_url = typed(
-            theme,
-            &own.quick_url,
-            self.say("https://api.example.com/v1", "https://api.example.com/v1"),
-        );
-        quick_url.changed = Some(hears(|desk: &mut Self, next: String| {
-            desk.settings_view.models.quick_url = next;
-        }));
-        let mut quick_key = typed(theme, &own.quick_key, self.say("sk-…", "sk-…"));
-        quick_key.secret = true;
-        quick_key.changed = Some(hears(|desk: &mut Self, next: String| {
-            desk.settings_view.models.quick_key = next;
-        }));
-        let scan = button(
-            theme,
-            self.say("扫描", "Scan"),
-            Kind::Primary,
-            on(Self::scan_quick_provider),
-        );
         let preset_chips: Vec<Element> = PRESETS
             .iter()
             .map(|(zh, en, protocol, url)| {
                 let title = self.say(zh, en).to_owned();
+                let preset_name = title.clone();
                 let protocol = (*protocol).to_owned();
                 let url = (*url).to_owned();
                 row([words(title.clone(), 11.5, theme.foreground).medium()])
@@ -601,38 +521,26 @@ impl Desk {
                     .background(theme.muted.alpha(0.7))
                     .border(theme.border)
                     .hover(theme.accent)
-                    .on_click(on(move |desk| desk.set_quick_provider(&protocol, &url)))
+                    .on_click(on(move |desk| {
+                        desk.begin_new_provider(&preset_name, &protocol, &url);
+                    }))
             })
             .collect();
+        let count_title = if self.chinese {
+            format!("已接入接口  {}", own.providers.len())
+        } else {
+            format!("Connected Providers  {}", own.providers.len())
+        };
         parts.push(
             column([
-                words(
-                    self.say("模型供应商", "Model Provider"),
-                    13.5,
-                    theme.foreground,
-                )
-                .semibold(),
-                words(
-                    self.say(
-                        "填地址和 API key，扫描出能用的模型",
-                        "Enter an endpoint and API key to discover available models",
-                    ),
-                    11.5,
-                    theme.muted_foreground,
-                ),
                 row([
-                    boxed(theme, field(quick_url).name("quick provider url")).grow(),
-                    boxed(theme, field(quick_key).name("quick provider api key")).grow(),
-                    scan,
+                    words(count_title, 13.5, theme.foreground).semibold().grow(),
+                    add_btn,
                 ])
                 .gap(8.0),
                 row(preset_chips).gap(6.0).wrap(),
             ])
-            .gap(8.0)
-            .pad(14.0, 16.0, 14.0, 16.0)
-            .radius(12.0)
-            .border(theme.border)
-            .background(theme.card),
+            .gap(8.0),
         );
 
         let local_title = self.say("本机模型", "Local Models");
@@ -712,18 +620,6 @@ impl Desk {
             .border(theme.border)
             .background(theme.card),
         );
-        let count_title = if self.chinese {
-            format!("已接入  {}", own.providers.len())
-        } else {
-            format!("Connected  {}", own.providers.len())
-        };
-        parts.push(
-            row([
-                words(count_title, 13.0, theme.foreground).semibold().grow(),
-                add_btn,
-            ])
-            .gap(8.0),
-        );
 
         if let Some((ref msg, is_err)) = own.banner {
             let color = if is_err {
@@ -797,61 +693,6 @@ impl Desk {
             } else {
                 parts.push(self.provider_card(provider));
             }
-        }
-
-        // Agent-facing model list below the provider cards: the unified catalogue that shows every
-        // fast way to see which pinned models are actually available without reopening a provider.
-        let mut your_models = Vec::new();
-        for provider in &own.providers {
-            let provider_name = provider["name"].as_str().unwrap_or_default().to_owned();
-            let snapshot = provider.clone();
-            for model in provider["pinnedModels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                let model_id = model.to_owned();
-                let model_title = model_id.clone();
-                let provider_title = provider_name.clone();
-                let edit = snapshot.clone();
-                your_models.push(
-                    row([
-                        words(model_title, 12.5, theme.foreground).medium(),
-                        words(self.say("经由", "via"), 11.0, theme.muted_foreground),
-                        words(provider_title, 11.5, theme.info).shrink(),
-                    ])
-                    .name(format!("model {model_id}"))
-                    .gap(6.0)
-                    .height(30.0)
-                    .pad_x(10.0)
-                    .radius(7.0)
-                    .border(theme.border)
-                    .hover(theme.accent)
-                    .on_click(on(move |desk| desk.begin_edit_provider(&edit))),
-                );
-            }
-        }
-        if !your_models.is_empty() {
-            parts.push(
-                column([
-                    words(self.say("你的模型", "Your Models"), 13.5, theme.foreground).semibold(),
-                    words(
-                        self.say(
-                            "从已接入的接口固定的模型，点击可回到接口编辑。",
-                            "Pinned models from connected providers. Click one to edit its provider.",
-                        ),
-                        11.5,
-                        theme.muted_foreground,
-                    ),
-                    row(your_models).gap(6.0).wrap(),
-                ])
-                .gap(7.0)
-                .pad(14.0, 16.0, 14.0, 16.0)
-                .radius(12.0)
-                .border(theme.border)
-                .background(theme.card),
-            );
         }
 
         // Importing an existing provider setup is a real path in the reference UI. Keep the

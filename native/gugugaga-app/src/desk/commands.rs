@@ -25,6 +25,8 @@ pub enum Needs {
     Tab,
     /// A pane with a terminal.
     Pane,
+    /// A terminal pane OR a native chat tab.
+    PaneOrChat,
     Panes,
     /// A pane whose agent said what conversation it is in.
     AgentPane,
@@ -85,7 +87,7 @@ const fn command(
 pub const COMMANDS: &[Command] = &[
     command("chat.new", "square.and.pencil", ("新聊天", "New Chat"),
         &["Mod+N"], Needs::Nothing, Desk::new_global_chat),
-    command("tab.newSession", "square.and.pencil", ("在当前工作区新建会话", "New Session in Workspace"),
+    command("tab.newSession", "square.and.pencil", ("在当前工作区新建聊天", "New Chat in Workspace"),
         &["Mod+Alt+N"], Needs::Workspace, Desk::new_workspace_session_here),
     command("workspace.create", "plus.square", ("新建工作区…", "New Workspace…"),
         &["Mod+Shift+N"], Needs::Nothing, Desk::new_workspace_here),
@@ -201,7 +203,7 @@ pub const COMMANDS: &[Command] = &[
         &["Mod+Alt+C"], Needs::Writing, Desk::copy_with_place),
     command("editor.toggleComment", "number", ("注释或取消注释", "Toggle Comment"),
         &["Mod+Slash"], Needs::Document, Desk::toggle_comment),
-    command("editor.toggleWordWrap", "arrow.turn.down.left", ("自动换行", "Wrap Lines"),
+    command("editor.toggleWordWrap", "arrow.turn.down.left", ("切换自动换行", "Toggle Word Wrap"),
         &["Alt+Z"], Needs::Document, Desk::toggle_wrapping),
     command("editor.selectNextOccurrence", "selection.pin.in.out", ("选择下一个相同词", "Add Selection to Next Find Match"),
         &["Mod+D"], Needs::Writing, Desk::select_next_occurrence),
@@ -235,10 +237,8 @@ pub const COMMANDS: &[Command] = &[
         &["Mod+Alt+Shift+C"], Needs::Files, |desk| desk.copy_paths(true)),
     command("fileExplorer.toggleDotfiles", "eye", ("显示或隐藏点文件", "Show or Hide Dotfiles"),
         &["Mod+Shift+Period"], Needs::Home, Desk::toggle_dotfiles),
-    command("terminal.search", "magnifyingglass", ("在终端中查找…", "Find in Terminal…"),
-        &["Mod+F"], Needs::Pane, Desk::open_find),
-    command("chat.find", "magnifyingglass", ("在聊天中查找…", "Find in Chat…"),
-        &["Mod+F"], Needs::Chat, Desk::open_find),
+    command("terminal.search", "magnifyingglass", ("在终端或聊天中查找…", "Find in Terminal or Chat…"),
+        &["Mod+F"], Needs::PaneOrChat, Desk::open_find),
     command("chat.sayings", "text.bubble", ("跳到说过的话…", "Go to a Message…"),
         &[], Needs::Chat, Desk::open_sayings),
     command("terminal.toggleNativeChat", "bubble.left.and.text.bubble.right",
@@ -352,15 +352,61 @@ pub struct Keymap {
     shown: HashMap<&'static str, Chord>,
 }
 
+/// Legacy command IDs previously written into user `keybindings.json`.
+pub fn legacy_alias(id: &str) -> Option<&'static str> {
+    match id {
+        "view.issues" => Some("view.tasks"),
+        "terminal.search" => Some("chat.find"),
+        "browser.hardReload" => Some("browser.reloadIgnoringCache"),
+        "browser.back" => Some("browser.goBack"),
+        "browser.forward" => Some("browser.goForward"),
+        "zoom.in" => Some("browser.zoomIn"),
+        "zoom.out" => Some("browser.zoomOut"),
+        "zoom.reset" => Some("browser.zoomReset"),
+        _ => None,
+    }
+}
+
+/// Platform-aware default shortcuts, avoiding Windows `Ctrl` collisions where macOS separates
+/// `⌘` (`Mod`) from `⌃` (`Ctrl`).
+pub fn default_keys_for_platform(command: &Command, windows: bool) -> &'static [&'static str] {
+    if !windows {
+        return command.keys;
+    }
+    match command.id {
+        "editor.goToLine" => &["Mod+G"],
+        "editor.selectAllOccurrences" => &["Mod+Alt+G"],
+        "editor.navigateBack" => &["Alt+ArrowLeft"],
+        "editor.navigateForward" => &["Alt+ArrowRight"],
+        "tab.selectByIndex" => &["Alt+1"],
+        _ => command.keys,
+    }
+}
+
+pub fn default_keys(command: &Command) -> &'static [&'static str] {
+    default_keys_for_platform(command, cfg!(windows))
+}
+
 impl Keymap {
     /// `own` is what the user changed: the shortcuts of an action, none for one that has no more.
     pub fn new(own: &Value) -> Self {
+        Self::new_for_platform(own, cfg!(windows))
+    }
+
+    pub fn new_for_platform(own: &Value, windows: bool) -> Self {
         let mut map = Self::default();
-        let chosen = |command: &Command| own[command.id].as_array();
-        let read =
-            |keys: Vec<&str>| -> Vec<Chord> { keys.into_iter().filter_map(Chord::read).collect() };
+        let chosen = |command: &Command| {
+            let old = || legacy_alias(command.id).and_then(|old| own[old].as_array());
+            own[command.id].as_array().or_else(old)
+        };
+        let read = |keys: Vec<&str>| -> Vec<Chord> {
+            keys.into_iter()
+                .filter_map(Chord::read)
+                .map(|c| c.normalize_for_platform(windows))
+                .collect()
+        };
         let all = COMMANDS.iter().map(|command| {
-            let usual = read(command.keys.to_vec());
+            let usual = read(default_keys_for_platform(command, windows).to_vec());
             let own = chosen(command).map(|it| it.iter().filter_map(Value::as_str).collect());
             let all = own.map_or_else(|| usual.clone(), read);
             if let Some(first) = all.first() {
@@ -423,6 +469,9 @@ impl Desk {
             Needs::Home => self.effective_home().is_some(),
             Needs::Tab => pane().is_some(),
             Needs::Pane => pane().is_some_and(|it| it.1.is_some()),
+            Needs::PaneOrChat => {
+                pane().is_some_and(|it| it.1.is_some()) || self.current_chat().is_some()
+            }
             Needs::AgentPane => self.can_read_pane(),
             Needs::Panes => self.current_tab().is_some_and(|it| it.panes.len() > 1),
             Needs::Chat => self.current_chat().is_some(),
@@ -549,6 +598,9 @@ impl Desk {
         if returns && tell_field(&self.window, sent) {
             return true;
         }
+        if self.take_find_key(chord) {
+            return true;
+        }
         let known = self.keymap.commands.get(chord).cloned();
         // Without Command it may be meant for the program in the terminal.
         let terminal_first = self.settings["terminalShortcutPolicy"] == "terminal-first";
@@ -557,7 +609,7 @@ impl Desk {
         }
         let found = known.into_iter().flatten().find(|it| self.can(it));
         let Some(found) = found else {
-            return self.take_find_key(chord);
+            return false;
         };
         // What lies over the page keeps its keys to itself, but the palette closes as it opened, and
         // the tabs it lists have the keys of workspaces.
@@ -659,11 +711,10 @@ impl Desk {
                 role("hideOthers", "隐藏其他", "Hide Others"),
                 role("unhide", "全部显示", "Show All"),
                 line(),
-                item("quit", "退出 咕咕嘎嘎", "Quit GuguGaga", "Cmd+Q"),
+                item("quit", "退出 咕咕嘎嘎", "Quit GuguGaga", "CmdOrCtrl+Q"),
             ] },
             menu("文件", "File", vec![
                 own("chat.new"),
-                own("tab.newSession"),
                 own("workspace.create"),
                 own("tab.newTerminal"),
                 own("tab.newAgent"),
@@ -676,23 +727,24 @@ impl Desk {
                 own("editor.save"),
                 own("editor.saveAll"),
                 line(),
-                own("terminal.closePane"),
-                own("tab.close"),
+                own(if self.can_be(Needs::Pane) {
+                    "terminal.closePane"
+                } else {
+                    "tab.close"
+                }),
                 own("tab.reopenClosed"),
             ]),
             menu("编辑", "Edit", vec![
-                item("edit undo", "撤销", "Undo", "Cmd+Z"),
-                item("edit redo", "重做", "Redo", "Shift+Cmd+Z"),
+                item("edit undo", "撤销", "Undo", "CmdOrCtrl+Z"),
+                item("edit redo", "重做", "Redo", "Shift+CmdOrCtrl+Z"),
                 line(),
-                item("edit cut", "剪切", "Cut", "Cmd+X"),
-                item("edit copy", "复制", "Copy", "Cmd+C"),
-                item("edit paste", "粘贴", "Paste", "Cmd+V"),
-                item("edit selectAll", "全选", "Select All", "Cmd+A"),
+                item("edit cut", "剪切", "Cut", "CmdOrCtrl+X"),
+                item("edit copy", "复制", "Copy", "CmdOrCtrl+C"),
+                item("edit paste", "粘贴", "Paste", "CmdOrCtrl+V"),
+                item("edit selectAll", "全选", "Select All", "CmdOrCtrl+A"),
                 own("chat.quoteSelection"),
                 line(),
-                own(if self.current_chat().is_some() {
-                    "chat.find"
-                } else if self.can_seek() {
+                own(if self.can_seek() {
                     "editor.find"
                 } else {
                     "terminal.search"
@@ -798,7 +850,7 @@ mod tests {
         );
         // What is looked through depends on what is in front.
         let find = &map.commands[&Chord::read("Mod+F").unwrap()];
-        assert_eq!(find.len(), 4);
+        assert_eq!(find.len(), 3);
         let ninth = Chord::read("Mod+9").unwrap();
         assert_eq!(map.commands[&ninth][0].id, "workspace.selectByIndex");
     }
@@ -852,5 +904,41 @@ mod tests {
                 "Ctrl+W"
             }
         );
+    }
+
+    #[test]
+    fn windows_keymap_avoids_ctrl_collisions() {
+        let map = Keymap::new_for_platform(&Value::Null, true);
+        let chord = |s: &str| Chord::read(s).unwrap().normalize_for_platform(true);
+        // Ctrl+1 selects workspace; Alt+1 selects tab — zero collision.
+        assert_eq!(map.commands[&chord("Mod+1")].len(), 1);
+        assert_eq!(
+            map.commands[&chord("Mod+1")][0].id,
+            "workspace.selectByIndex"
+        );
+        assert_eq!(map.commands[&chord("Alt+1")].len(), 1);
+        assert_eq!(map.commands[&chord("Alt+1")][0].id, "tab.selectByIndex");
+        // Ctrl+G goes to line; Ctrl+Alt+G selects all occurrences — zero collision.
+        assert_eq!(map.commands[&chord("Mod+G")].len(), 1);
+        assert_eq!(map.commands[&chord("Mod+G")][0].id, "editor.goToLine");
+        assert_eq!(map.commands[&chord("Mod+Alt+G")].len(), 1);
+        assert_eq!(
+            map.commands[&chord("Mod+Alt+G")][0].id,
+            "editor.selectAllOccurrences"
+        );
+        // Ctrl+- only zooms; Alt+Left/Right navigates editor — zero collision.
+        assert!(!map.commands[&chord("Mod+Minus")]
+            .iter()
+            .any(|c| c.id == "editor.navigateBack"));
+        assert_eq!(
+            map.commands[&chord("Alt+ArrowLeft")][0].id,
+            "editor.navigateBack"
+        );
+        assert_eq!(
+            map.commands[&chord("Alt+ArrowRight")][0].id,
+            "editor.navigateForward"
+        );
+        // Ctrl+Tab normalizes onto Mod+Tab so Windows `surface.ts` Ctrl+Tab matches Keymap.
+        assert_eq!(map.commands[&chord("Mod+Tab")][0].id, RECENT);
     }
 }

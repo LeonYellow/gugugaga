@@ -318,15 +318,8 @@ fn write_copy(own: &[Value], served: &[Value], copy: &Path) -> Vec<String> {
 }
 
 fn settings_file() -> PathBuf {
-    let environment = programs::environment();
-    let set = |name: &str| environment.get(name).filter(|it| !it.is_empty());
-    let home = set("CODEX_HOME").map(PathBuf::from).or_else(|| {
-        set("HOME")
-            .or_else(|| set("USERPROFILE"))
-            .map(|h| Path::new(h).join(".codex"))
-    });
-    home.unwrap_or_else(|| crate::platform::home_dir().join(".codex"))
-        .join("config.toml")
+    let home = crate::platform::home_dir();
+    super::super::installed::codex_home(&home, None).join("config.toml")
 }
 
 fn known() -> Option<Basis> {

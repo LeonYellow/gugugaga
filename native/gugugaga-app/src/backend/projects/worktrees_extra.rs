@@ -4,8 +4,6 @@
 use serde_json::{json, Value};
 use std::path::Path;
 
-use super::super::layout::Place;
-use super::super::programs::git;
 use super::super::{new_id, now, Answer, Backend};
 use super::worktrees::checkouts;
 use super::{root, Projects};
@@ -221,30 +219,6 @@ pub fn sleep_workspaces(backend: &Backend, request: &Value) -> Vec<Value> {
     outcomes
 }
 
-pub fn resume_slept_pane(backend: &Backend, pane: &Value) -> bool {
-    let wt_id = pane["worktreeId"].as_str().unwrap_or_default();
-    let tab_id = pane["tabId"].as_str().unwrap_or_default();
-    let leaf_id = pane["leafId"].as_str().unwrap_or_default();
-    let place = Place {
-        workspace: wt_id.to_owned(),
-        tab: tab_id.to_owned(),
-        leaf: leaf_id.to_owned(),
-    };
-    let Some(leaf) = backend.layout.leaf(&place) else {
-        return false;
-    };
-    if leaf.pty.is_some() {
-        return true;
-    }
-    backend
-        .terminals
-        .create(
-            backend,
-            &json!({ "worktree": wt_id, "tabId": tab_id, "leafId": leaf_id }),
-        )
-        .is_ok()
-}
-
 // ---- Sparse presets ----
 
 pub fn list_sparse_presets(projects: &Projects, repo_id: &str) -> Vec<Value> {
@@ -357,64 +331,4 @@ pub fn preview_nested_removal(projects: &Projects, worktree_id: &str) -> Answer 
         })
         .collect();
     Ok(Value::Array(nested))
-}
-
-pub fn resolve_review_base(projects: &Projects, args: &Value, is_mr: bool) -> Answer {
-    let repo = projects.repo(args["repoId"].as_str().unwrap_or_default())?;
-    if repo["kind"] == "folder" {
-        return Ok(json!({ "error": "Folder projects do not support pull requests." }));
-    }
-    let folder = root(&repo);
-    let remote = git(&folder, ["remote"])
-        .ok()
-        .and_then(|r| {
-            r.lines()
-                .find(|l| *l == "origin")
-                .or_else(|| r.lines().next())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "origin".into());
-    let head_ref = if is_mr {
-        args["sourceBranch"].as_str()
-    } else {
-        args["headRefName"].as_str()
-    };
-    let base_ref = if is_mr {
-        args["targetBranch"].as_str()
-    } else {
-        args["baseRefName"].as_str()
-    };
-    if let Some(branch) = head_ref.filter(|s| !s.is_empty()) {
-        if args["isCrossRepository"] != true {
-            let spec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-            if git(&folder, ["fetch", "--no-tags", "--", &remote, &spec]).is_ok() {
-                let mut out = json!({ "baseBranch": format!("{remote}/{branch}") });
-                if let Some(b) = base_ref.filter(|s| !s.is_empty()) {
-                    out["compareBaseRef"] = json!(format!("{remote}/{b}"));
-                }
-                return Ok(out);
-            }
-        }
-    }
-    let number = if is_mr {
-        args["mrIid"].as_u64()
-    } else {
-        args["prNumber"].as_u64()
-    }
-    .unwrap_or(0);
-    let remote_ref = if is_mr {
-        format!("refs/merge-requests/{number}/head")
-    } else {
-        format!("refs/pull/{number}/head")
-    };
-    if number > 0 && git(&folder, ["fetch", "--no-tags", "--", &remote, &remote_ref]).is_ok() {
-        if let Ok(oid) = git(&folder, ["rev-parse", "FETCH_HEAD"]) {
-            let mut out = json!({ "baseBranch": oid });
-            if let Some(b) = base_ref.filter(|s| !s.is_empty()) {
-                out["compareBaseRef"] = json!(format!("{remote}/{b}"));
-            }
-            return Ok(out);
-        }
-    }
-    Ok(json!({ "error": "Could not fetch review branch from remote." }))
 }

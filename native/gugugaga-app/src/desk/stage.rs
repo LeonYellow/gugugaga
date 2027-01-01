@@ -247,14 +247,6 @@ pub fn starter_templates(chinese: bool) -> Vec<(&'static str, &'static str, &'st
 }
 
 impl Desk {
-    pub(super) fn toggle_layout_mode(&mut self) {
-        self.stage.layout = match self.stage.layout {
-            LayoutMode::Classic => LayoutMode::Glide,
-            LayoutMode::Glide => LayoutMode::Classic,
-        };
-        self.remember();
-    }
-
     pub(super) fn toggle_turn_island(&mut self) {
         self.stage.island_open = !self.stage.island_open;
     }
@@ -463,12 +455,12 @@ impl Desk {
 
     /// Renders enabled customizable dock tool icon buttons for the tab strip / titlebar:
     /// side-panel shortcuts (`Changes`, `Files`, `Deliverables`) appear only when the right sidebar
-    /// is hidden or in Glide mode to avoid duplicating the right sidebar's own tab bar.
+    /// is hidden to avoid duplicating the right sidebar's own tab bar.
     pub(super) fn dock_tools_buttons(&self, group: &str) -> Vec<Element> {
         let theme = &self.theme;
         let dock = &self.stage.dock;
         let mut btns = Vec::new();
-        let show_side_shortcuts = !self.side_is_open() || self.stage.layout == LayoutMode::Glide;
+        let show_side_shortcuts = !self.side_is_open();
         let changes_n = self
             .effective_home()
             .map(|h| self.changes_count(&h))
@@ -1060,17 +1052,6 @@ impl Desk {
                     words(self.say("我的回合", "My Turns"), 12.0, theme.foreground)
                         .semibold()
                         .grow(),
-                    button(
-                        theme,
-                        if self.stage.layout == LayoutMode::Glide {
-                            self.say("切回经典模式", "Switch to Classic")
-                        } else {
-                            self.say("体验灵动模式", "Try Glide Mode")
-                        },
-                        Kind::Quiet,
-                        on(Self::toggle_layout_mode),
-                    )
-                    .height(20.0),
                     symbol(
                         theme,
                         "eye.slash",

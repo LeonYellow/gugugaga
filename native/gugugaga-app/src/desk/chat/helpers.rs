@@ -1,6 +1,7 @@
 //! The helpers an agent called: what each one is there for, how far it is, and what it does.
 
 use serde_json::Value;
+use std::collections::HashSet;
 
 use super::journal::{Body, Item, Role, State, Tool};
 use super::tools::{self, Kind};
@@ -34,6 +35,10 @@ pub struct Helper {
     pub ended: u64,
     /// It was called by another helper, and that one perhaps too.
     pub depth: usize,
+    /// Turn item ID that spawned or last ran this helper, if known.
+    pub turn: Option<String>,
+    /// Latest journal index where this helper was called or produced an item.
+    pub last_at: usize,
 }
 
 /// Whether a tool calls a helper.
@@ -95,6 +100,8 @@ impl Helper {
             started,
             ended: time("endedAt").unwrap_or(started),
             depth: 0,
+            turn: item.turn.clone(),
+            last_at: at,
         }
     }
 
@@ -131,7 +138,14 @@ pub fn helpers(items: &[Item], root: &str, chinese: bool) -> Vec<Helper> {
                 helper.depth = by.map_or(0, |it| it.depth + 1);
                 // One that is called upon again stays one.
                 match all.iter_mut().find(|it| it.id == helper.id) {
-                    Some(known) => (known.way, known.ended) = (helper.way, helper.ended),
+                    Some(known) => {
+                        known.way = helper.way;
+                        known.ended = helper.ended;
+                        known.last_at = known.last_at.max(at);
+                        if helper.turn.is_some() {
+                            known.turn = helper.turn;
+                        }
+                    }
                     None => all.push(helper),
                 }
             }
@@ -151,10 +165,16 @@ pub fn helpers(items: &[Item], root: &str, chinese: bool) -> Vec<Helper> {
                 started: item.at,
                 ended: item.at,
                 depth: 0,
+                turn: item.turn.clone(),
+                last_at: at,
             });
             all.len() - 1
         });
         all[known].did(item, root, chinese);
+        all[known].last_at = all[known].last_at.max(at);
+        if all[known].turn.is_none() && item.turn.is_some() {
+            all[known].turn = item.turn.clone();
+        }
     }
     for helper in &mut all {
         let tool = helper.call.and_then(|at| match &items[at].body {
@@ -175,6 +195,57 @@ pub fn helpers(items: &[Item], root: &str, chinese: bool) -> Vec<Helper> {
         }
     }
     all
+}
+
+/// Returns the subagent fleet relevant to the live composer dock:
+/// - While any helper is running (`Way::Works`), includes all running helpers plus siblings from
+///   the same turn / current turn so live counts stay accurate without mixing earlier turns.
+/// - Once all helpers have finished, includes only helpers from the latest turn and hides as soon
+///   as the user sends a new non-steered message or a newer turn starts.
+pub fn active_fleet<'a>(items: &[Item], all: &'a [Helper]) -> Vec<&'a Helper> {
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let last_user_at = items.iter().rposition(|it| {
+        it.helper.is_none()
+            && !it.steered
+            && matches!(
+                it.body,
+                Body::Said {
+                    role: Role::User,
+                    ..
+                }
+            )
+    });
+    let latest_turn = items
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, it)| matches!(it.body, Body::Turn(_)).then_some((at, it.id.as_str())));
+    let in_latest_turn = |h: &Helper| {
+        let after_user = last_user_at.is_none_or(|u| h.last_at > u);
+        let matches_turn = latest_turn.is_none_or(|(t_at, tid)| match h.turn.as_deref() {
+            Some(ht) => ht == tid,
+            None => h.last_at > t_at,
+        });
+        after_user && matches_turn
+    };
+    let running_turns: HashSet<&str> = all
+        .iter()
+        .filter(|h| h.way == Way::Works)
+        .filter_map(|h| h.turn.as_deref())
+        .collect();
+    if all.iter().any(|h| h.way == Way::Works) {
+        all.iter()
+            .filter(|h| {
+                h.way == Way::Works
+                    || h.turn.as_deref().is_some_and(|t| running_turns.contains(t))
+                    || in_latest_turn(h)
+            })
+            .collect()
+    } else {
+        all.iter().filter(|h| in_latest_turn(h)).collect()
+    }
 }
 
 #[cfg(test)]
@@ -258,5 +329,85 @@ mod tests {
         let named = of(json!({ "id": "11e3722a", "state": "running" }));
         assert_eq!(named.id, "11e3722a");
         assert!(named.is(&nameless) && named.is(&named.id) && !named.is("other"));
+    }
+
+    #[test]
+    fn active_fleet_scopes_to_current_turn_and_hides_once_user_moves_on() {
+        let user = |id: &str, steered: bool| -> Item {
+            let mut v = json!({
+                "itemId": id, "observedAt": 5,
+                "body": { "kind": "message", "role": "user", "blocks": [{ "type": "text", "text": "hi" }] }
+            });
+            if steered {
+                v["body"]["via"] = json!("steer");
+            }
+            Item::read(&v).unwrap()
+        };
+        let turn = |id: &str, state: &str| -> Item {
+            Item::read(&json!({
+                "itemId": id, "observedAt": 5,
+                "body": { "kind": "turn", "turnId": id, "state": state }
+            }))
+            .unwrap()
+        };
+        let helper_in = |id: &str, t: &str, title: &str, state: &str| -> Item {
+            Item::read(&json!({
+                "itemId": id, "observedAt": 5,
+                "turnScope": { "kind": "turn", "turnItemId": t },
+                "body": {
+                    "kind": "tool-call", "name": "Agent", "state": "completed",
+                    "helper": { "id": id, "state": state },
+                    "input": { "description": title }
+                }
+            }))
+            .unwrap()
+        };
+
+        // Turn 1 runs 2 helpers and completes: fleet is shown right after Turn 1 finishes.
+        let mut items = vec![
+            user("u1", false),
+            turn("turn:1", "completed"),
+            helper_in("h1", "turn:1", "A", "completed"),
+            helper_in("h2", "turn:1", "B", "completed"),
+        ];
+        let all = helpers(&items, "/", false);
+        let fleet: Vec<&str> = active_fleet(&items, &all)
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(fleet, ["h1", "h2"]);
+
+        // Mid-turn steer does not dismiss the current turn's fleet.
+        items.push(user("u1-steer", true));
+        let all = helpers(&items, "/", false);
+        assert_eq!(active_fleet(&items, &all).len(), 2);
+
+        // User sends a fresh Turn 2 message -> Turn 1's finished fleet vanishes immediately.
+        items.push(user("u2", false));
+        items.push(turn("turn:2", "completed"));
+        let all = helpers(&items, "/", false);
+        assert!(active_fleet(&items, &all).is_empty());
+
+        // Turn 3 spawns 2 new helpers (1 done, 1 running) -> only Turn 3 appears (not Turn 1).
+        items.push(user("u3", false));
+        items.push(turn("turn:3", "running"));
+        items.push(helper_in("h3", "turn:3", "C", "completed"));
+        items.push(helper_in("h4", "turn:3", "D", "running"));
+        let all = helpers(&items, "/", false);
+        let fleet: Vec<&str> = active_fleet(&items, &all)
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(fleet, ["h3", "h4"]);
+
+        // Even if the user sends a message while h4 is still running in the background, h3 & h4
+        // (same running turn) stay visible until h4 completes.
+        items.push(user("u4", false));
+        let all = helpers(&items, "/", false);
+        let fleet: Vec<&str> = active_fleet(&items, &all)
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(fleet, ["h3", "h4"]);
     }
 }

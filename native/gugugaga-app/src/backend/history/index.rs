@@ -186,8 +186,7 @@ impl Index {
 
     pub fn codex_roots(&self) -> Vec<(PathBuf, Option<String>)> {
         let mut roots = Vec::new();
-        if let Some(custom) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
-            let home = PathBuf::from(&custom);
+        if let Some(home) = crate::backend::installed::custom_codex_home(&self.home, None) {
             let sess = home.join("sessions");
             if sess.is_dir() {
                 roots.push((sess, Some(home.to_string_lossy().into_owned())));
@@ -231,8 +230,7 @@ impl Index {
     fn codex_archived_candidates(&self) -> Vec<Candidate> {
         let mut out = Vec::new();
         let mut homes: Vec<(PathBuf, Option<String>)> = Vec::new();
-        if let Some(custom) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
-            let h = PathBuf::from(custom);
+        if let Some(h) = crate::backend::installed::custom_codex_home(&self.home, None) {
             let arch = h.join("archived_sessions");
             if arch.is_dir() {
                 homes.push((arch, Some(h.to_string_lossy().into_owned())));
@@ -417,8 +415,8 @@ impl Index {
     pub fn load_codex_index_titles(&self) -> HashMap<String, String> {
         let mut merged = HashMap::new();
         let mut paths = vec![self.home.join(".codex/session_index.jsonl")];
-        if let Some(custom) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(custom).join("session_index.jsonl");
+        if let Some(custom) = crate::backend::installed::custom_codex_home(&self.home, None) {
+            let p = custom.join("session_index.jsonl");
             if !paths.contains(&p) {
                 paths.push(p);
             }

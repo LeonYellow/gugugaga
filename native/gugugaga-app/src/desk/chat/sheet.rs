@@ -6,7 +6,7 @@ use gugugaga_kit::menu::Item;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::helpers::{helpers, Helper, Way};
+use super::helpers::{active_fleet, helpers, Helper, Way};
 use super::page::{duration, way_sign, TEXT};
 use super::{rows, Chat, WIDEST};
 use crate::backend::now;
@@ -60,21 +60,53 @@ impl Desk {
         }
     }
 
+    fn dismiss_fleet(&mut self, chat: &str, sig: &str) {
+        if let Some(chat) = self.chats.get_mut(chat) {
+            chat.dismissed_fleet = Some(sig.to_owned());
+        }
+    }
+
     /// Subagent Fleet summary strip (`子代理 done/total` + active helper quick-inspect).
+    /// Scoped to the active/current turn so completed fleets from earlier turns never linger.
     pub(super) fn helpers_line(&self, chat: &Chat, all: &[Helper]) -> Option<Element> {
-        if all.is_empty() {
+        let fleet = {
+            let book = chat.book.borrow();
+            active_fleet(&book.journal.items, all)
+        };
+        if fleet.is_empty() {
             return None;
         }
         let theme = &self.theme;
-        let working: Vec<&Helper> = all.iter().filter(|it| it.way == Way::Works).collect();
-        let done_cnt = all.iter().filter(|it| it.way == Way::Done).count();
-        let failed_cnt = all.iter().filter(|it| it.way == Way::Failed).count();
-        let total = all.len();
-        // When no helper is actively running, only show the fleet strip if 2+ helpers ran.
-        if working.is_empty() && total < 2 {
+        let working: Vec<&Helper> = fleet
+            .iter()
+            .copied()
+            .filter(|it| it.way == Way::Works)
+            .collect();
+        let done_cnt = fleet.iter().filter(|it| it.way == Way::Done).count();
+        let failed_cnt = fleet.iter().filter(|it| it.way == Way::Failed).count();
+        let total = fleet.len();
+        // When no helper is actively running, only show the current turn's fleet strip if 2+ ran
+        // or at least one failed, and hide once the user explicitly dismisses it.
+        if working.is_empty() && total < 2 && failed_cnt == 0 {
             return None;
         }
-        let focus = working.first().copied().or_else(|| all.last())?;
+        let sig: String = fleet
+            .iter()
+            .map(|h| {
+                let st = match h.way {
+                    Way::Works => 'w',
+                    Way::Done => 'd',
+                    Way::Failed => 'f',
+                    Way::Stopped => 's',
+                };
+                format!("{}:{st}:{}", h.id, h.last_at)
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        if working.is_empty() && chat.dismissed_fleet.as_deref() == Some(sig.as_str()) {
+            return None;
+        }
+        let focus = working.first().copied().or_else(|| fleet.last().copied())?;
         let fleet_lbl = if !working.is_empty() {
             if self.chinese {
                 format!(
@@ -98,6 +130,11 @@ impl Desk {
         } else {
             format!("Subagent Fleet · {done_cnt}/{total} completed")
         };
+        let detail = if !working.is_empty() && !focus.news.is_empty() {
+            format!("{} · {}", focus.title, focus.news)
+        } else {
+            focus.title.clone()
+        };
         let (own, id) = (chat.id.clone(), focus.id.clone());
         let lead = if !working.is_empty() {
             spinner(12.0)
@@ -106,21 +143,39 @@ impl Desk {
         } else {
             icon("checkmark.circle.fill", 12.0, theme.success)
         };
-        let line = row([
+        let look = on(move |desk: &mut Self| desk.look_at_helper(&own, &id));
+        let main = row([
             lead,
             words(fleet_lbl, 12.0, theme.foreground).medium(),
-            words(&focus.title, 12.0, theme.muted_foreground)
-                .shrink()
-                .grow(),
+            words(detail, 12.0, theme.muted_foreground).shrink().grow(),
             icon("chevron.up", 10.0, theme.muted_foreground),
-        ]);
-        let look = on(move |desk: &mut Self| desk.look_at_helper(&own, &id));
+        ])
+        .gap(8.0)
+        .height(30.0)
+        .pad(0.0, if working.is_empty() { 4.0 } else { 12.0 }, 0.0, 12.0)
+        .grow()
+        .on_click(look);
+        let mut items = vec![main];
+        if working.is_empty() {
+            let cid = chat.id.clone();
+            items.push(
+                symbol(
+                    theme,
+                    "xmark",
+                    self.say("关闭子代理编队条", "Dismiss subagent fleet"),
+                    on(move |desk| desk.dismiss_fleet(&cid, &sig)),
+                )
+                .size(22.0, 22.0),
+            );
+        }
+        let line =
+            row(items)
+                .gap(2.0)
+                .pad(0.0, if working.is_empty() { 6.0 } else { 0.0 }, 0.0, 0.0);
         Some(
             line.key("helpers at work")
                 .name("helpers at work")
-                .gap(8.0)
                 .height(30.0)
-                .pad_x(12.0)
                 .radius(12.0)
                 .border(if !working.is_empty() {
                     theme.primary.alpha(0.35)
@@ -128,8 +183,7 @@ impl Desk {
                     theme.border
                 })
                 .background(theme.card)
-                .hover(theme.accent.alpha(0.5))
-                .on_click(look),
+                .hover(theme.accent.alpha(0.5)),
         )
     }
 

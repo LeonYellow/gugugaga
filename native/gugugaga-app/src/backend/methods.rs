@@ -15,26 +15,12 @@ fn workspace(backend: &Backend, params: &Value) -> Answer {
 pub fn call(backend: &Backend, method: &str, params: &Value) -> Option<Answer> {
     let (group, action) = method.split_once('.')?;
     match group {
-        "git" => Some(git(backend, action, params)),
         "repo" => repo(backend, action, params),
         "worktree" => worktree(backend, action, params),
         "settings" => settings(backend, action, params),
         "file" if action == "open" => Some(open_file(backend, params)),
         _ => None,
     }
-}
-
-fn git(backend: &Backend, action: &str, params: &Value) -> Answer {
-    let mut args = params.clone();
-    let mut workspace = workspace(backend, params)?;
-    args["connectionId"] = json!(backend.projects.connection(text(&workspace["id"])));
-    args["worktreePath"] = workspace["path"].take();
-    let action = if action == "forkSync" {
-        "syncFork"
-    } else {
-        action
-    };
-    backend.request(&format!("git:{action}"), args)
 }
 
 fn repo(backend: &Backend, action: &str, params: &Value) -> Option<Answer> {

@@ -627,68 +627,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             }
             Ok(res)
         }),
-        "workspaceCleanup:cancelScan" => {
-            let scan_id = args
-                .as_str()
-                .or_else(|| args["scanId"].as_str())
-                .unwrap_or_default();
-            let cancelled = lock(&backend.projects.cleanup.active_scans)
-                .get(scan_id)
-                .map(|c| {
-                    c.store(true, Ordering::SeqCst);
-                    true
-                })
-                .unwrap_or(false);
-            Reply::ok(json!(cancelled))
-        }
-        "workspaceCleanup:getCachedScan" => {
-            Reply::ok(backend.projects.cleanup.cached_scan.read().clone())
-        }
-        "workspaceCleanup:dismiss" => {
-            let mut ui = backend.preferences.ui();
-            if !ui["workspaceCleanup"]["dismissals"].is_object() {
-                ui["workspaceCleanup"] = json!({ "dismissals": {} });
-            }
-            if let Some(map) = ui["workspaceCleanup"]["dismissals"].as_object_mut() {
-                for key in args["restoredDismissalKeys"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    map.remove(key);
-                }
-                for wid in args["removedWorktreeIds"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    map.retain(|_, v| v["worktreeId"] != wid);
-                }
-                for d in args["dismissals"].as_array().into_iter().flatten() {
-                    if let Some(wid) = d["worktreeId"].as_str() {
-                        let key = format!(
-                            "{}::{wid}",
-                            d["executionHostId"].as_str().unwrap_or("local")
-                        );
-                        map.insert(key, d.clone());
-                    }
-                }
-            }
-            backend
-                .preferences
-                .change_ui(&json!({ "workspaceCleanup": ui["workspaceCleanup"] }));
-            Reply::done()
-        }
-        "workspaceCleanup:clearDismissals" => {
-            backend
-                .preferences
-                .change_ui(&json!({ "workspaceCleanup": { "dismissals": {} } }));
-            Reply::done()
-        }
-        "workspaceCleanup:beginRemovalSnapshotPruneBatch"
-        | "workspaceCleanup:finishRemovalSnapshotPruneBatch" => Reply::done(),
         "workspaceCleanup:recordRemovalSnapshotPrune" => {
             let wid = args["worktreeId"].as_str().unwrap_or_default();
             backend.projects.cleanup.cached_scan.change(|cached| {

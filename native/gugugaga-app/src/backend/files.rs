@@ -6,7 +6,7 @@ use objc2_foundation::{NSFileManager, NSString, NSURL};
 use serde_json::{json, Value};
 use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::document::write_whole;
@@ -365,38 +365,6 @@ fn import(args: &Value) -> Answer {
     Ok(json!({ "results": results }))
 }
 
-fn about(path: &Path) -> Answer {
-    let about = path.metadata().map_err(|error| explain(&error, path))?;
-    #[cfg(unix)]
-    let (mtime, mode, identity) = (
-        about.mtime() * 1000 + about.mtime_nsec() / 1_000_000,
-        about.permissions().mode() & 0o777,
-        format!("{}:{}", about.dev(), about.ino()),
-    );
-    #[cfg(not(unix))]
-    let (mtime, mode, identity) = {
-        let mtime = about
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0i64, |d| d.as_millis() as i64);
-        let mode = if about.permissions().readonly() {
-            0o444u32
-        } else {
-            0o644u32
-        };
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        (mtime, mode, canon.to_string_lossy().to_lowercase())
-    };
-    Ok(json!({
-        "size": about.len(),
-        "isDirectory": about.is_dir(),
-        "mtime": mtime,
-        "mode": mode,
-        "fileIdentity": identity,
-    }))
-}
-
 fn read_part(args: &Value) -> Answer {
     let path = PathBuf::from(args["filePath"].as_str().unwrap_or_default());
     let failed = |error: Error| explain(&error, &path);
@@ -414,29 +382,6 @@ fn read_part(args: &Value) -> Answer {
         "size": size,
         "eof": offset + read >= size,
     }))
-}
-
-/// The first or the deepest link on the way from a folder to a path in it.
-fn link_below(args: &Value) -> Value {
-    let root = Path::new(args["rootPath"].as_str().unwrap_or_default());
-    let path = Path::new(args["path"].as_str().unwrap_or_default());
-    let Ok(inside) = path.strip_prefix(root) else {
-        return Value::Null;
-    };
-    let mut at = root.to_owned();
-    let links: Vec<PathBuf> = inside
-        .components()
-        .filter_map(|part| {
-            at.push(part);
-            at.is_symlink().then(|| at.clone())
-        })
-        .collect();
-    let found = if args["which"] == "deepest" {
-        links.last()
-    } else {
-        links.first()
-    };
-    json!(found)
 }
 
 pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
@@ -518,8 +463,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                 Ok(json!({ "trashedTo": trash? }))
             })
         }
-        "fs:stat" => Reply::later(move || about(&file)),
-        "fs:pathExists" => Reply::ok(json!(file.exists())),
         "fs:pathsExist" => Reply::ok(
             args["filePaths"]
                 .as_array()
@@ -528,31 +471,10 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                 .map(|it| json!({ "exists": Path::new(it.as_str().unwrap_or_default()).exists() }))
                 .collect(),
         ),
-        "fs:findSymlinkBelowRoot" => Reply::later(move || Ok(link_below(&args))),
-        "fs:resolveSymlinkedFiles" => Reply::later(move || {
-            let root = Path::new(args["rootPath"].as_str().unwrap_or_default());
-            let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
-            let files = args["filePaths"].as_array().cloned().unwrap_or_default();
-            Ok(files
-                .iter()
-                .map(|file| {
-                    let file = Path::new(file.as_str().unwrap_or_default());
-                    let inside = file.strip_prefix(root).ok()?;
-                    let real = std::fs::canonicalize(file).ok()?;
-                    let points = real.strip_prefix(&real_root).ok()?;
-                    (points != inside).then(|| root.join(points))
-                })
-                .map(|target| json!(target))
-                .collect())
-        }),
         "fs:importExternalPaths" => Reply::later(move || import(&args)),
-        "fs:resolveDroppedPathsForAgent" => {
-            Reply::ok(json!({ "resolvedPaths": args["paths"], "skipped": [], "failed": [] }))
-        }
         "fs:listFiles" => Reply::later(move || Ok(search::files(&args))),
         "fs:search" => Reply::later(move || search::text(&args)),
-        "fs:listMarkdownDocuments" => Reply::later(move || Ok(search::markdown(&args))),
-        "fs:cancelListFiles" | "fs:cancelSearch" => {
+        "fs:cancelSearch" => {
             search::cancel(args["requestToken"].as_str().unwrap_or_default());
             Reply::done()
         }
@@ -601,6 +523,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn keeps_links_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
         let folder = folder();
         let (file, link) = (folder.join("run.sh"), folder.join("link"));
         std::fs::write(&file, "a").unwrap();

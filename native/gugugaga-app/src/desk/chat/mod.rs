@@ -139,7 +139,10 @@ pub struct Chat {
     queue: Vec<Queued>,
     commands: Vec<Value>,
     context: Value,
-    options: Value,
+    pub(in crate::desk) options: Value,
+    /// Monotonic counter guarding `load_chat_options` against stale out-of-order responses
+    /// during rapid model/provider switches.
+    pub(super) options_seq: u64,
     writing: Writing,
     replies: HashMap<String, Reply>,
     /// The files of its workspace, and when they were listed.
@@ -161,8 +164,12 @@ pub struct Chat {
     at: Option<usize>,
     /// The helper the user looks at.
     watched: Option<Watched>,
-    /// The list of what there is to do takes one line only.
-    folds_tasks: bool,
+    /// User override for folding the task checklist (`None` = auto: expanded while active/incomplete, collapsed once all done & idle).
+    folds_tasks: Option<bool>,
+    /// Snapshot signature of the task list the user explicitly dismissed.
+    dismissed_tasks: Option<String>,
+    /// Snapshot signature of the completed subagent fleet the user explicitly dismissed.
+    dismissed_fleet: Option<String>,
     /// Active reply target pinned above the composer.
     reply_to: Option<reply::ReplyTarget>,
     /// Where the next `reveal` should land (`Near` or `Top`).
@@ -249,6 +256,7 @@ impl Chat {
             commands: Vec::new(),
             context: Value::Null,
             options: Value::Null,
+            options_seq: 0,
             writing: Writing::default(),
             replies: HashMap::new(),
             files: (0, Files::default()),
@@ -262,7 +270,9 @@ impl Chat {
             found: Vec::new(),
             at: None,
             watched: None,
-            folds_tasks: false,
+            folds_tasks: None,
+            dismissed_tasks: None,
+            dismissed_fleet: None,
             reply_to: None,
             landing: Landing::Near,
             active_occ: None,
@@ -651,12 +661,22 @@ impl Desk {
     }
 
     pub(super) fn load_chat_options(&mut self, id: &str) {
+        let seq = match self.chats.get_mut(id) {
+            Some(chat) => {
+                chat.options_seq = chat.options_seq.wrapping_add(1);
+                chat.options_seq
+            }
+            None => return,
+        };
         let own = id.to_owned();
         let request = json!({ "sessionId": id });
         self.client
             .call("agentSession.options", request, move |desk, options| {
                 let mut missing_agent = None;
                 if let (Some(chat), Ok(options)) = (desk.chats.get_mut(&own), options) {
+                    if chat.options_seq != seq {
+                        return;
+                    }
                     if let Some(agent) = options["agent"].as_str().filter(|s| !s.is_empty()) {
                         chat.agent = agent.to_owned();
                     }
@@ -2771,9 +2791,11 @@ impl Desk {
             remote: self.chat_home(&chat.id).is_some_and(|h| h.host.is_some()),
             gh_source: self.current_gh_source(),
             is_live: true,
+            is_global: self.is_global_chat(&chat.id),
             in_plan_mode: chat.options["current"]["interactionMode"] == "plan",
             working: chat.working,
             latest_plan,
+            show_turn_diff_summary: self.settings["nativeChatTurnDiffSummary"] != false,
             chat_names: Rc::new(live_titles),
             model_labels: Rc::new(self.all_model_labels()),
             diagrams,
@@ -2910,7 +2932,7 @@ impl Desk {
                 .unwrap_or_else(|| self.known_models(&chat.agent));
             let known = models
                 .iter()
-                .find(|m| m["id"] == cur || m["resolvedModel"] == cur)
+                .find(|m| m["id"] == cur || m["resolvedModel"] == cur || m["alias"] == cur)
                 .or_else(|| models.iter().find(|m| m["isDefault"] == true));
             known
                 .and_then(|m| m["label"].as_str())

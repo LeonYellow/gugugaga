@@ -636,15 +636,7 @@ pub fn parse_context_breakdown(value: &Value) -> Option<ContextBreakdown> {
     })
 }
 
-pub fn format_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
+pub use gugugaga_core::util::format_tokens;
 
 /// Checks whether a note item represents a context compaction event.
 pub fn is_compaction_note(text: &str) -> bool {

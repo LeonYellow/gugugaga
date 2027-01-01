@@ -103,24 +103,7 @@ fn text_to_lines(text: &str) -> Value {
     )
 }
 
-/// Strips ANSI CSI color/style escape sequences from terminal/traceback output.
-pub fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+pub use gugugaga_core::util::strip_ansi;
 
 pub fn parse_notebook(text: &str) -> Result<(Vec<NbCell>, Map<String, Value>), String> {
     let root: Value = serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))?;

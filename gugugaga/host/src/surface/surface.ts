@@ -462,10 +462,12 @@ function keyCodeOf(e: KeyboardEvent): number {
 }
 
 function modsOf(e: KeyboardEvent | MouseEvent | WheelEvent): Record<string, boolean> {
-  // On Windows, Ctrl acts as primary Mod (`cmd`) for app shortcuts while keeping `ctrl` for terminals.
+  // On Windows, Ctrl is the primary modifier (`cmd` / Mod) for app shortcuts and click modifiers.
+  // Terminals/editors read `e.ctrlKey` directly in `termKey`/`edKey`; never set both `cmd` and
+  // `ctrl` here or every `Mod+<key>` chord becomes `Mod+Ctrl+<key>` and misses `Keymap`.
   return {
     cmd: e.ctrlKey || e.metaKey,
-    ctrl: e.ctrlKey,
+    ctrl: false,
     alt: e.altKey,
     shift: e.shiftKey
   }

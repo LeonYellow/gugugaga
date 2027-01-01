@@ -15,8 +15,7 @@ use super::rename::{
 use super::worktrees_extra::record_lineage;
 pub use super::worktrees_extra::{
     child_worktree_ids, list_lineage, list_sparse_presets, preview_nested_removal,
-    remove_sparse_preset, resolve_review_base, resume_slept_pane, save_sparse_preset,
-    sleep_workspaces, update_lineage,
+    remove_sparse_preset, save_sparse_preset, sleep_workspaces, update_lineage,
 };
 use super::{default_base, expand, root, workspace_id, Projects};
 
@@ -844,76 +843,8 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
                 "result": result,
             }))
         }),
-        "worktrees:listKnownLocal" => {
-            let ids = args["repoIds"].as_array().cloned().unwrap_or_default();
-            let out: Vec<Value> = ids
-                .iter()
-                .filter_map(Value::as_str)
-                .filter_map(|id| projects.repo(id).ok())
-                .map(|repo| {
-                    let rid = repo["id"].as_str().unwrap_or_default();
-                    json!({
-                        "repoId": rid,
-                        "repoKind": repo["kind"],
-                        "authoritative": false,
-                        "source": "metadata-fallback",
-                        "worktrees": projects.known_workspaces(&repo),
-                    })
-                })
-                .collect();
-            Reply::ok(Value::Array(out))
-        }
-        "worktrees:listKnownForExecutionHost" => {
-            let execution_host = args["executionHostId"].as_str().unwrap_or("ssh:");
-            let Some(target) = execution_host
-                .strip_prefix("ssh:")
-                .filter(|it| !it.is_empty())
-            else {
-                return Reply::ok(
-                    json!({ "status": "rejected", "repoId": repo_id, "executionHostId": execution_host }),
-                );
-            };
-            let Ok(repo) = projects.repo(&repo_id) else {
-                return Reply::ok(
-                    json!({ "status": "rejected", "repoId": repo_id, "executionHostId": execution_host }),
-                );
-            };
-            if repo["connectionId"].as_str() != Some(target) {
-                return Reply::ok(
-                    json!({ "status": "rejected", "repoId": repo_id, "executionHostId": execution_host }),
-                );
-            }
-            Reply::ok(json!({
-                "status": "complete",
-                "repoId": repo_id,
-                "executionHostId": execution_host,
-                "result": {
-                    "repoId": repo_id,
-                    "repoKind": repo["kind"],
-                    "authoritative": false,
-                    "source": "metadata-fallback",
-                    "worktrees": projects.known_workspaces(&repo),
-                },
-            }))
-        }
-        "worktrees:forgetRemovedForExecutionHost" => {
-            let ids = args["worktreeIds"].as_array().cloned().unwrap_or_default();
-            let prefix = format!("{repo_id}::");
-            let mut forgotten = Vec::new();
-            projects.all.change(|all| {
-                if let Some(workspaces) = all["workspaces"].as_object_mut() {
-                    for id in ids.iter().filter_map(Value::as_str) {
-                        if id.starts_with(&prefix) && workspaces.remove(id).is_some() {
-                            forgotten.push(id.to_owned());
-                        }
-                    }
-                }
-            });
-            Reply::ok(json!({ "forgottenWorktreeIds": forgotten }))
-        }
         "worktrees:listLineage" => Reply::ok(list_lineage(projects)),
         "worktrees:updateLineage" => Reply::ok(update_lineage(projects, backend, &args)),
-        "worktrees:listRetiredNames" => Reply::ok(retired_names_for(backend, &repo_id)),
         "worktrees:prefetchCreateBase" => Reply::later(move || {
             if let Ok(repo) = own.projects.repo(&repo_id) {
                 if repo["kind"] != "folder" {
@@ -922,34 +853,14 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
             }
             Ok(wire::undefined())
         }),
-        "worktrees:cancelListDetected" | "worktrees:scanStartingWslDistro" => Reply::done(),
         "worktrees:previewNestedRemoval" => Reply::later(move || {
             preview_nested_removal(
                 &own.projects,
                 args["worktreeId"].as_str().unwrap_or_default(),
             )
         }),
-        "worktrees:resolveMrBase" => {
-            Reply::later(move || resolve_review_base(&own.projects, &args, true))
-        }
         "worktrees:sleep" => Reply::later(move || Ok(Value::Array(sleep_workspaces(&own, &args)))),
-        "worktrees:sleepReopened" => Reply::done(),
-        "worktrees:resumeSleptPane" => {
-            Reply::later(move || Ok(json!(resume_slept_pane(&own, &args))))
-        }
-        "worktrees:retireStrandedSleepRecord" => {
-            let pane = args["paneKey"].as_str().unwrap_or_default();
-            if let Some(place) = backend.layout.pane(pane) {
-                backend
-                    .layout
-                    .change_leaf(backend, &place, |leaf| leaf.resume = None);
-            }
-            Reply::done()
-        }
         "worktrees:create" => Reply::later(move || create(&own.projects, &own, window, &args)),
-        "worktrees:adoptProvisionedRoot" => {
-            Reply::later(move || Err("Provisioned roots require a remote host runtime.".into()))
-        }
         "worktrees:remove" => Reply::later(move || remove_workspace(&own.projects, &own, &args)),
         "worktrees:forgetLocal" => {
             let id = args["worktreeId"].as_str().unwrap_or_default();

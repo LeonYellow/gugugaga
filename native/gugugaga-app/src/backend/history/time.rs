@@ -172,14 +172,11 @@ pub fn format_reset_clock(resets_at_ms: i64, now: i64) -> String {
     }
     let days_away = days_from_civil(i64::from(ry), rm, rd) - days_from_civil(i64::from(ny), nm, nd);
     const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     if (1..7).contains(&days_away) {
         let wd = WDAYS.get(rwday as usize).copied().unwrap_or("Day");
         format!("{wd} {clock}")
     } else {
-        let mon = MONTHS
+        let mon = gugugaga_core::util::MONTHS_SHORT
             .get((rm.saturating_sub(1)) as usize)
             .copied()
             .unwrap_or("Mon");

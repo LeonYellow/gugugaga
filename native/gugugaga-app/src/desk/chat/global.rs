@@ -654,7 +654,7 @@ impl Desk {
         }
     }
 
-    pub(in crate::desk) fn global_chat_menu(&self, chat_id: &str) -> Vec<Item> {
+    pub(in crate::desk) fn global_chat_menu(&self, chat_id: &str, from_header: bool) -> Vec<Item> {
         let own_rn = chat_id.to_owned();
         let own_del = chat_id.to_owned();
         let mut items: Vec<Item> = vec![item(self.say("重命名…", "Rename…"), move |desk| {
@@ -694,7 +694,7 @@ impl Desk {
                 );
             }
         }
-        if self.chat_home(chat_id).is_some() {
+        if !from_header && self.chat_home(chat_id).is_some() {
             let cid_open = chat_id.to_owned();
             items.push(
                 item(
@@ -1041,7 +1041,6 @@ impl Desk {
             .map(|g| g.display_title(self.chinese))
             .or_else(|| self.chat_names.get(chat_id).cloned())
             .unwrap_or_else(|| self.say("新聊天", "New Chat").to_owned());
-        let ctx_label = self.chat_context_label(chat_id);
         let has_home = self.chat_home(chat_id).is_some();
         let has_turns = self.chats.get(chat_id).is_some_and(|c| !c.is_empty());
 
@@ -1071,71 +1070,10 @@ impl Desk {
             .hover(theme.accent.alpha(0.5))
             .on_click(on(move |desk| desk.rename_global_chat_dialog(&cid_rn))),
         );
-        if let Some(ctx) = ctx_label {
-            let cid_ctx = chat_id.to_owned();
-            head.push(
-                row([
-                    icon("folder", 11.0, theme.muted_foreground),
-                    words(ctx, 11.5, theme.muted_foreground).shrink(),
-                ])
-                .name("header context chip")
-                .gap(4.0)
-                .height(22.0)
-                .pad_x(7.0)
-                .radius(6.0)
-                .background(theme.muted.alpha(0.5))
-                .hover(theme.accent.alpha(0.7))
-                .opens(menu(move |desk| desk.chat_context_menu(&cid_ctx))),
-            );
-        }
         head.push(space().drags_window());
         if let Some(chat_ref) = self.chats.get(chat_id) {
             head.extend(self.session_overview_pills(chat_ref));
         }
-        let is_glide = self.stage.layout == crate::desk::stage::LayoutMode::Glide;
-        head.push(
-            row([
-                icon(
-                    if is_glide {
-                        "sparkles.rectangle.stack"
-                    } else {
-                        "rectangle.split.3x1"
-                    },
-                    11.0,
-                    if is_glide {
-                        theme.primary
-                    } else {
-                        theme.muted_foreground
-                    },
-                ),
-                words(
-                    if is_glide {
-                        self.say("灵动", "Glide")
-                    } else {
-                        self.say("经典", "Classic")
-                    },
-                    11.0,
-                    if is_glide {
-                        theme.primary
-                    } else {
-                        theme.muted_foreground
-                    },
-                )
-                .medium(),
-            ])
-            .name("layout mode toggle")
-            .hint(self.say(
-                "切换经典 / 灵动布局模式（右键顶栏可自定义工具栏）",
-                "Toggle Classic / Glide layout mode (right-click titlebar to customize tools)",
-            ))
-            .gap(4.0)
-            .height(22.0)
-            .pad_x(7.0)
-            .radius(6.0)
-            .background_if(is_glide, theme.primary.alpha(0.14))
-            .hover(theme.accent.alpha(0.7))
-            .on_click(on(Desk::toggle_layout_mode)),
-        );
         if self.chat_home(chat_id).is_some_and(|h| h.git) {
             let (add, rem) = self.chat_change_totals(chat_id);
             let mut pill_parts = vec![
@@ -1189,7 +1127,7 @@ impl Desk {
                 .size(26.0, 26.0)
                 .radius(6.0)
                 .hover(theme.accent)
-                .opens(menu(move |desk| desk.global_chat_menu(&cid_menu))),
+                .opens(menu(move |desk| desk.global_chat_menu(&cid_menu, true))),
         );
         if has_home && !self.side_is_open() {
             head.push(self.side_button("显示右侧栏", "Show the panel"));
@@ -1237,7 +1175,7 @@ impl Desk {
                 .unwrap_or_else(|| self.known_models(&chat.agent));
             let known = models
                 .iter()
-                .find(|m| m["id"] == cur || m["resolvedModel"] == cur)
+                .find(|m| m["id"] == cur || m["resolvedModel"] == cur || m["alias"] == cur)
                 .or_else(|| models.iter().find(|m| m["isDefault"] == true));
             known
                 .and_then(|m| m["label"].as_str())

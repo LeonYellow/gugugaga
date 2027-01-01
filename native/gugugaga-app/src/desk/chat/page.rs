@@ -563,12 +563,14 @@ pub struct Page {
     pub gh_source: Option<(String, String, String)>,
     /// True for a live structured chat (enables Reply, Hand-off, Continue in terminal, etc.).
     pub is_live: bool,
+    pub is_global: bool,
     /// True when the chat is currently in Plan Mode (`interactionMode == "plan"`).
     pub in_plan_mode: bool,
     /// True while a turn is running in this chat.
     pub working: bool,
     /// Item ID of the latest plan document card in this chat (shows "Approve & Implement" action).
     pub latest_plan: Option<String>,
+    pub show_turn_diff_summary: bool,
     /// Live session titles keyed by `chat_id` for cross-session provenance links.
     pub chat_names: Rc<HashMap<String, String>>,
     /// Friendly model display labels keyed by `"agent::model_id"` or `"model_id"`.
@@ -814,6 +816,7 @@ impl Page {
     ) -> Rc<dyn Fn(Pointed) -> Vec<MenuItem>> {
         let chat = self.chat.clone();
         let is_live = self.is_live;
+        let is_global = self.is_global;
         let chinese = self.chinese;
         Rc::new(move |pointed: Pointed| {
             let say = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
@@ -825,7 +828,7 @@ impl Page {
                         gugugaga_kit::clipboard::write(&txt);
                     })
                     .symbol("doc.on.doc")
-                    .shortcut("⌘C")
+                    .shortcut(crate::desk::keys::shortcut("Mod+C"))
                     .into(),
                 );
                 let quote_txt = sel.text.trim_end().to_owned();
@@ -838,7 +841,7 @@ impl Page {
                         });
                     })
                     .symbol("text.quote")
-                    .shortcut("⇧⌘L")
+                    .shortcut(crate::desk::keys::shortcut("Mod+Shift+L"))
                     .into(),
                 );
             }
@@ -919,7 +922,7 @@ impl Page {
                     desk.open_find()
                 })
                 .symbol("magnifyingglass")
-                .shortcut("⌘F")
+                .shortcut(crate::desk::keys::shortcut("Mod+F"))
                 .into(),
             );
             if is_live {
@@ -950,23 +953,25 @@ impl Page {
                     .symbol("terminal")
                     .into(),
                 );
-                items.push(MenuItem::Line);
-                items.push(
-                    item(say("向右拆分", "Split Right"), |desk| {
-                        desk.split_pane("vertical");
-                    })
-                    .symbol("rectangle.split.2x1")
-                    .shortcut("⌘D")
-                    .into(),
-                );
-                items.push(
-                    item(say("向下拆分", "Split Down"), |desk| {
-                        desk.split_pane("horizontal");
-                    })
-                    .symbol("rectangle.split.1x2")
-                    .shortcut("⇧⌘D")
-                    .into(),
-                );
+                if !is_global {
+                    items.push(MenuItem::Line);
+                    items.push(
+                        item(say("向右拆分", "Split Right"), |desk| {
+                            desk.split_pane("vertical");
+                        })
+                        .symbol("rectangle.split.2x1")
+                        .shortcut(crate::desk::keys::shortcut("Mod+D"))
+                        .into(),
+                    );
+                    items.push(
+                        item(say("向下拆分", "Split Down"), |desk| {
+                            desk.split_pane("horizontal");
+                        })
+                        .symbol("rectangle.split.1x2")
+                        .shortcut(crate::desk::keys::shortcut("Mod+Shift+D"))
+                        .into(),
+                    );
+                }
                 items.push(MenuItem::Line);
                 let c_sid = chat.clone();
                 items.push(
@@ -991,15 +996,17 @@ impl Page {
                     .symbol("number.square")
                     .into(),
                 );
-                items.push(MenuItem::Line);
-                items.push(
-                    item(say("关闭选项卡", "Close tab"), |desk| {
-                        desk.close_current_tab()
-                    })
-                    .symbol("xmark")
-                    .shortcut("⌘W")
-                    .into(),
-                );
+                if !is_global {
+                    items.push(MenuItem::Line);
+                    items.push(
+                        item(say("关闭选项卡", "Close tab"), |desk| {
+                            desk.close_current_tab()
+                        })
+                        .symbol("xmark")
+                        .shortcut(crate::desk::keys::shortcut("Mod+W"))
+                        .into(),
+                    );
+                }
             }
             items
         })
@@ -1248,8 +1255,14 @@ impl Page {
             Row::Asked(idx) if there(idx) => (self.asked(&book.journal.items[*idx]), 12.0),
             Row::Plan(idx) if there(idx) => (self.plan_card(&book.journal.items[*idx]), 14.0),
             Row::Note(idx) if there(idx) => (self.note(&book.journal.items[*idx]), 12.0),
-            Row::Changed(items) if items.iter().all(there) => (self.changed(&book, items), 10.0),
-            Row::TurnChanged(turn) if there(turn) => (self.turn_changed(&book, *turn), 10.0),
+            Row::Changed(items) if self.show_turn_diff_summary && items.iter().all(there) => {
+                (self.changed(&book, items), 10.0)
+            }
+            Row::Changed(_) => return space(),
+            Row::TurnChanged(turn) if self.show_turn_diff_summary && there(turn) => {
+                (self.turn_changed(&book, *turn), 10.0)
+            }
+            Row::TurnChanged(_) => return space(),
             Row::Ending { answers, turn } if there(turn) && answers.iter().all(there) => {
                 (self.ending(&book.journal, answers, *turn), 28.0)
             }
@@ -1453,31 +1466,13 @@ impl Page {
                     on(move |desk| desk.reuse_user_message(&c_reuse, &t_reuse, &imgs_reuse)),
                 ));
                 if let Some(tid) = matched_turn {
-                    let (c_ed, t_ed, txt_ed, imgs_ed) = (
-                        self.chat.clone(),
-                        tid.clone(),
-                        display_text.clone(),
-                        images.clone(),
-                    );
+                    let (c_ed, t_ed, txt_ed, imgs_ed) =
+                        (self.chat.clone(), tid, display_text.clone(), images.clone());
                     controls.push(symbol(
                         theme,
                         "pencil.and.outline",
                         self.say("编辑并从此轮重发", "Edit & resend from here"),
                         on(move |desk| desk.edit_and_resend_turn(&c_ed, &t_ed, &txt_ed, &imgs_ed)),
-                    ));
-                    let (c_rr, t_rr, imgs_rr) = (self.chat.clone(), tid.clone(), images.clone());
-                    controls.push(symbol(
-                        theme,
-                        "arrow.clockwise",
-                        self.say("从此轮重新运行", "Rerun this turn"),
-                        on(move |desk| desk.rerun_turn(&c_rr, &t_rr, None, imgs_rr.clone())),
-                    ));
-                    let (c_fp, t_fp) = (self.chat.clone(), tid);
-                    controls.push(symbol(
-                        theme,
-                        "arrow.triangle.branch",
-                        self.say("带新首句分叉会话…", "Fork with new prompt…"),
-                        on(move |desk| desk.open_fork_prompt_modal(&c_fp, &t_fp)),
                     ));
                 }
                 if let Some(target) = reply_target {
@@ -2599,8 +2594,48 @@ impl Page {
             );
         }
 
-        // Turn deliverables strip (`本轮交付`: docs, media, tables, web pages, archives created/edited).
-        let deliverables = extract_turn_deliverables(journal, turn);
+        // Turn deliverables strip (`本轮交付`: skip files already shown in TurnChanged/Changed right above).
+        let mut shown_changed_paths: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if self.show_turn_diff_summary {
+            if let Some(turn_item) = journal.items.get(turn) {
+                if let Body::Turn(t) = &turn_item.body {
+                    if let Some(cp) = &t.checkpoint {
+                        for f in &cp.files {
+                            shown_changed_paths.insert(f.path.clone());
+                        }
+                    } else {
+                        let tid = turn_item.id.as_str();
+                        let edit_tools = journal.items.iter().filter_map(|it| {
+                            if it.turn.as_deref() != Some(tid) {
+                                return None;
+                            }
+                            match &it.body {
+                                Body::Tool(tl)
+                                    if super::rows::edits(&tl.name) && tl.state == State::Done =>
+                                {
+                                    Some(tl)
+                                }
+                                _ => None,
+                            }
+                        });
+                        for ch in tools::all_changes(edit_tools) {
+                            shown_changed_paths.insert(ch.path);
+                        }
+                    }
+                }
+            }
+        }
+        let deliverables: Vec<_> = extract_turn_deliverables(journal, turn)
+            .into_iter()
+            .filter(|del| {
+                !shown_changed_paths.iter().any(|p| {
+                    p == &del.path
+                        || p.ends_with(&format!("/{}", del.path))
+                        || del.path.ends_with(&format!("/{p}"))
+                })
+            })
+            .collect();
         if !deliverables.is_empty() {
             let mut cards = Vec::new();
             for del in deliverables {

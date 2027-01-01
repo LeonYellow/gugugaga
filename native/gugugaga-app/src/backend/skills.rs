@@ -52,7 +52,7 @@ fn folders(backend: &Backend, project: Option<&str>) -> Vec<Folder> {
 }
 
 /// A field of the front matter at the top of a `SKILL.md`.
-fn field(text: &str, name: &str) -> Option<String> {
+pub fn front_field(text: &str, name: &str) -> Option<String> {
     let front = text.strip_prefix("---")?.split("\n---").next()?;
     let mut lines = front.lines();
     let first = lines
@@ -68,10 +68,10 @@ fn field(text: &str, name: &str) -> Option<String> {
     }
     let quoted = |quote: char| first.strip_prefix(quote)?.strip_suffix(quote);
     let plain = quoted('"').or_else(|| quoted('\'')).unwrap_or(first);
-    Some(plain.to_owned())
+    Some(plain.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|it| !it.is_empty())
 }
 
-fn collect(folder: &Path, depth: usize, found: &mut Vec<std::path::PathBuf>) {
+pub fn collect_skill_dirs(folder: &Path, depth: usize, found: &mut Vec<std::path::PathBuf>) {
     if folder.join("SKILL.md").is_file() {
         return found.push(folder.to_owned());
     }
@@ -83,7 +83,7 @@ fn collect(folder: &Path, depth: usize, found: &mut Vec<std::path::PathBuf>) {
         let path = entry.path();
         let hidden = entry.file_name().to_string_lossy().starts_with('.');
         if !hidden && path.is_dir() && entry.file_name() != "node_modules" {
-            collect(&path, depth - 1, found);
+            collect_skill_dirs(&path, depth - 1, found);
         }
     }
 }
@@ -112,7 +112,7 @@ fn discover(backend: &Backend, request: &Value) -> Value {
         }
         sources.push(source);
         let mut found = Vec::new();
-        collect(&folder.path, DEEPEST, &mut found);
+        collect_skill_dirs(&folder.path, DEEPEST, &mut found);
         for path in found {
             let file = path.join("SKILL.md");
             let text = std::fs::read_to_string(&file).unwrap_or_default();
@@ -121,7 +121,7 @@ fn discover(backend: &Backend, request: &Value) -> Value {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let name = field(&text, "name").unwrap_or(own);
+            let name = front_field(&text, "name").unwrap_or(own);
             if !wanted(&name, &request["names"]) {
                 continue;
             }
@@ -145,7 +145,7 @@ fn discover(backend: &Backend, request: &Value) -> Value {
             skills.push(json!({
                 "id": real,
                 "name": name,
-                "description": field(&text, "description"),
+                "description": front_field(&text, "description"),
                 "providers": folder.providers,
                 "sourceKind": folder.kind,
                 "sourceLabel": folder.label,
@@ -166,16 +166,6 @@ pub fn answer(backend: &Backend, call: &Call) -> Option<Reply> {
     let request = call.arg(0).clone();
     match call.channel.as_str() {
         "skills:discover" => Reply::later(move || Ok(discover(&own, &request))),
-        "skills:bundledPlan" => Reply::ok(json!({
-            "scope": "global",
-            "homeDirectory": backend.home,
-            "skills": [],
-            // Of an empty plan.
-            "planDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-        })),
-        "skills:listManagedInstalls" | "skills:listOwnedShares" | "skills:listWslDistros" => {
-            Reply::ok(json!([]))
-        }
         _ => None,
     }
 }
@@ -187,9 +177,9 @@ mod tests {
     #[test]
     fn reads_the_front_matter() {
         let text = "---\nname: \"a b\"\ndescription: >-\n  one\n  two\nother: x\n---\nname: no\n";
-        assert_eq!(field(text, "name").as_deref(), Some("a b"));
-        assert_eq!(field(text, "description").as_deref(), Some("one two"));
-        assert_eq!(field(text, "missing"), None);
-        assert_eq!(field("name: x", "name"), None);
+        assert_eq!(front_field(text, "name").as_deref(), Some("a b"));
+        assert_eq!(front_field(text, "description").as_deref(), Some("one two"));
+        assert_eq!(front_field(text, "missing"), None);
+        assert_eq!(front_field("name: x", "name"), None);
     }
 }

@@ -17,38 +17,7 @@ pub(crate) fn agent_label(agent: &str) -> &'static str {
     }
 }
 
-pub fn strip_ansi(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ('@'..='~').contains(&ch) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                let mut prev_esc = false;
-                for ch in chars.by_ref() {
-                    if ch == '\x07' || (prev_esc && ch == '\\') {
-                        break;
-                    }
-                    prev_esc = ch == '\x1b';
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
+pub use gugugaga_core::util::strip_ansi;
 
 pub fn clean_generated_text(raw: &str) -> String {
     let mut text = strip_ansi(raw).trim().to_owned();
@@ -183,97 +152,6 @@ pub fn parse_pr_fields(
         "body": next_body,
         "draft": next_draft,
     }))
-}
-
-pub fn discover_models(agent_id: &str) -> Value {
-    let claude_thinking = json!([
-        { "id": "low", "label": "Low" },
-        { "id": "medium", "label": "Medium" },
-        { "id": "high", "label": "High" },
-    ]);
-    let openai_thinking = json!([
-        { "id": "low", "label": "Low" },
-        { "id": "medium", "label": "Medium" },
-        { "id": "high", "label": "High" },
-        { "id": "xhigh", "label": "Extra High" },
-    ]);
-    let (models, default_id, source): (Value, &str, &str) = match agent_id {
-        "claude" => (
-            json!([
-                { "id": "haiku", "label": "Haiku", "thinkingLevels": claude_thinking },
-                {
-                    "id": "sonnet",
-                    "label": "Sonnet",
-                    "thinkingLevels": claude_thinking,
-                    "defaultThinkingLevel": "low",
-                    "isDefault": true,
-                },
-                {
-                    "id": "opus",
-                    "label": "Opus",
-                    "thinkingLevels": claude_thinking,
-                    "defaultThinkingLevel": "low",
-                },
-            ]),
-            "sonnet",
-            "dynamic",
-        ),
-        "codex" => (
-            json!([
-                {
-                    "id": "gpt-5.4",
-                    "label": "GPT-5.4",
-                    "thinkingLevels": openai_thinking,
-                    "defaultThinkingLevel": "low",
-                    "isDefault": true,
-                },
-                {
-                    "id": "gpt-5.4-mini",
-                    "label": "GPT-5.4 Mini",
-                    "thinkingLevels": openai_thinking,
-                    "defaultThinkingLevel": "low",
-                },
-                {
-                    "id": "gpt-5.3-codex",
-                    "label": "GPT-5.3 Codex",
-                    "thinkingLevels": openai_thinking,
-                    "defaultThinkingLevel": "low",
-                },
-            ]),
-            "gpt-5.4",
-            "dynamic",
-        ),
-        "opencode" | "opencode2" => (
-            json!([{ "id": "default", "label": "Config default", "isDefault": true }]),
-            "default",
-            "dynamic",
-        ),
-        "pi" | "omp" | "antigravity" | "agy" | "cursor" | "copilot" => (
-            json!([{ "id": "default", "label": "Config default", "isDefault": true }]),
-            "default",
-            "dynamic",
-        ),
-        other => {
-            return json!({
-                "success": false,
-                "error": format!("Agent \"{other}\" does not support AI commit messages."),
-            });
-        }
-    };
-    let label = agent_label(agent_id);
-    json!({
-        "success": true,
-        "capability": {
-            "id": agent_id,
-            "label": label,
-            "modelSource": source,
-            "models": models,
-            "defaultModelId": default_id,
-        },
-        "models": models,
-        "defaultModelId": default_id,
-        "catalogOrigin": "spec",
-    })
 }
 
 #[cfg(test)]

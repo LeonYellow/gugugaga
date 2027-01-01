@@ -837,16 +837,14 @@ impl Desk {
             Offers::Commands { .. } => {
                 let models = chat.options["models"]
                     .as_array()
+                    .filter(|a| !a.is_empty())
                     .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+                    .unwrap_or_else(|| self.known_models(&chat.agent));
                 let has_models = !models.is_empty();
                 let chosen = chat.options["current"]["model"]
                     .as_str()
                     .unwrap_or_default();
-                let cur_model = models
-                    .iter()
-                    .find(|m| m["id"] == chosen || m["resolvedModel"] == chosen)
-                    .or_else(|| models.iter().find(|m| m["isDefault"] == true));
+                let cur_model = resolve_model(models, chosen);
                 let has_efforts = cur_model
                     .and_then(|m| m["efforts"].as_array())
                     .is_some_and(|e| !e.is_empty());
@@ -863,14 +861,6 @@ impl Desk {
                     builtin.push((
                         "default".into(),
                         self.say("切换到构建模式", "Switch to Build mode").into(),
-                        String::new(),
-                        None,
-                    ));
-                }
-                if matches!(agent, "codex" | "antigravity") {
-                    builtin.push((
-                        "new".into(),
-                        self.say("开始新聊天", "Start a new chat").into(),
                         String::new(),
                         None,
                     ));
@@ -894,8 +884,18 @@ impl Desk {
                 if chat.does("clear") {
                     builtin.push((
                         "clear".into(),
-                        self.say("清除对话上下文", "Clear conversation context")
-                            .into(),
+                        self.say(
+                            "清除上下文并开始新聊天（别名 /new）",
+                            "Clear context & start new chat (alias /new)",
+                        )
+                        .into(),
+                        String::new(),
+                        None,
+                    ));
+                } else if matches!(agent, "codex" | "antigravity") {
+                    builtin.push((
+                        "new".into(),
+                        self.say("开始新聊天", "Start a new chat").into(),
                         String::new(),
                         None,
                     ));
@@ -1460,12 +1460,13 @@ impl Desk {
     fn apply_effort_arg(&mut self, id: &str, arg: &str) {
         let low = arg.trim().to_lowercase();
         let matched = self.chats.get(id).and_then(|c| {
-            let models = c.options["models"].as_array()?;
+            let models = c.options["models"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| self.known_models(&c.agent));
             let cur = c.options["current"]["model"].as_str().unwrap_or_default();
-            let model = models
-                .iter()
-                .find(|m| m["id"] == cur || m["resolvedModel"] == cur)
-                .or_else(|| models.iter().find(|m| m["isDefault"] == true))?;
+            let model = resolve_model(models, cur)?;
             model["efforts"].as_array()?.iter().find_map(|e| {
                 let val = e["value"].as_str()?;
                 let lbl = e["label"].as_str().unwrap_or_default();
@@ -1565,7 +1566,7 @@ impl Desk {
                 "model" if !multiline && !has_attachments => {
                     self.write_in(id, Writing::clear);
                     if rest.is_empty() {
-                        self.open_model_picker(id, false);
+                        self.open_model_picker(id);
                     } else {
                         self.apply_model_arg(id, &rest);
                     }
@@ -1574,7 +1575,39 @@ impl Desk {
                 "effort" if !multiline && !has_attachments => {
                     self.write_in(id, Writing::clear);
                     if rest.is_empty() {
-                        self.open_model_picker(id, true);
+                        let available: Vec<String> = self
+                            .chats
+                            .get(id)
+                            .and_then(|c| {
+                                let cur = c.options["current"]["model"].as_str().unwrap_or("");
+                                let list = c.options["models"].as_array()?;
+                                let m = resolve_model(list, cur)?;
+                                let arr = m["efforts"].as_array()?;
+                                Some(
+                                    arr.iter()
+                                        .filter_map(|e| e["value"].as_str().map(ToOwned::to_owned))
+                                        .collect(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let msg = if available.is_empty() {
+                            self.say(
+                                "当前模型不支持调整推理强度",
+                                "The active model does not support reasoning effort levels",
+                            )
+                            .to_owned()
+                        } else if self.chinese {
+                            format!(
+                                "可用推理强度：{} — 点击输入框右侧强度胶囊或输入 /effort <档位>",
+                                available.join(" / ")
+                            )
+                        } else {
+                            format!(
+                                "Available effort levels: {} — use the effort pill or /effort <level>",
+                                available.join(" / ")
+                            )
+                        };
+                        self.tell(msg, None);
                     } else {
                         self.apply_effort_arg(id, &rest);
                     }
@@ -1869,11 +1902,44 @@ impl Desk {
     }
 
     pub(super) fn set_chat_option(&mut self, id: &str, key: &str, value: &str) {
+        let known_models = self
+            .chats
+            .get(id)
+            .map(|c| self.known_models(&c.agent).to_vec())
+            .unwrap_or_default();
         if let Some(chat) = self.chats.get_mut(id) {
+            chat.options_seq = chat.options_seq.wrapping_add(1);
             chat.options["current"][key] = match value {
                 "true" | "false" => json!(value == "true"),
                 _ => json!(value),
             };
+            if key == "model" {
+                let models = chat.options["models"]
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&known_models);
+                if let Some(m) = resolve_model(models, value) {
+                    let cur_e = chat.options["current"]["effort"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let next_e =
+                        crate::backend::chat::models::resolve_effort_for_model(m, cur_e.as_deref())
+                            .map(ToOwned::to_owned);
+                    match next_e {
+                        None => {
+                            if let Some(obj) = chat.options["current"].as_object_mut() {
+                                obj.shift_remove("effort");
+                            }
+                        }
+                        Some(clamped) if cur_e.is_some() && cur_e.as_deref() != Some(&clamped) => {
+                            chat.options["current"]["effort"] = json!(clamped);
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         let request = json!({ "sessionId": id, "key": key, "value": value });
         let own = id.to_owned();
@@ -3552,7 +3618,7 @@ impl Desk {
         ];
         let (own, mode) = (chat.id.clone(), known.0);
         let items = menu(move |desk| {
-            let mut items: Vec<Item> = PERMISSIONS
+            PERMISSIONS
                 .iter()
                 .map(|(id, sign, title, about)| {
                     let own = own.clone();
@@ -3562,19 +3628,7 @@ impl Desk {
                     let choose = choose.symbol(sign).about(desk.say(about.0, about.1));
                     choose.checked(*id == mode).into()
                 })
-                .collect();
-            let own = own.clone();
-            let plan = item(desk.say("计划模式", "Plan Mode"), move |desk| {
-                let to = if plans { "default" } else { "plan" };
-                desk.set_chat_option(&own, "interactionMode", to);
-            });
-            let about = desk.say(
-                "先商量怎么做，批准后才动手",
-                "Agrees on a plan before it does anything",
-            );
-            items.push(Item::Line);
-            items.push(plan.symbol("map").about(about).checked(plans).into());
-            items
+                .collect()
         });
         let el = self.small_chooser("permissions", shown, items);
         if plans {
@@ -3600,10 +3654,7 @@ impl Desk {
             .filter(|a| !a.is_empty())
             .map(Vec::as_slice)
             .unwrap_or_else(|| self.known_models(&chat.agent));
-        let known = models
-            .iter()
-            .find(|it| it["id"] == chosen || it["resolvedModel"] == chosen)
-            .or_else(|| models.iter().find(|it| it["isDefault"] == true));
+        let known = resolve_model(models, chosen);
         let title = known
             .and_then(|it| it["label"].as_str())
             .map(ToOwned::to_owned)
@@ -3622,16 +3673,19 @@ impl Desk {
         let efforts_count = known
             .and_then(|it| it["efforts"].as_array())
             .map_or(0, Vec::len);
-        let has_effort = efforts_count == 1
-            && known
-                .and_then(|it| it["efforts"].as_array())
-                .is_some_and(|e| e.iter().any(|it| it["value"] == effort));
-        if has_effort {
-            shown.push(words(
-                effort_name(self, effort),
-                12.5,
-                theme.muted_foreground,
-            ));
+        if efforts_count == 1 {
+            if let Some(single) = known.and_then(|m| {
+                crate::backend::chat::models::resolve_effort_for_model(
+                    m,
+                    (!effort.is_empty()).then_some(effort),
+                )
+            }) {
+                shown.push(words(
+                    effort_name(self, single),
+                    12.5,
+                    theme.muted_foreground,
+                ));
+            }
         }
         if known.is_some_and(|it| it["supportsFastMode"] == true) && current["fastMode"] == true {
             shown.push(icon("bolt.fill", 11.5, theme.warning));
@@ -3652,7 +3706,7 @@ impl Desk {
                 if open {
                     desk.close_model_picker(&cid);
                 } else {
-                    desk.open_model_picker(&cid, false);
+                    desk.open_model_picker(&cid);
                 }
             }))
     }
@@ -3668,23 +3722,13 @@ impl Desk {
             .filter(|a| !a.is_empty())
             .map(Vec::as_slice)
             .unwrap_or_else(|| self.known_models(&chat.agent));
-        let known = models
-            .iter()
-            .find(|it| it["id"] == chosen || it["resolvedModel"] == chosen)
-            .or_else(|| models.iter().find(|it| it["isDefault"] == true))?;
+        let known = resolve_model(models, chosen)?;
         let efforts = known["efforts"].as_array().filter(|e| e.len() > 1)?;
         let effort_raw = current["effort"].as_str().unwrap_or_default();
-        let active_effort = if !effort_raw.is_empty() {
-            effort_raw
-        } else {
-            known["defaultEffort"]
-                .as_str()
-                .or_else(|| efforts.first().and_then(|e| e["value"].as_str()))
-                .unwrap_or_default()
-        };
-        if active_effort.is_empty() {
-            return None;
-        }
+        let active_effort = crate::backend::chat::models::resolve_effort_for_model(
+            known,
+            (!effort_raw.is_empty()).then_some(effort_raw),
+        )?;
         let values: Vec<String> = efforts
             .iter()
             .filter_map(|e| e["value"].as_str().map(ToOwned::to_owned))
@@ -3702,6 +3746,7 @@ impl Desk {
                 words(label, 12.0, theme.muted_foreground).medium(),
                 icon("chevron.down", 8.5, theme.muted_foreground),
             ])
+            .key(format!("effort-pill-{}-{chosen}", chat.agent))
             .name("effort")
             .hint(tip)
             .gap(4.0)
@@ -4036,8 +4081,14 @@ impl Desk {
     }
 }
 
+/// Matches a chosen model ID against catalog rows via the shared backend resolver.
+pub(in crate::desk) fn resolve_model<'a>(models: &'a [Value], chosen: &str) -> Option<&'a Value> {
+    crate::backend::chat::models::find_model(models, chosen)
+}
+
 pub(in crate::desk) fn effort_name(desk: &Desk, value: &str) -> String {
     match value {
+        "none" | "off" => desk.say("关闭", "Off"),
         "minimal" => desk.say("最低", "Minimal"),
         "low" => desk.say("低", "Low"),
         "medium" => desk.say("中", "Medium"),
@@ -4045,6 +4096,8 @@ pub(in crate::desk) fn effort_name(desk: &Desk, value: &str) -> String {
         "xhigh" => desk.say("很高", "Extra High"),
         "max" => desk.say("最高", "Max"),
         "ultra" => desk.say("极致", "Ultra"),
+        "persistent" => desk.say("持久", "Persistent"),
+        "default" => desk.say("默认", "Default"),
         other => other,
     }
     .to_owned()

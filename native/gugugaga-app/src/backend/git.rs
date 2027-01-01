@@ -1008,6 +1008,7 @@ const CHANGES: &[&str] = &[
     "pull",
     "fastForward",
     "push",
+    "syncFork",
     "resolveConflict",
     "appendGitignore",
 ];
@@ -1033,6 +1034,7 @@ const KNOWN: &[&str] = &[
     "pull",
     "fastForward",
     "push",
+    "syncFork",
     "resolveConflict",
     "appendGitignore",
     "status",
@@ -1194,6 +1196,7 @@ fn run(folder: &Path, action: &str, args: &Value) -> Answer {
             Ok(json!({}))
         }
         "push" => done(push(folder, args)),
+        "syncFork" => super::projects::fork::sync_fork(folder, args),
         "resolveConflict" => {
             let (path, side) = (text("filePath"), text("resolution"));
             let is_theirs = side.contains("their") || side.contains("incoming");

@@ -505,12 +505,18 @@ impl Desk {
         .height(22.0)
     }
 
-    /// Floating Global Review Loop Drawer (mounted in `desk/mod.rs` so Browser mask/DOM, PDF,
-    /// Audio/Video, 3D, Table & Document reviews are ALWAYS visible and accessible from any tab).
-    pub(in crate::desk) fn global_review_drawer_layer(&self) -> Option<Element> {
+    /// Floating Global Review Loop card for the unified bottom-right overlay stack (mounted in
+    /// `desk/mod.rs` alongside Computer Use PiP so they stack cleanly without colliding).
+    /// When collapsed, the pill hides automatically if the active document already renders
+    /// `doc_stage_strip` (which carries its own review button).
+    pub(in crate::desk) fn global_review_card(&self) -> Option<Element> {
         let count = self.review_loop.items.len();
         if !self.review_loop.drawer_open {
-            if count == 0 {
+            if count == 0
+                || self
+                    .current_document()
+                    .is_some_and(|doc| self.has_doc_stage_strip(doc))
+            {
                 return None;
             }
             let theme = &self.theme;
@@ -540,9 +546,8 @@ impl Desk {
             .background(theme.popover)
             .hover(theme.accent)
             .shadow()
-            .on_click(on(|desk| desk.review_loop.drawer_open = true))
-            .place(None, Some(16.0), Some(42.0), None);
-            return Some(row([pill]).key("global review pill").lets_through());
+            .on_click(on(|desk| desk.review_loop.drawer_open = true));
+            return Some(pill);
         }
 
         let active_path = self.current_file().unwrap_or_default();
@@ -555,9 +560,8 @@ impl Desk {
             .clip()
             .border(theme.primary.alpha(0.45))
             .background(theme.popover)
-            .shadow()
-            .place(None, Some(16.0), Some(42.0), None);
-        Some(row([panel]).key("global review drawer").lets_through())
+            .shadow();
+        Some(panel)
     }
 
     /// Unified 8-Media Review Drawer rendered inside the global overlay when open.

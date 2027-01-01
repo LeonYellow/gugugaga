@@ -55,11 +55,6 @@ const OTHERS: &[(Page, Said, &str)] = &[
     ),
     (
         Page::Agents,
-        ("自动更新", "Auto Update"),
-        "智能体 升级 upgrade agent",
-    ),
-    (
-        Page::Agents,
         ("模型被替换时中断本轮", "Abort Turn on Model Substitution"),
         "模型 替换 中断 mismatch abort",
     ),

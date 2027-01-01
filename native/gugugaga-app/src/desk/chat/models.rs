@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use super::composer::effort_name;
+use super::composer::resolve_model;
 use crate::desk::agents;
 use crate::desk::parts::*;
 use crate::desk::Desk;
@@ -56,7 +56,6 @@ pub struct ModelPicker {
     pub filter_agent: Option<String>,
     /// Which providers currently have their legacy models expanded.
     pub expanded_legacy: HashSet<String>,
-    pub focus_effort: bool,
     /// Any provider is still being probed for its models, and how many polls have run.
     pub listing: bool,
     /// Providers currently being probed for their models.
@@ -320,7 +319,7 @@ impl Desk {
         self.known_models(agent).to_vec()
     }
 
-    pub(super) fn open_model_picker(&mut self, chat_id: &str, focus_effort: bool) {
+    pub(super) fn open_model_picker(&mut self, chat_id: &str) {
         self.load_chat_options(chat_id);
         if let Some(chat) = self.chats.get_mut(chat_id) {
             let current = chat.options["current"]["model"]
@@ -332,9 +331,11 @@ impl Desk {
                 .cloned()
                 .unwrap_or_default();
             let (_, legacy) = partition_models(&chat.agent, &models);
-            let cur_is_legacy = legacy
-                .iter()
-                .any(|m| m["id"] == current.as_str() || m["resolvedModel"] == current.as_str());
+            let cur_is_legacy = legacy.iter().any(|m| {
+                m["id"] == current.as_str()
+                    || m["resolvedModel"] == current.as_str()
+                    || m["alias"] == current.as_str()
+            });
             let mut expanded_legacy = HashSet::new();
             if cur_is_legacy {
                 expanded_legacy.insert(chat.agent.clone());
@@ -344,7 +345,6 @@ impl Desk {
                 query: String::new(),
                 filter_agent: None,
                 expanded_legacy,
-                focus_effort,
                 listing: false,
                 listing_agents: HashSet::new(),
                 asked: 0,
@@ -526,6 +526,7 @@ impl Desk {
         self.remember_recent_model(agent, model_id, label);
         let next_models = self.known_models(agent).to_vec();
         if let Some(chat) = self.chats.get_mut(chat_id) {
+            chat.options_seq = chat.options_seq.wrapping_add(1);
             chat.agent = agent.to_owned();
             if !next_models.is_empty() {
                 chat.options["models"] = json!(next_models);
@@ -616,18 +617,7 @@ impl Desk {
         let chosen_id = current["model"].as_str().unwrap_or_default();
         let fast = current["fastMode"] == true;
         let active_models = self.models_for_picker(chat, &chat.agent);
-        let known_model = active_models
-            .iter()
-            .find(|m| m["id"] == chosen_id || m["resolvedModel"] == chosen_id)
-            .or_else(|| active_models.iter().find(|m| m["isDefault"] == true));
-        let effort_raw = current["effort"].as_str().unwrap_or_default();
-        let effort = if effort_raw.is_empty() {
-            known_model
-                .and_then(|m| m["defaultEffort"].as_str())
-                .unwrap_or_default()
-        } else {
-            effort_raw
-        };
+        let known_model = resolve_model(&active_models, chosen_id);
         let picked_id = known_model
             .and_then(|m| m["id"].as_str())
             .unwrap_or(chosen_id);
@@ -639,7 +629,7 @@ impl Desk {
             &picker.query,
             self.say("搜索全部厂商模型…", "Search models across providers…"),
         );
-        search.focused = !picker.focus_effort;
+        search.focused = true;
         search.changed = Some(hears(move |desk: &mut Self, text| {
             if let Some(c) = desk.chats.get_mut(&cid_search) {
                 c.model_picker.query = text;
@@ -1168,53 +1158,6 @@ impl Desk {
 
         parts.push(scroll(rows).up_to(LIST_MAX_H));
 
-        // Effort step bar for the currently active model.
-        let efforts = known_model
-            .and_then(|m| m["efforts"].as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if !efforts.is_empty() {
-            parts.push(line(theme.border));
-            let mut pills = Vec::new();
-            for lvl in efforts {
-                let val = lvl["value"].as_str().unwrap_or_default().to_owned();
-                let is_it = val == effort;
-                let title = effort_name(self, &val);
-                let cid = chat_id.clone();
-                pills.push(
-                    row([words(
-                        title,
-                        11.5,
-                        if is_it {
-                            theme.primary_foreground
-                        } else {
-                            theme.foreground
-                        },
-                    )
-                    .medium()])
-                    .justify(Align::Center)
-                    .height(24.0)
-                    .pad_x(8.0)
-                    .radius(6.0)
-                    .grow()
-                    .background(if is_it {
-                        theme.primary
-                    } else {
-                        theme.muted.alpha(0.6)
-                    })
-                    .hover(if is_it { theme.primary } else { theme.accent })
-                    .on_click(on(move |desk| desk.set_chat_option(&cid, "effort", &val))),
-                );
-            }
-            parts.push(
-                column([
-                    words(self.say("推理强度", "Effort"), 11.0, theme.muted_foreground),
-                    row(pills).gap(4.0),
-                ])
-                .gap(5.0),
-            );
-        }
-
         // Fast mode switch
         if known_model.is_some_and(|m| m["supportsFastMode"] == true) {
             let cid = chat_id.clone();
@@ -1289,7 +1232,13 @@ fn record_model_label(labels: &mut HashMap<String, String>, agent: &str, m: &Val
     labels.entry(id.to_owned()).or_insert_with(|| label.clone());
     if let Some(resolved) = m["resolvedModel"].as_str().filter(|s| !s.is_empty()) {
         labels.insert(format!("{agent}::{resolved}"), label.clone());
-        labels.entry(resolved.to_owned()).or_insert(label);
+        labels
+            .entry(resolved.to_owned())
+            .or_insert_with(|| label.clone());
+    }
+    if let Some(alias) = m["alias"].as_str().filter(|s| !s.is_empty()) {
+        labels.insert(format!("{agent}::{alias}"), label.clone());
+        labels.entry(alias.to_owned()).or_insert(label);
     }
 }
 

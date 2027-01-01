@@ -162,7 +162,7 @@ impl Desk {
     }
 
     fn choose_parent(&mut self) {
-        let pick = "repos:pickDirectory";
+        let pick = "shell:pickDirectory";
         self.client.ask(pick, vec![], |desk, chosen| {
             let chosen = chosen.unwrap_or_default();
             if let Some(path) = chosen.as_str() {

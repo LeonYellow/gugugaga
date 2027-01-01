@@ -12,20 +12,8 @@ impl Session {
     pub fn open(state: &Path) -> Self {
         Self(Document::open(state, "session", || {
             json!({
-                "activeRepoId": null,
-                "activeWorktreeId": null,
-                "activeTabId": null,
-                "tabsByWorktree": {},
-                "terminalLayoutsByTabId": {},
-                "openFilesByWorktree": {},
-                "markdownFrontmatterVisible": {},
-                "browserTabsByWorktree": {},
                 "browserPagesByWorkspace": {},
-                "activeBrowserTabIdByWorktree": {},
-                "activeFileIdByWorktree": {},
-                "activeTabTypeByWorktree": {},
                 "browserUrlHistory": [],
-                "defaultTerminalTabsAppliedByWorktreeId": {},
                 "chatDrafts": {},
             })
         }))

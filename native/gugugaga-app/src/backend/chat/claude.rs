@@ -384,28 +384,7 @@ impl Claude {
             (self.hear)(Said::Account(value["account"].clone()));
         }
         let offered = value["models"].as_array().cloned().unwrap_or_default();
-        let standard = offered.iter().find(|it| it["value"] == "default");
-        let standard = standard
-            .map(|it| it["resolvedModel"].clone())
-            .unwrap_or_default();
-        let named: Vec<&Value> = offered
-            .iter()
-            .filter(|it| it["value"] != "default")
-            .collect();
-        let known = named.iter().any(|it| it["resolvedModel"] == standard);
-        let models = offered.iter().filter(|it| it["value"] != "default" || !known).map(|it| {
-            let efforts = it["supportedEffortLevels"].as_array().into_iter().flatten();
-            json!({
-                "id": it["value"],
-                "label": it["displayName"],
-                "description": it["description"],
-                "resolvedModel": it["resolvedModel"],
-                "isDefault": it["value"] == "default" || it["resolvedModel"] == standard,
-                "efforts": efforts.map(|it| json!({ "value": it, "label": effort(it) })).collect::<Value>(),
-                "supportsFastMode": it["supportsFastMode"] == true,
-            })
-        });
-        let models: Vec<Value> = models.collect();
+        let models = super::models::parse_claude_model_entries(&offered);
         if !models.is_empty() {
             (self.hear)(Said::Models(models));
         }
@@ -716,17 +695,6 @@ impl Claude {
 
 fn tool(id: &str) -> String {
     format!("claude-tool:{id}")
-}
-
-fn effort(level: &Value) -> &'static str {
-    match level.as_str().unwrap_or_default() {
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "Extra high",
-        "max" => "Max",
-        _ => "Other",
-    }
 }
 
 /// What a tool printed. Pictures are only named.

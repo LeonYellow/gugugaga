@@ -199,21 +199,6 @@ impl Desk {
         self.keep_notes(&home, notes);
     }
 
-    pub(in crate::desk) fn add_markdown_note(
-        &mut self,
-        home: &Home,
-        path: &str,
-        lines: (usize, usize),
-        body: &str,
-    ) {
-        let mut note = Note::new(&home.workspace, path, lines, body);
-        note.raw["source"] = json!("markdown");
-        let mut notes = self.notes_of(home).to_vec();
-        notes.push(note);
-        notes.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
-        self.keep_notes(home, notes);
-    }
-
     pub(in crate::desk) fn drop_notes(&mut self, home: &Home, fits: impl Fn(&Note) -> bool) {
         let mut notes = self.notes_of(home).to_vec();
         notes.retain(|it| !fits(it));

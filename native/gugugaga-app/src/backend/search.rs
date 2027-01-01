@@ -158,35 +158,6 @@ pub fn files(args: &Value) -> Value {
     json!(found)
 }
 
-pub fn markdown(args: &Value) -> Value {
-    documents(args["rootPath"].as_str().unwrap_or_default(), &files(args))
-}
-
-/// The Markdown files among those of a folder.
-pub fn documents(root: &str, files: &Value) -> Value {
-    files
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|path| {
-            let lower = path.to_lowercase();
-            [".md", ".mdx", ".markdown"]
-                .iter()
-                .any(|it| lower.ends_with(it))
-        })
-        .map(|path| {
-            let base = path.rsplit('/').next().unwrap_or(path);
-            json!({
-                "filePath": format!("{root}/{path}"),
-                "relativePath": path,
-                "basename": base,
-                "name": base.rsplit_once('.').map_or(base, |it| it.0),
-            })
-        })
-        .collect()
-}
-
 fn matcher(args: &Value) -> Result<RegexMatcher, String> {
     RegexMatcherBuilder::new()
         .case_insensitive(args["caseSensitive"] != true)

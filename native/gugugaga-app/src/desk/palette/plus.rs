@@ -274,7 +274,8 @@ impl Desk {
 
         // 4. URL / host and files.
         let mut resource_goals: Vec<Goal> = Vec::new();
-        if q_trim.starts_with("http://") || q_trim.starts_with("https://") {
+        let has_site = q_trim.starts_with("http://") || q_trim.starts_with("https://");
+        if has_site {
             let url = q_trim.to_owned();
             let open_lbl = self.say("打开网址", "Open URL");
             resource_goals.push(Goal {
@@ -330,6 +331,7 @@ impl Desk {
         }
 
         if !has_create_hit
+            && !has_site
             && !root.is_empty()
             && !q_trim.starts_with('/')
             && !q_trim.starts_with('~')

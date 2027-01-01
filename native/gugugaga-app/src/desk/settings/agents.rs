@@ -197,6 +197,9 @@ fn effort_rank(id: &str) -> u8 {
         "high" => 4,
         "xhigh" | "extra-high" | "extra_high" => 5,
         "max" | "maximum" => 6,
+        "ultra" => 7,
+        "persistent" => 8,
+        "default" => 9,
         _ => 10,
     }
 }
@@ -509,8 +512,15 @@ impl Desk {
         let models = told["models"].as_array().cloned().unwrap_or_default();
         let own = &mut self.settings_view.agents;
         if !models.is_empty() {
-            own.models.insert(agent.to_owned(), models);
+            own.models.insert(agent.to_owned(), models.clone());
             own.model_errors.remove(agent);
+            // Keep open chats of this provider in sync with freshly probed catalogs/efforts.
+            for chat in self.chats.values_mut() {
+                if chat.agent == agent && chat.options.is_object() {
+                    chat.options["models"] = json!(models);
+                    chat.options["modelsKnown"] = json!(true);
+                }
+            }
         } else {
             own.models.entry(agent.to_owned()).or_default();
             if let Some(err) = told["error"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -661,7 +671,7 @@ impl Desk {
         let usual_model = usual(&own["model"]);
         // What is usual for one model means nothing for another.
         let usual_effort = usual(&own["options"]["effort"]).filter(|_| model.is_none());
-        let find = |id: &String| models.iter().find(|it| it["id"] == id.as_str());
+        let find = |id: &String| crate::backend::chat::models::find_model(models, id);
         let label = |id: &String| find(id).map_or(id.clone(), |it| written(&it["label"]));
         let free = if once {
             self.say("默认", "Default")
@@ -744,8 +754,10 @@ impl Desk {
             let mut sorted: Vec<String> = efforts.iter().map(|it| written(&it["value"])).collect();
             sorted.sort_by_key(|id| effort_rank(id));
             let label = |id: &String| effort_name(self, id);
-            let none = first(usual_effort.as_ref().map(label));
-            let shown = effort.as_ref().map_or(none.1.clone(), label);
+            let valid_usual = usual_effort.filter(|u| sorted.iter().any(|s| s == u));
+            let valid_effort = effort.filter(|e| sorted.iter().any(|s| s == e));
+            let none = first(valid_usual.as_ref().map(label));
+            let shown = valid_effort.as_ref().map_or(none.1.clone(), label);
             let mut all: Choices = vec![Some(none)];
             if !sorted.is_empty() {
                 all.push(None);
@@ -764,7 +776,7 @@ impl Desk {
                 theme,
                 &title,
                 shown,
-                choices(all, "effort", effort),
+                choices(all, "effort", valid_effort),
             ));
         }
         parts
@@ -925,16 +937,6 @@ impl Desk {
         let default_title = self.say("默认智能体", "Default Agent");
         let default_picker = chooser(theme, default_title, default_shown, default_menu);
 
-        let auto_update_on = self.settings["agentAutoUpdate"] == true;
-        let auto_update_switch = switch(Switch {
-            on: auto_update_on,
-            enabled: true,
-            changed: Some(hears(|desk: &mut Self, on: bool| {
-                desk.set_setting("agentAutoUpdate", json!(on));
-            })),
-        })
-        .name("agent auto update");
-
         let abort_mismatch_on = self.settings["abortTurnOnModelMismatch"] == true;
         let abort_mismatch_switch = switch(Switch {
             on: abort_mismatch_on,
@@ -953,14 +955,6 @@ impl Desk {
                     "Agent used by default for new sessions",
                 ),
                 vec![default_picker],
-            ),
-            self.settings_row(
-                self.say("自动更新", "Auto Update"),
-                self.say(
-                    "智能体空闲时自动升级",
-                    "Automatically upgrade agents when idle",
-                ),
-                vec![auto_update_switch],
             ),
             self.settings_row(
                 self.say("模型被替换时中断本轮", "Abort Turn on Model Substitution"),
@@ -1047,9 +1041,6 @@ impl Desk {
             words(self.say("使用情况", "Usage"), 11.5, theme.muted_foreground)
                 .medium()
                 .width(184.0),
-            row([words(self.say("思考", "Think"), 11.5, theme.muted_foreground).medium()])
-                .width(50.0)
-                .justify(Align::Center),
             row([words(self.say("菜单", "Menu"), 11.5, theme.muted_foreground).medium()])
                 .width(64.0)
                 .justify(Align::Center),
@@ -1215,6 +1206,22 @@ impl Desk {
 
     fn quota_source_chooser(&self, kind: &str) -> Element {
         let theme = &self.theme;
+        if !crate::backend::model_providers::BINDABLE_AGENTS.contains(&kind) {
+            return row([
+                icon("person", 12.0, theme.muted_foreground),
+                words(
+                    self.say("个人账号", "Personal"),
+                    12.0,
+                    theme.muted_foreground,
+                )
+                .lines(1)
+                .shrink(),
+            ])
+            .gap(6.0)
+            .height(28.0)
+            .pad_x(8.0)
+            .width(132.0);
+        }
         let bound_name = self.settings_view.models.bound_provider_name(kind);
         let (sym, label, is_custom) = match bound_name {
             Some(pname) => ("square.stack.3d.up", pname.to_owned(), true),
@@ -1308,30 +1315,26 @@ impl Desk {
             .width(184.0);
         }
         let entry = &self.settings_view.usage.limits[kind];
-        let s_pct = entry["session"]["usedPercent"].as_f64();
-        let w_pct = entry["weekly"]["usedPercent"].as_f64();
-        if s_pct.is_none() && w_pct.is_none() {
-            return words(
-                self.say("读不到", "Unavailable"),
-                11.5,
-                theme.muted_foreground,
-            )
-            .width(184.0);
-        }
+        let shows_left = self.status_bar.shows_left();
         let now_ms = now();
         let meter_row = |tag: &str, win: &Value| -> Element {
-            let pct = win["usedPercent"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
-            let fill = (pct / 100.0).clamp(0.0, 1.0);
-            let bar_color = if pct >= 90.0 {
+            let used = win["usedPercent"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
+            let shown_pct = if shows_left {
+                (100.0 - used).clamp(0.0, 100.0)
+            } else {
+                used
+            };
+            let fill = (shown_pct / 100.0).clamp(0.0, 1.0);
+            let bar_color = if used >= 90.0 {
                 theme.destructive
-            } else if pct >= 75.0 {
+            } else if used >= 75.0 {
                 theme.warning
             } else {
                 theme.muted_foreground
             };
-            let bar = if pct <= 0.0 {
+            let bar = if shown_pct <= 0.0 {
                 row([])
-                    .width(62.0)
+                    .width(60.0)
                     .height(5.0)
                     .radius(2.5)
                     .background(theme.muted)
@@ -1345,7 +1348,7 @@ impl Desk {
                         .share(f),
                     row([]).height(5.0).share((1.0 - f).max(0.001)),
                 ])
-                .width(62.0)
+                .width(60.0)
                 .height(5.0)
                 .radius(2.5)
                 .background(theme.muted)
@@ -1356,24 +1359,50 @@ impl Desk {
                 .map(|at| time_left(false, now_ms, at))
                 .unwrap_or_else(|| "–".into());
             row([
-                words(tag, 11.0, theme.muted_foreground).width(20.0),
+                words(tag, 11.0, theme.muted_foreground)
+                    .lines(1)
+                    .width(24.0),
                 bar,
-                words(format!("{pct:.0}%"), 11.0, theme.foreground)
+                words(format!("{shown_pct:.0}%"), 11.0, theme.foreground)
                     .medium()
                     .width(30.0),
                 words(reset_txt, 10.5, theme.muted_foreground)
                     .mono()
                     .lines(1)
-                    .width(50.0),
+                    .width(48.0),
             ])
             .gap(6.0)
         };
         let mut lines = Vec::new();
-        if s_pct.is_some() {
-            lines.push(meter_row("5h", &entry["session"]));
+        if kind == "antigravity" {
+            if let Some(buckets) = entry["buckets"].as_array().filter(|b| !b.is_empty()) {
+                for bucket in buckets.iter().take(2) {
+                    if bucket["usedPercent"].as_f64().is_some() {
+                        let tag = match bucket["window"].as_str().unwrap_or("") {
+                            "5h" | "session" => "5h",
+                            "7d" | "weekly" => "7d",
+                            _ => bucket["group"].as_str().unwrap_or("pool"),
+                        };
+                        lines.push(meter_row(tag, bucket));
+                    }
+                }
+            }
         }
-        if w_pct.is_some() {
-            lines.push(meter_row("7d", &entry["weekly"]));
+        if lines.is_empty() {
+            if entry["session"]["usedPercent"].as_f64().is_some() {
+                lines.push(meter_row("5h", &entry["session"]));
+            }
+            if entry["weekly"]["usedPercent"].as_f64().is_some() {
+                lines.push(meter_row("7d", &entry["weekly"]));
+            }
+        }
+        if lines.is_empty() {
+            return words(
+                self.say("读不到", "Unavailable"),
+                11.5,
+                theme.muted_foreground,
+            )
+            .width(184.0);
         }
         column(lines).gap(3.0).width(184.0)
     }
@@ -1403,19 +1432,6 @@ impl Desk {
             })),
         })
         .name(format!("use {title}"));
-
-        let thinking_on = self.settings["agentThinkingEnabled"][kind]
-            .as_bool()
-            .unwrap_or(true);
-        let think_agent = kind.to_owned();
-        let think_switch = switch(Switch {
-            on: thinking_on,
-            enabled: true,
-            changed: Some(hears(move |desk: &mut Self, on: bool| {
-                desk.set_of_agent("agentThinkingEnabled", &think_agent, Some(json!(on)));
-            })),
-        })
-        .name(format!("thinking {title}"));
 
         // Subtitle: `v2.1.358 · Bypass` / `v1.6.6 · 已登录` / `v1.19.6` / path fallback.
         let version = self
@@ -1555,11 +1571,10 @@ impl Desk {
             .on_click(unfold.clone())
             .grow();
 
-        let (quota_cell, usage_cell, think_cell, menu_cell) = if detected {
+        let (quota_cell, usage_cell, menu_cell) = if detected {
             (
                 self.quota_source_chooser(kind),
                 self.usage_meter_cell(kind),
-                row([think_switch]).width(50.0).justify(Align::Center),
                 row([menu_switch]).width(64.0).justify(Align::Center),
             )
         } else {
@@ -1588,7 +1603,6 @@ impl Desk {
             (
                 row([]).width(132.0),
                 row([]).width(184.0),
-                row([]).width(50.0),
                 row([install_btn]).width(64.0).justify(Align::Center),
             )
         };
@@ -1600,16 +1614,9 @@ impl Desk {
             .hover(theme.accent)
             .on_click(unfold);
 
-        row([
-            left_cell,
-            quota_cell,
-            usage_cell,
-            think_cell,
-            menu_cell,
-            chevron_btn,
-        ])
-        .gap(10.0)
-        .pad(10.0, 14.0, 10.0, 14.0)
+        row([left_cell, quota_cell, usage_cell, menu_cell, chevron_btn])
+            .gap(10.0)
+            .pad(10.0, 14.0, 10.0, 14.0)
     }
 
     fn agent_details(&self, kind: &str) -> Element {
@@ -1662,7 +1669,7 @@ impl Desk {
             text("command", title_of[0], command.clone(), &default_cmd),
             browse_btn,
         ];
-        if !command.is_empty() {
+        if !command.is_empty() && !using_fallback {
             let reset_agent = kind.to_owned();
             cmd_row_items.push(button(
                 theme,
