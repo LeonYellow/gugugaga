@@ -120,15 +120,47 @@ impl SessionStats {
 /// Computes cumulative stats across all turns of a chat session.
 pub fn compute_session_stats(chat: &Chat) -> SessionStats {
     let book = chat.book.borrow();
-    let items = &book.journal.items;
-    let mut stats = SessionStats {
-        has_waiting: !chat.waiting.is_empty(),
-        ..Default::default()
-    };
+    let mut stats = book
+        .overview
+        .get_or_init(|| summarize_turns(&book.journal))
+        .clone();
+    stats.has_waiting = !chat.waiting.is_empty();
+    if chat.overview_open {
+        let indices: Vec<_> = book
+            .journal
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(at, it)| {
+                matches!(
+                    it.body,
+                    Body::Said {
+                        role: Role::Agent,
+                        ..
+                    }
+                )
+                .then_some(at)
+            })
+            .collect();
+        stats.sources_count = extract_turn_sources(&book.journal, &indices).len();
+    }
+    if stats.total_tokens == 0 {
+        if let Some(bd) = super::extras::parse_context_breakdown(&chat.context) {
+            stats.total_tokens = bd.total_used;
+        }
+    }
+    // Rough blended $4 / 1M tokens estimate for display tooltip.
+    stats.est_usd = (stats.total_tokens as f64 / 1_000_000.0) * 4.0;
+    stats.comments_count = chat.turn_comments.values().map(Vec::len).sum();
+    stats
+}
+
+/// Stats that depend only on turns, edits and plans.
+fn summarize_turns(journal: &Journal) -> SessionStats {
+    let items = &journal.items;
+    let mut stats = SessionStats::default();
     let mut edited_files: HashSet<String> = HashSet::new();
-    let mut seen_sources: HashSet<String> = HashSet::new();
     let mut seen_deliverables: HashSet<String> = HashSet::new();
-    let mut answer_indices: Vec<usize> = Vec::new();
 
     for (idx, item) in items.iter().enumerate() {
         match &item.body {
@@ -147,40 +179,36 @@ pub fn compute_session_stats(chat: &Chat) -> SessionStats {
                         stats.deletions += f.removed;
                     }
                 }
-                for d in extract_turn_deliverables(&book.journal, idx) {
+                for d in extract_turn_deliverables(journal, idx) {
                     seen_deliverables.insert(d.path);
                 }
             }
             Body::Plan { .. } => {
                 stats.has_plan = true;
             }
-            Body::Said {
-                role: Role::Agent, ..
-            } => {
-                answer_indices.push(idx);
-            }
-            Body::Tool(tool) => {
-                for ch in tools::changes(tool) {
-                    edited_files.insert(ch.path);
+            Body::Tool(tool) if super::rows::edits(&tool.name) => {
+                // A header count needs only paths. Never build a line diff just
+                // because the composer has focus or an answer is streaming.
+                let input = &tool.input;
+                if let Some(changes) = input["changes"].as_array() {
+                    for change in changes {
+                        if let Some(path) = change["path"].as_str().filter(|s| !s.is_empty()) {
+                            edited_files.insert(path.to_owned());
+                        }
+                    }
+                } else if let Some(path) = input["file_path"]
+                    .as_str()
+                    .or_else(|| input["path"].as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    edited_files.insert(path.to_owned());
                 }
             }
             _ => {}
         }
     }
-    if stats.total_tokens == 0 {
-        if let Some(bd) = super::extras::parse_context_breakdown(&chat.context) {
-            stats.total_tokens = bd.total_used;
-        }
-    }
-    // Rough blended $4 / 1M tokens estimate for display tooltip.
-    stats.est_usd = (stats.total_tokens as f64 / 1_000_000.0) * 4.0;
     stats.files_changed = edited_files.len();
     stats.deliverables_count = seen_deliverables.len();
-    for src in extract_turn_sources(&book.journal, &answer_indices) {
-        seen_sources.insert(src);
-    }
-    stats.sources_count = seen_sources.len();
-    stats.comments_count = chat.turn_comments.values().map(Vec::len).sum();
     stats
 }
 
@@ -472,12 +500,15 @@ impl Desk {
         let theme = &self.theme;
         let stats = compute_session_stats(chat);
         let active = chat.overview_open;
+        let turns = if self.chinese {
+            format!("{} 轮", stats.turn_count)
+        } else if stats.turn_count == 1 {
+            "1 turn".to_owned()
+        } else {
+            format!("{} turns", stats.turn_count)
+        };
         let label = if stats.turn_count > 0 {
-            let mut s = if self.chinese {
-                format!("{} 轮", stats.turn_count)
-            } else {
-                format!("{} turns", stats.turn_count)
-            };
+            let mut s = turns.clone();
             if stats.total_tokens > 0 {
                 s.push_str(&format!(" · {}", format_tokens(stats.total_tokens)));
             }
@@ -495,18 +526,21 @@ impl Desk {
                     stats.files_changed
                 )
             } else {
+                let files = if stats.files_changed == 1 {
+                    "1 file".to_owned()
+                } else {
+                    format!("{} files", stats.files_changed)
+                };
                 format!(
-                    "Open 4-facet overview · {} turns · {} tokens (~${:.2}) · {} files changed",
-                    stats.turn_count,
+                    "Open overview · {turns} · {} tokens (~${:.2}) · {files} changed",
                     format_tokens(stats.total_tokens),
-                    stats.est_usd,
-                    stats.files_changed
+                    stats.est_usd
                 )
             }
         } else {
             self.say(
-                "打开 4 维对话概览（轮次、产物与变更、来源、评论）",
-                "Open 4-facet overview (Turns, Deliverables, Sources, Comments)",
+                "打开对话概览（轮次、产物与变更、来源、评论）",
+                "Open overview (turns, deliverables, sources and comments)",
             )
             .to_owned()
         };
@@ -549,7 +583,12 @@ impl Desk {
     }
 
     /// Floating 4-Facet `对话概览` Popover card anchored at the top-right of the active chat.
-    pub(super) fn chat_overview_popover(&self, chat: &Chat) -> Option<Element> {
+    pub(super) fn chat_overview_popover(
+        &self,
+        chat: &Chat,
+        across: f64,
+        high: f64,
+    ) -> Option<Element> {
         if !chat.overview_open {
             return None;
         }
@@ -1085,8 +1124,8 @@ impl Desk {
                     body_rows.push(
                         words(
                             self.say(
-                                "还没有审阅评论（点击任意回答底部的评论图标即可添加）",
-                                "No review comments yet (click the comment icon under any reply)",
+                                "还没有评论。打开回复下方的“更多回复操作”即可添加。",
+                                "No comments yet. Choose Add Comment from the menu below a reply.",
                             ),
                             12.0,
                             theme.muted_foreground,
@@ -1102,11 +1141,13 @@ impl Desk {
             header,
             row(tabs_ui).gap(4.0).pad(0.0, 10.0, 8.0, 10.0).wrap(),
             line(theme.border),
-            scroll([column(body_rows).gap(3.0).padding(6.0)]).up_to(340.0),
+            scroll([column(body_rows).gap(3.0).padding(6.0)])
+                .up_to((high - 170.0).clamp(60.0, 340.0)),
         ])
         .name("chat overview popover")
         .key("chat overview popover")
-        .width(380.0)
+        .fade_in()
+        .width((across - 24.0).clamp(185.0, 380.0))
         .radius(14.0)
         .border(theme.border)
         .background(theme.popover)

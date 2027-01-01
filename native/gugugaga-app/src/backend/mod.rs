@@ -73,8 +73,8 @@ pub use files::signature;
 pub use formatter::USUAL as FORMATTED;
 pub use history::parse_iso_ms;
 pub use launches::{permissions as terminal_permissions, takes_model};
-pub use projects::sha256_hex as sha256;
-pub use projects::workspace_id;
+pub(crate) use previews::linked_picture;
+pub use projects::{sha256_hex as sha256, workspace_id};
 pub use shell::VERSION;
 
 pub type Answer = Result<Value, String>;

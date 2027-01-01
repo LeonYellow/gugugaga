@@ -208,7 +208,7 @@ pub fn own_group(command: &mut Command) -> &mut Command {
 
 /// Configures a child `Command` to start in a new detached session without a controlling terminal,
 /// avoiding `SIGTTOU`/`SIGTTIN` stops when probing interactive Unix login shells.
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub fn detached_session(command: &mut Command) -> &mut Command {
     use std::os::unix::process::CommandExt;
     // SAFETY: `setsid()` is async-signal-safe; it detaches any controlling terminal and makes

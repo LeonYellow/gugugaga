@@ -161,7 +161,7 @@ impl Reader {
                 self.pending = None;
             }
         }
-        self.book.borrow_mut().journal = Journal::of(items);
+        self.book.borrow_mut().replace_history(Journal::of(items));
     }
 
     fn take(&mut self, page: &Value) {
@@ -1493,7 +1493,7 @@ impl Desk {
         };
         let agent = self.agents.get(pane);
         let look = ChatLook::from_settings(&self.settings, theme);
-        let wide = look.max_width.min((width - 36.0).max(160.0));
+        let wide = look.column_width(width);
         let l_drop = leaf.to_owned();
         let conv = self.reader_page(leaf, wide).grow().on_drop(hears(
             move |desk: &mut Self, files: Vec<String>| {
@@ -1901,11 +1901,7 @@ impl Desk {
             let said = self.say("这里没有可以显示的内容", "There is nothing to show here");
             return told(Some("text.bubble"), said).name("reader empty");
         }
-        let rows = {
-            let mut book = reader.book.borrow_mut();
-            let counts = book.parts();
-            rows::rows(&book.journal.items, &book.open, false, |at| counts[at])
-        };
+        let (rows, keys) = reader.book.borrow_mut().prepared(false, false);
         let found = reader.find_at.and_then(|at| reader.found.get(at));
         let marked = found.and_then(|(id, part, _)| {
             let book = reader.book.borrow();
@@ -1918,10 +1914,6 @@ impl Desk {
                 _ => false,
             })
         });
-        let keys: Vec<String> = {
-            let book = reader.book.borrow();
-            rows.iter().map(|it| it.key(&book.journal.items)).collect()
-        };
         let count = rows.len();
         let needle = self
             .find
@@ -1936,6 +1928,8 @@ impl Desk {
             agent: reader.source.agent.clone(),
             root: reader.source.folder.clone(),
             remote: self.here().is_some_and(|h| h.host.is_some()),
+            pictures: self.chat_images.clone(),
+            picture_host: self.here().and_then(|h| h.host),
             gh_source: self.current_gh_source(),
             is_live: false,
             is_global: false,
@@ -1968,6 +1962,10 @@ impl Desk {
         };
         let own = key.to_owned();
         let shown = list(List {
+            reuse: Some({
+                let rows = Rc::clone(&page.rows);
+                Rc::new(move |at| rows.get(at)?.reuse())
+            }),
             margin: 18.0,
             follow: reader.holds == 0,
             place: Some(Rc::clone(&reader.place)),
@@ -1976,12 +1974,7 @@ impl Desk {
             scrolled: Some(hears(move |desk: &mut Self, to| {
                 desk.reader_scrolled(&own, to);
             })),
-            ..List::new(
-                count,
-                RowHeight::About(46.0),
-                move |at| keys[at].clone(),
-                move |at| page.row(at),
-            )
+            ..List::with_keys(count, RowHeight::About(46.0), keys, move |at| page.row(at))
         })
         .name("conversation")
         .key(reader.source.session.clone());

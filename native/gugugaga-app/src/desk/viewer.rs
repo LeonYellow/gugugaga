@@ -237,8 +237,11 @@ impl Desk {
         let dark = Rgba::hex(0x0b0b0c).alpha(0.9);
         let close = on(Self::uncover);
         let layer = |inside: Vec<Element>| {
-            stack(inside)
+            // Children already have explicit insets. A stack would overwrite them,
+            // stretching the toolbar over the center of the image.
+            column(inside)
                 .key("viewer")
+                .fade_in()
                 .name("viewer")
                 .background(dark)
                 .cover()
@@ -258,7 +261,11 @@ impl Desk {
                 let (wide, high) = (size.0 * own.zoom, size.1 * own.zoom);
                 let left = (self.size.width - wide) / 2.0 + own.moved.0;
                 let top = ABOVE + (self.viewer_room().1 - high) / 2.0 + own.moved.1;
-                let shown = row([gugugaga_kit::element::thumb(Rc::clone(picture), wide, high)])
+                let shown =
+                    row(
+                        [gugugaga_kit::element::thumb(Rc::clone(picture), wide, high)
+                            .size(wide, high)],
+                    )
                     .name("viewed picture")
                     .size(wide, high)
                     .place(Some(top), None, None, Some(left))
@@ -307,7 +314,7 @@ impl Desk {
     fn viewer_head(&self, own: &Viewer) -> Element {
         let white = Rgba::hex(0xffffff);
         let path = &own.all[own.at];
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let hint = self.say("关闭 esc", "Close esc");
         let shut = self.viewer_button("xmark", hint, on(Self::uncover));
         row([

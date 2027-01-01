@@ -254,7 +254,11 @@ impl Desk {
             let said = self.say("它还没有动静", "It has not done anything yet");
             row([words(said, 13.0, muted)]).justify(Align::Center)
         } else {
-            let (keys, page) = self.page_of(chat, all, shown, width);
+            let keys: Vec<_> = {
+                let book = chat.book.borrow();
+                shown.iter().map(|it| it.key(&book.journal.items)).collect()
+            };
+            let page = self.page_of(chat, all, Rc::new(shown), width);
             list(List {
                 margin: 16.0,
                 place: Some(Rc::clone(&watched.place)),

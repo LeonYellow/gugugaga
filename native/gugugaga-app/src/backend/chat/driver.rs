@@ -113,6 +113,222 @@ impl Start<'_> {
 
 pub type Hear = Arc<dyn Fn(Said) + Send + Sync>;
 
+/// Non-blocking prompts arrive as plain strings or rich options, and are answered by a
+/// subsequent message. Keep the same IDs and reply format across providers.
+pub(super) fn prompt_questions(raw: &[Value]) -> Value {
+    let questions: Vec<Value> = raw
+        .iter()
+        .enumerate()
+        .map(|(index, it)| {
+            let options: Vec<Value> = it["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    if let Some(label) = option.as_str() {
+                        Some(json!({ "id": label, "label": label }))
+                    } else if let Some(label) = option["label"].as_str() {
+                        let id = option["id"].as_str().unwrap_or(label);
+                        let mut shown = json!({ "id": id, "label": label });
+                        for name in ["description", "preview"] {
+                            if option[name].is_string() {
+                                shown[name] = option[name].clone();
+                            }
+                        }
+                        Some(shown)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let id = format!("q{index}");
+            let title = it["question"]
+                .as_str()
+                .or_else(|| it["title"].as_str())
+                .unwrap_or_default();
+            // Some providers only supply a title and a list of strings.
+            let multiple = it["is_multi_select"]
+                .as_bool()
+                .or_else(|| it["multiSelect"].as_bool())
+                .unwrap_or_else(|| {
+                    title.contains("可多选")
+                        || title.contains("（多选）")
+                        || title.to_ascii_lowercase().contains("select all that apply")
+                });
+            let mut q = json!({
+                "id": id,
+                "question": title,
+                "multiSelect": multiple,
+                "options": options,
+                "freeTextQuestionId": id,
+            });
+            if it["header"].is_string() {
+                q["header"] = it["header"].clone();
+            }
+            q
+        })
+        .collect();
+    let first = questions.first().cloned().unwrap_or_default();
+    let item = json!({
+        "kind": "question",
+        "question": first["question"].as_str().unwrap_or_default(),
+        "options": if first["options"].is_array() { first["options"].clone() } else { json!([]) },
+        "questions": questions,
+        "freeTextQuestionId": "q0",
+    });
+    item
+}
+
+pub(super) fn format_question_reply(raw_questions: &[Value], answers: &[Value]) -> String {
+    let mut sections = Vec::new();
+    for (index, question) in raw_questions.iter().enumerate() {
+        let qid = format!("q{index}");
+        let qtext = question["question"].as_str().unwrap_or_default().trim();
+        let Some(answer) = answers
+            .iter()
+            .find(|it| it["questionId"].as_str() == Some(qid.as_str()))
+        else {
+            continue;
+        };
+        let mut parts: Vec<&str> = answer["optionIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(other) = answer["other"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(other);
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        if qtext.is_empty() {
+            sections.push(parts.join(", "));
+        } else {
+            sections.push(format!("{qtext}\n- {}", parts.join("\n- ")));
+        }
+    }
+    if sections.is_empty() {
+        "Skipped".to_owned()
+    } else {
+        sections.join("\n\n")
+    }
+}
+
+/// Normalizes provider image blocks, including tool results, without mistaking
+/// arbitrary path or text fields for pictures.
+pub(crate) fn image_ref(block: &Value) -> Option<String> {
+    let kind = block["type"].as_str()?;
+    if !matches!(
+        kind,
+        "image"
+            | "image-ref"
+            | "localImage"
+            | "local_image"
+            | "input_image"
+            | "output_image"
+            | "image_url"
+            | "inputImage"
+            | "outputImage"
+    ) {
+        return None;
+    }
+    for path in [
+        &block["path"],
+        &block["image_url"]["url"],
+        &block["image_url"],
+        &block["url"],
+        &block["imageUrl"],
+        &block["source"]["url"],
+    ] {
+        if let Some(path) = path
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 44 << 20)
+        {
+            return Some(path.into());
+        }
+    }
+    let src = if block["source"].is_object() {
+        &block["source"]
+    } else {
+        block
+    };
+    let data = src["data"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 44 << 20)?;
+    let mime = src["media_type"]
+        .as_str()
+        .or_else(|| src["mimeType"].as_str())
+        .unwrap_or("image/png");
+    (mime.starts_with("image/") && mime.len() <= 64).then(|| format!("data:{mime};base64,{data}"))
+}
+
+/// Persist the original once so long chats don't carry a base64 payload in every snapshot.
+pub(crate) fn store_picture(data: &std::path::Path, url: &str) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (info, encoded) = url.strip_prefix("data:image/")?.split_once(";base64,")?;
+    let ext = match info {
+        "jpeg" | "jpg" => "jpg",
+        "png" => "png",
+        "gif" => "gif",
+        "webp" => "webp",
+        "avif" => "avif",
+        "bmp" => "bmp",
+        "svg+xml" => "svg",
+        _ => return None,
+    };
+    if encoded.len() > 44 << 20 {
+        return None;
+    }
+    let bytes = STANDARD.decode(encoded).ok()?;
+    if bytes.is_empty() || bytes.len() > 32 << 20 {
+        return None;
+    }
+    let folder = data.join("native-chat-pastes");
+    std::fs::create_dir_all(&folder).ok()?;
+    let file = folder.join(format!(
+        "output-{}.{ext}",
+        crate::platform::sha256_hex(&bytes)
+    ));
+    if !file.is_file() {
+        let temp = folder.join(crate::backend::new_id());
+        std::fs::write(&temp, bytes).ok()?;
+        if std::fs::rename(&temp, &file).is_err() {
+            let _ = std::fs::remove_file(temp);
+            if !file.is_file() {
+                return None;
+            }
+        }
+    }
+    Some(file.to_string_lossy().into_owned())
+}
+
+pub(crate) fn image_paths(content: &Value) -> impl Iterator<Item = String> + '_ {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| image_ref(part).or_else(|| image_ref(&part["content"])))
+}
+
+pub(super) fn output_images(hear: &Hear, id: &str, content: &Value, helper: Option<String>) {
+    let paths: Vec<_> = image_paths(content).collect();
+    if !paths.is_empty() {
+        hear(Said::Pictures {
+            id: format!("pictures:{id}"),
+            paths,
+            helper,
+        });
+    }
+}
+
 /// What an agent's program reported.
 pub enum Said {
     /// Its own id for the conversation.
@@ -148,6 +364,12 @@ pub enum Said {
         id: String,
         role: &'static str,
         text: String,
+        helper: Option<String>,
+    },
+    /// Provider-supplied pictures are journaled by path, never as tool stdout.
+    Pictures {
+        id: String,
+        paths: Vec<String>,
         helper: Option<String>,
     },
     /// A streamed reasoning block finished before the whole reply ended.

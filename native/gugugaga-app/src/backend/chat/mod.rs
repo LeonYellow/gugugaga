@@ -10,6 +10,8 @@ pub mod checkpoints;
 mod claude;
 mod codex;
 pub mod driver;
+pub(crate) use codex::generated_image;
+pub(crate) use driver::image_ref;
 pub mod goal;
 mod helpers;
 mod journal;

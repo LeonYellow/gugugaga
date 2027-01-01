@@ -58,8 +58,42 @@ impl RailState {
         self.loaded = true;
     }
 
+    /// A streaming delta can change only the latest answer preview.
+    pub fn refresh_latest(&mut self, items: &[super::journal::Item]) {
+        let Some(at) = items.iter().rposition(|it| {
+            it.helper.is_none()
+                && it.cause.is_none()
+                && matches!(
+                    it.body,
+                    Body::Said {
+                        role: Role::User,
+                        ..
+                    }
+                )
+        }) else {
+            return;
+        };
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.item_id == items[at].id)
+        {
+            let reply = reply_excerpt_after(items, at);
+            if !reply.is_empty() {
+                entry.reply = reply;
+            }
+        }
+    }
+
     /// Merges newly arrived live journal user messages into `entries` so the rail stays instant.
     pub fn sync_from_items(&mut self, items: &[super::journal::Item]) {
+        let index: std::collections::HashMap<_, _> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.item_id.clone(), i))
+            .collect();
         for (idx, item) in items.iter().enumerate() {
             if item.helper.is_some() || item.cause.is_some() {
                 continue;
@@ -74,7 +108,7 @@ impl RailState {
                 continue;
             };
             let reply = reply_excerpt_after(items, idx);
-            if let Some(existing) = self.entries.iter_mut().find(|e| e.item_id == item.id) {
+            if let Some(existing) = index.get(&item.id).and_then(|i| self.entries.get_mut(*i)) {
                 if !reply.is_empty() {
                     existing.reply = reply;
                 }

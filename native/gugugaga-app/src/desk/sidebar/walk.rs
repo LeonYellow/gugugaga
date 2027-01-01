@@ -60,6 +60,7 @@ impl Walk {
 impl Desk {
     /// Gives the keyboard to the list of workspaces.
     pub(in crate::desk) fn focus_worktree_list(&mut self) {
+        self.side.prefer_panel = false;
         (self.sidebar_hidden, self.inbox.open) = (false, false);
         self.side.has_keys = false;
         self.walk.has_keys = true;
@@ -70,7 +71,7 @@ impl Desk {
 
     /// Whether the list still has the keyboard. It has not once somebody clicked elsewhere.
     pub(in crate::desk) fn walks(&mut self, is_free: bool) -> bool {
-        if !is_free || self.sidebar_hidden || self.inbox.open {
+        if !is_free || self.sidebar_span() == 0.0 || self.inbox.open {
             self.walk.leave();
         }
         self.walk.has_keys

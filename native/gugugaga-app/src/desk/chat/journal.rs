@@ -154,7 +154,9 @@ impl Item {
                         Some(Cause::Created | Cause::TookOver(_)) => text(&given["goal"]),
                         _ => of("text", "text").join("\n\n"),
                     },
-                    images: of("image-ref", "path"),
+                    images: blocks()
+                        .filter_map(crate::backend::chat::image_ref)
+                        .collect(),
                     ended: body["completedAt"].as_u64(),
                 }
             }
@@ -258,6 +260,9 @@ impl Item {
 pub struct Journal {
     pub items: Vec<Item>,
     places: HashMap<String, usize>,
+    members: HashMap<String, Vec<usize>>,
+    /// Questions outside the loaded page, until their original rows come into view.
+    older_prompts: HashMap<String, Item>,
     /// Where older items go on, if there are any.
     pub older: Option<Value>,
     /// How far this goes, for catching up later. Null when only starting over helps.
@@ -278,16 +283,41 @@ impl Journal {
     fn count(&mut self) {
         let ids = self.items.iter().enumerate();
         self.places = ids.map(|(at, it)| (it.id.clone(), at)).collect();
+        self.members.clear();
+        for (index, item) in self.items.iter().enumerate() {
+            if let Some(turn) = &item.turn {
+                self.members.entry(turn.clone()).or_default().push(index);
+            }
+        }
+    }
+
+    /// Tool completions from older turns may arrive after the next turn has begun.
+    pub fn in_turn(&self, id: &str) -> impl Iterator<Item = &Item> {
+        self.members
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|&at| &self.items[at])
     }
 
     pub fn get(&self, id: &str) -> Option<&Item> {
-        self.places.get(id).map(|at| &self.items[*at])
+        self.places
+            .get(id)
+            .map(|at| &self.items[*at])
+            .or_else(|| self.older_prompts.get(id))
     }
 
     /// Starts over with the newest page.
     pub fn open(&mut self, page: &Value) {
         let items = page["items"].as_array().into_iter().flatten();
         self.items = items.filter_map(Item::read).collect();
+        self.older_prompts = page["olderPrompts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Item::read)
+            .map(|it| (it.id.clone(), it))
+            .collect();
         self.older = (page["hasOlder"] == true).then(|| page["window"]["nextCursor"].clone());
         self.cursor = page["liveCursor"].clone();
         self.count();
@@ -300,6 +330,9 @@ impl Journal {
             .filter_map(Item::read)
             .filter(|it| !self.places.contains_key(&it.id))
             .collect();
+        for item in &items {
+            self.older_prompts.remove(&item.id);
+        }
         items.append(&mut self.items);
         self.items = items;
         self.older = (page["hasOlder"] == true).then(|| page["window"]["nextCursor"].clone());
@@ -317,6 +350,12 @@ impl Journal {
             let first = self.items.first().map_or(0, |it| it.sequence);
             if known.is_none() && self.older.is_some() && item.sequence < first {
                 // It comes with the older ones, once they are wanted.
+                if matches!(&item.body, Body::Ask(body) if body["resolution"]["state"] == "pending")
+                {
+                    self.older_prompts.insert(item.id.clone(), item);
+                } else {
+                    self.older_prompts.remove(&item.id);
+                }
                 continue;
             }
             let more = &change["textAppend"];
@@ -336,8 +375,20 @@ impl Journal {
                 }
             }
             match known {
-                Some(at) => self.items[at] = item,
+                Some(at) => {
+                    let changed = self.items[at].turn != item.turn;
+                    self.items[at] = item;
+                    if changed {
+                        self.count();
+                    }
+                }
                 None => {
+                    if let Some(turn) = &item.turn {
+                        self.members
+                            .entry(turn.clone())
+                            .or_default()
+                            .push(self.items.len());
+                    }
                     self.places.insert(item.id.clone(), self.items.len());
                     self.items.push(item);
                 }
@@ -479,6 +530,52 @@ mod tests {
     }
 
     #[test]
+    fn pending_card_outside_the_loaded_page_survives_until_resolution() {
+        let mut journal = Journal::default();
+        let question = json!({"itemId":"earlier","sequence":3,
+            "body":{"kind":"question","delivery":"async","question":"Which?",
+                "resolution":{"state":"pending"}}});
+        let tail = json!({"itemId":"later","sequence":18,
+            "body":{"kind":"message","role":"assistant","blocks":[{"type":"text","text":"done"}]}});
+        journal.open(
+            &json!({"hasOlder":true, "window":{"nextCursor":{"sequence":18}},
+           "items":[tail],"olderPrompts":[question]}),
+        );
+        assert_eq!(journal.items.len(), 1);
+        assert!(
+            matches!(&journal.get("earlier").unwrap().body,Body::Ask(ask) if ask["delivery"]=="async")
+        );
+        let mut settled = question.clone();
+        settled["body"]["resolution"]["state"] = json!("resolved");
+        assert!(journal.take(&json!({"items":[settled]})));
+        assert!(journal.get("earlier").is_none());
+        journal.reach_back(&json!({"items":[settled]}));
+        assert_eq!(journal.items.len(), 2);
+        assert!(
+            matches!(&journal.get("earlier").unwrap().body,Body::Ask(ask) if ask["resolution"]["state"]=="resolved")
+        );
+    }
+
+    #[test]
+    fn turn_members_stay_ordered_after_prepend_late_update_and_reassignment() {
+        let mut journal = Journal::default();
+        let item = |id: &str, n: u64, scope: &str| {
+            json!({
+                "itemId":id, "sequence":n, "turnScope":{"kind":"turn","turnItemId":scope},
+                "body":{"kind":"tool-call","name":"Read","state":"completed","input":{"path":"fig.png"}}
+            })
+        };
+        let ids = |j: &Journal, id: &str| j.in_turn(id).map(|it| it.id.clone()).collect::<Vec<_>>();
+        journal.open(&json!({"items":[item("b",2,"one"),item("c",3,"two")]}));
+        journal.reach_back(&json!({"items":[item("a",1,"one")]}));
+        assert!(journal.take(&json!({"items":[item("late",4,"one"),item("a",1,"one")]})));
+        assert_eq!(ids(&journal, "one"), ["a", "b", "late"]);
+        assert!(journal.take(&json!({"items":[item("b",2,"two")]})));
+        assert_eq!(ids(&journal, "one"), ["a", "late"]);
+        assert_eq!(ids(&journal, "two"), ["b", "c"]);
+    }
+
+    #[test]
     fn reads_older_pages() {
         let page = |ids: &[&str], older: bool| {
             let items: Vec<Value> = ids.iter().map(|it| said(it, it, Value::Null)).collect();
@@ -518,6 +615,22 @@ mod tests {
         }
         let sent: Vec<(&str, &str)> = journal.sent().collect();
         assert_eq!(sent, [("0", "a"), ("4", "c")]);
+    }
+
+    #[test]
+    fn keeps_embedded_and_referenced_pictures_alongside_text() {
+        let item = Item::read(&json!({"itemId":"pic","body":{
+            "kind":"message","role":"assistant","blocks":[
+                {"type":"text","text":"preview"},
+                {"type":"image","mimeType":"image/png","data":"YWJj"},
+                {"type":"image-ref","path":"output.png"}
+            ]
+        }}))
+        .unwrap();
+        assert!(
+            matches!(item.body, Body::Said{role:Role::Agent,text,images,..}
+            if text == "preview" && images == ["data:image/png;base64,YWJj", "output.png"])
+        );
     }
 
     #[test]

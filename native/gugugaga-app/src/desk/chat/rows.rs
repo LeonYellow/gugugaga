@@ -49,6 +49,12 @@ pub enum Row {
     Changed(Vec<usize>),
     /// Real disk-level file changes captured by Shadow Git Index checkpoints.
     TurnChanged(usize),
+    /// Thumbnails stay available even when the tool run is collapsed or there is no text reply.
+    Pictures {
+        turn: usize,
+        viewed: Vec<String>,
+        delivered: Vec<String>,
+    },
     /// After an answer: copy it, and when it was given.
     Ending {
         answers: Vec<usize>,
@@ -59,6 +65,18 @@ pub enum Row {
 }
 
 impl Row {
+    pub fn reuse(&self) -> Option<&'static str> {
+        match self {
+            Self::User(_) => Some("user"),
+            Self::Answer { .. } => Some("answer"),
+            Self::Worked { .. } => Some("worked"),
+            Self::Ending { .. } => Some("ending"),
+            Self::Step { .. } => Some("step"),
+            Self::Run { .. } => Some("run"),
+            _ => None,
+        }
+    }
+
     pub fn key(&self, items: &[Item]) -> String {
         let id = |at: &usize| items[*at].id.as_str();
         match self {
@@ -76,6 +94,7 @@ impl Row {
             Self::Note(at) => format!("note {}", id(at)),
             Self::Changed(all) => format!("changed {}", id(&all[0])),
             Self::TurnChanged(turn) => format!("turn-changed {}", id(turn)),
+            Self::Pictures { turn, .. } => format!("pictures {}", id(turn)),
             Self::Ending { turn, .. } => format!("ending {}", id(turn)),
             Self::Busy => "busy".into(),
         }
@@ -85,6 +104,7 @@ impl Row {
     pub fn item(&self) -> Option<usize> {
         match self {
             Self::Worked { turn: at, .. }
+            | Self::Pictures { turn: at, .. }
             | Self::TurnChanged(at)
             | Self::Answer { item: at, .. }
             | Self::Step { item: at, .. }
@@ -295,7 +315,21 @@ fn section(
             Body::Said {
                 role: Role::User, ..
             } => rows.push(Row::User(*at)),
-            Body::Said { .. } if hides(place) => {}
+            Body::Said { text, images, .. }
+                if hides(place) && images.is_empty() && !text.contains("![") => {}
+            Body::Said {
+                role: Role::Agent,
+                text,
+                images,
+                ..
+            } if text.is_empty() && images.len() > 1 => {
+                rows.push(Row::Pictures {
+                    turn: *at,
+                    viewed: Vec::new(),
+                    delivered: images.clone(),
+                });
+                last_answer = Some(place);
+            }
             Body::Said { .. } => {
                 let count = parts(*at);
                 rows.extend((0..count).map(|part| Row::Answer {
@@ -308,8 +342,13 @@ fn section(
             // One that waits for the user is shown where they answer it.
             Body::Ask(ask)
                 if ask["resolution"]["state"] != "pending"
-                    && ask["resolution"]["cancelCause"] != "superseded" =>
+                    && ask["resolution"]["cancelCause"] != "superseded"
+                    && !(ask["delivery"] == "async"
+                        && ask["resolution"]["answers"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())) =>
             {
+                // Async answers are already visible as the user's follow-up message.
                 rows.push(Row::Asked(*at));
             }
             Body::Plan { .. } => rows.push(Row::Plan(*at)),
@@ -319,6 +358,63 @@ fn section(
     }
     let ends_in_deed = !run.is_empty();
     end_run(items, &mut run, open, running, rows);
+    if let Some(turn) = turn {
+        let mut viewed = Vec::new();
+        let mut delivered = Vec::new();
+        let mut seen = HashSet::new();
+        let mut include = |paths: &mut Vec<String>, raw: &str| {
+            let path = raw.trim();
+            if super::pictures::is_image(path) && seen.insert(path.replace('\\', "/")) {
+                paths.push(path.to_owned());
+            }
+        };
+        if let Some(checkpoint) = about.and_then(|t| t.checkpoint.as_ref()) {
+            for f in &checkpoint.files {
+                include(&mut delivered, &f.path);
+            }
+        }
+        for &at in &all {
+            if let Body::Tool(tool) = &items[at].body {
+                if tool.state == State::Done && edits(&tool.name) {
+                    for key in ["file_path", "path"] {
+                        if let Some(p) = tool.input[key].as_str() {
+                            include(&mut delivered, p);
+                        }
+                    }
+                    for ch in tool.input["changes"].as_array().into_iter().flatten() {
+                        if let Some(p) = ch["path"].as_str() {
+                            include(&mut delivered, p);
+                        }
+                    }
+                }
+            }
+        }
+        for &at in &all {
+            if let Body::Tool(tool) = &items[at].body {
+                if let Some(path) = super::extras::viewed_image(tool) {
+                    include(&mut viewed, path);
+                }
+            }
+        }
+        if !viewed.is_empty() || !delivered.is_empty() {
+            let repeated = |path: &String| {
+                all.iter().any(|&at| {
+                    matches!(&items[at].body,
+                Body::Said{role:Role::Agent,images,text,..} if images.contains(path)
+                    || text.contains(&format!("]({path})")))
+                })
+            };
+            viewed.retain(|p| !repeated(p));
+            delivered.retain(|p| !repeated(p));
+            if !viewed.is_empty() || !delivered.is_empty() {
+                rows.push(Row::Pictures {
+                    turn,
+                    viewed,
+                    delivered,
+                });
+            }
+        }
+    }
     if running {
         // Text that comes in shows by itself that something goes on.
         let writes = last_answer.is_some_and(|it| it + 1 == all.len());
@@ -429,6 +525,33 @@ mod tests {
             other => other.key(&items).replace("answer 0 ", ""),
         });
         keys.collect::<Vec<_>>().join(", ")
+    }
+
+    #[test]
+    fn images_remain_visible_without_a_text_reply_or_expanded_tools() {
+        use serde_json::json;
+        let mut feed = items("ut");
+        let turn = feed.last().unwrap().id.clone();
+        for (i, name) in ["Read", "view_image", "Write"].iter().enumerate() {
+            let path = if *name == "Write" {
+                "output.png"
+            } else {
+                "seen.png"
+            };
+            feed.push(
+                Item::read(&json!({"itemId":format!("t{i}"), "sequence":i+3,
+                "turnScope":{"kind":"turn","turnItemId":turn},
+                "body":{"kind":"tool-call","name":name,"input":{"path":path},"state":"completed"}}))
+                .unwrap(),
+            );
+        }
+        let list = rows(&feed, &HashSet::new(), true, |_| 0);
+        assert!(
+            list.iter()
+                .any(|it| matches!(it,Row::Pictures{viewed,delivered,..}
+            if viewed==&["seen.png"] && delivered==&["output.png"])),
+            "{list:?}"
+        );
     }
 
     #[test]

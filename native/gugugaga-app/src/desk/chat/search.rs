@@ -200,7 +200,11 @@ impl Desk {
                 chat.reaching_back = false;
                 let heading = chat.heading.take();
                 let Ok(answer) = answer else { return };
-                chat.book.borrow_mut().journal.reach_back(&answer["page"]);
+                {
+                    let mut book = chat.book.borrow_mut();
+                    book.journal.reach_back(&answer["page"]);
+                    book.overview.take();
+                }
                 desk.look_again(&own);
                 if let Some(item) = heading {
                     desk.go_to_message(&own, &item);

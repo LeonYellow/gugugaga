@@ -35,8 +35,8 @@ impl Desk {
         let shown = self.tab_in(room, workspace, group).map(|it| it.id.clone());
         let current = self.current_group(workspace).as_deref() == Some(group);
         let mut parts = Vec::new();
-        if ends.0 && self.sidebar_hidden {
-            let show = on(|desk: &mut Self| desk.sidebar_hidden = false);
+        if ends.0 && self.sidebar_span() == 0.0 {
+            let show = on(Self::toggle_sidebar);
             let hint = self.say("显示侧栏", "Show sidebar");
             let shown = symbol(theme, "sidebar.left", hint, show);
             parts.push(row([shown]).pad(0.0, 6.0, 0.0, self.lights()));
@@ -133,9 +133,10 @@ impl Desk {
                 .on_menu(menu(|desk| desk.dock_tools_menu())),
         );
         if ends.1 {
+            parts.extend(self.compact_island());
             parts.extend(self.dock_tools_buttons(group));
         }
-        if ends.1 && !self.side.shown {
+        if ends.1 && !self.side_is_open() {
             parts.push(self.side_button("显示右侧栏", "Show the panel"));
         }
         row(parts)

@@ -7,7 +7,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::*;
-use objc2_quartz_core::CALayer;
+use objc2_quartz_core::{CABasicAnimation, CALayer, CAMediaTiming};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -401,6 +401,24 @@ impl Pane {
         if *self.ivars().look.borrow() == *look {
             return;
         }
+        if look.fade_in
+            && !self.ivars().look.borrow().fade_in
+            && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+        {
+            if let Some(layer) = self.layer() {
+                // Only the presentation opacity changes. Layout, keyboard focus and
+                // pointer targets are final from the first frame.
+                let name = ns_string!("opacity");
+                let fade = CABasicAnimation::animationWithKeyPath(Some(name));
+                fade.setDuration(0.14);
+                // SAFETY: opacity is a scalar and Core Animation retains both numbers.
+                unsafe {
+                    fade.setFromValue(Some(&NSNumber::new_f64(0.28)));
+                    fade.setToValue(Some(&NSNumber::new_f64(look.opacity)));
+                }
+                layer.addAnimation_forKey(&fade, Some(ns_string!("gugugaga.appear")));
+            }
+        }
         self.setAlphaValue(look.opacity);
         self.setClipsToBounds(look.clips);
         self.ivars().look.replace(look.clone());
@@ -504,6 +522,12 @@ impl Pane {
         };
         self.addTrackingArea(&area);
         *tracking = Some(area);
+    }
+
+    /// Rebinding an active mouse target would deliver the release to the wrong row.
+    pub(crate) fn at_rest(&self) -> bool {
+        let ivars = self.ivars();
+        !ivars.over.get() && !ivars.down.get() && !ivars.dragging.get()
     }
 
     fn hover(&self, over: bool) {

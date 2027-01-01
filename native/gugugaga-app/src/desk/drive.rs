@@ -12,7 +12,7 @@ use crate::host::caught;
 
 /// Carries out one request on the main thread: what is shown for `desk.tree`, a step for `desk.do`.
 ///
-/// Steps: `{click, count, last, at: [x, y], held: "cmd"}` in points from the corner, `{hover, leaves}`,
+/// Steps: `{resize: [width, height]}` for the hidden window, `{click, count, last, at: [x, y], held: "cmd"}` in points from the corner, `{hover, leaves}`,
 /// `{drag, x, y}`, `{drag, onto, at: [x, y]}` with shares of the other part,
 /// `{scroll, y}`, where several distances follow each other without anything else in between,
 /// `{swipe, x, y, at}` with a distance for each event of a trackpad; `{swiped: true}` tells afterwards what was
@@ -47,6 +47,19 @@ fn with<T>(look: impl FnOnce(&mut Desk) -> T) -> Option<T> {
 }
 
 fn step(step: &Value) -> Result<Value, String> {
+    if let Some([w, h]) = step["resize"].as_array().map(Vec::as_slice) {
+        let (Some(width), Some(height)) = (w.as_u64(), h.as_u64()) else {
+            return Err("Window dimensions must be positive integers".into());
+        };
+        if !(320..=4096).contains(&width) || !(240..=4096).contains(&height) {
+            return Err("Window size out of range".into());
+        }
+        return with(|desk| {
+            if !desk.backend.background { return Err("Only hidden test windows can be resized".into()); }
+            desk.backend.tell_shell(json!({"op":"window.bounds","win":crate::backend::MAIN,"width":width, "height":height}));
+            Ok(Value::Null)
+        }).unwrap_or_else(|| Err("Window unavailable".into()));
+    }
     let text = |name: &str| step[name].as_str();
     let nothing = |name: &str| format!("Nothing here is called {name}");
     let find = |name: &str| {

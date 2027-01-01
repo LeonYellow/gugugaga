@@ -49,6 +49,9 @@ impl Page {
 }
 
 pub struct Side {
+    /// On a narrow window, a deliberate request to see files temporarily replaces
+    /// the project sidebar. Never save this as a change of the user's layout.
+    pub(super) prefer_panel: bool,
     pub shown: bool,
     pub width: f64,
     from: Option<f64>,
@@ -80,6 +83,7 @@ pub struct Side {
 impl Default for Side {
     fn default() -> Self {
         Self {
+            prefer_panel: false,
             shown: true,
             width: 320.0,
             from: None,
@@ -143,21 +147,47 @@ pub fn corner(split: &Split) -> &str {
 }
 
 impl Desk {
-    /// How much of the window the panel takes.
-    pub(super) fn side_width(&self) -> f64 {
-        if self.side_is_open() {
-            self.side.width + 1.0
-        } else {
-            0.0
+    /// Keep a readable conversation between the two resizable panels. Stored widths
+    /// are only preferences: resizing the window back restores both of them.
+    pub(super) fn sidebar_span(&self) -> f64 {
+        if self.sidebar_hidden || self.mode == super::Mode::Settings {
+            return 0.0;
         }
+        if self.side.prefer_panel
+            && self.side.shown
+            && self.panels_compete()
+            && self.effective_home().is_some()
+        {
+            return 0.0;
+        }
+        self.sidebar_width
+            .min((self.size.width - 396.0).max(super::sidebar::NARROWEST))
+            + 1.0
+    }
+
+    fn panels_compete(&self) -> bool {
+        !self.sidebar_hidden && self.size.width < self.sidebar_width + self.side.width + 416.0
+    }
+
+    pub(super) fn side_width(&self) -> f64 {
+        if !self.side_is_open() {
+            return 0.0;
+        }
+        self.side
+            .width
+            .min((self.size.width - self.sidebar_span() - 382.0).max(NARROWEST))
+            + 1.0
     }
 
     pub(super) fn side_is_open(&self) -> bool {
-        self.side.shown && self.effective_home().is_some()
+        self.side.shown
+            && (!self.panels_compete() || self.side.prefer_panel)
+            && self.effective_home().is_some()
     }
 
     pub(super) fn toggle_side(&mut self) {
-        self.side.shown = !self.side.shown;
+        self.side.shown = !self.side_is_open();
+        self.side.prefer_panel = self.side.shown && self.panels_compete();
         if !self.side.shown && self.side.has_keys {
             self.leave_tree();
         }
@@ -166,13 +196,14 @@ impl Desk {
 
     /// Shows a page of the panel, or hides the panel when it is there already.
     pub(super) fn toggle_side_page(&mut self, page: Page) {
-        if self.side.shown && self.side.page == page {
+        if self.side_is_open() && self.side.page == page {
             return self.toggle_side();
         }
         self.show_side_page(page);
     }
 
     pub(super) fn show_side_page(&mut self, page: Page) {
+        self.side.prefer_panel = self.panels_compete();
         (self.side.shown, self.side.page) = (true, page);
         self.remember();
     }
@@ -194,7 +225,7 @@ impl Desk {
     /// Follows the folder of the active workspace (or bound global chat), while anything of it is shown.
     pub(super) fn follow_side(&mut self) {
         let home = self.effective_home();
-        let wanted = home.clone().filter(|_| self.side.shown);
+        let wanted = home.clone().filter(|_| self.side_is_open());
         let watched = self.side.watched.as_ref().map(|it| &it.folder);
         if watched != wanted.as_ref().map(|it| &it.folder) {
             if let Some(before) = self.side.watched.take() {
@@ -321,7 +352,7 @@ impl Desk {
         let panel = column([top, content.grow()])
             .key("side")
             .name("side")
-            .width(self.side.width)
+            .width((self.side_width() - 1.0).max(0.0))
             .background(theme.sidebar);
         Some(panel)
     }
@@ -337,7 +368,7 @@ impl Desk {
 
     /// The line between the panel and the rest, by which it gets wider.
     pub(super) fn side_edge(&self) -> Element {
-        let width = self.side.width;
+        let width = self.side_width() - 1.0;
         row([upright_line(self.theme.border)])
             .key("side edge")
             .name("side edge")
@@ -346,7 +377,8 @@ impl Desk {
             .cursor(Cursor::ResizeColumns)
             .on_drag(hears(move |desk: &mut Self, drag: Drag| {
                 let from = *desk.side.from.get_or_insert(width);
-                desk.side.width = (from - drag.x).clamp(NARROWEST, WIDEST);
+                let cap = (desk.size.width - desk.sidebar_span() - 418.0).clamp(NARROWEST, WIDEST);
+                desk.side.width = (from - drag.x).clamp(NARROWEST, cap);
                 if drag.ended {
                     desk.side.from = None;
                     desk.remember();

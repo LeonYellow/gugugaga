@@ -72,6 +72,8 @@ pub struct Look {
     pub radius: f64,
     pub opacity: f64,
     pub shadow: bool,
+    /// Brief entrance for transient surfaces, never repeated for streamed updates.
+    pub fade_in: bool,
     pub clips: bool,
 }
 
@@ -85,6 +87,7 @@ impl Default for Look {
             radius: 0.0,
             opacity: 1.0,
             shadow: false,
+            fade_in: false,
             clips: false,
         }
     }
@@ -848,6 +851,10 @@ impl Element {
     }
     pub fn radius(mut self, radius: f64) -> Self {
         self.look.radius = radius;
+        self
+    }
+    pub fn fade_in(mut self) -> Self {
+        self.look.fade_in = true;
         self
     }
     pub fn opacity(mut self, opacity: f64) -> Self {

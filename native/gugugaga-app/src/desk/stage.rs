@@ -12,7 +12,7 @@ use super::chat::journal::Body;
 use super::chat::page::duration;
 use super::model::{Room, Split};
 use super::parts::*;
-use super::{Desk, Mode};
+use super::Desk;
 use crate::backend::{local_time, now};
 
 /// Window content width below which multi-group split panes automatically fold into unified tabs.
@@ -466,7 +466,7 @@ impl Desk {
             .map(|h| self.changes_count(&h))
             .unwrap_or(0);
         if show_side_shortcuts && dock.changes {
-            let active = self.side.shown && self.side.page == super::side::Page::Changes;
+            let active = self.side_is_open() && self.side.page == super::side::Page::Changes;
             let mut ch = vec![icon(
                 "plus.forwardslash.minus",
                 12.5,
@@ -501,7 +501,7 @@ impl Desk {
             );
         }
         if show_side_shortcuts && dock.files {
-            let active = self.side.shown && self.side.page == super::side::Page::Files;
+            let active = self.side_is_open() && self.side.page == super::side::Page::Files;
             btns.push(
                 row([icon(
                     "folder",
@@ -525,7 +525,7 @@ impl Desk {
             );
         }
         if show_side_shortcuts && dock.deliverables {
-            let active = self.side.shown && self.side.page == super::side::Page::Delivered;
+            let active = self.side_is_open() && self.side.page == super::side::Page::Delivered;
             btns.push(
                 row([icon(
                     "tray.full",
@@ -629,6 +629,9 @@ impl Desk {
                         _ => None,
                     });
                 let failed = last_turn.is_some_and(|t| !t.running && t.outcome == "failure");
+                if !failed && !working && waiting.is_empty() && queued == 0 {
+                    continue;
+                }
                 let started = last_turn.map_or(0, |t| t.started);
                 let first_ask = waiting.first().cloned();
                 let mut opts: Vec<(String, String, bool)> = Vec::new();
@@ -662,9 +665,18 @@ impl Desk {
                 }
                 let hint = book
                     .journal
-                    .sent()
-                    .last()
-                    .map(|(_, txt)| {
+                    .items
+                    .iter()
+                    .rev()
+                    .find_map(|it| match &it.body {
+                        Body::Said {
+                            role: super::chat::journal::Role::User,
+                            text,
+                            ..
+                        } if it.helper.is_none() && !text.is_empty() => Some(text),
+                        _ => None,
+                    })
+                    .map(|txt| {
                         txt.lines()
                             .next()
                             .unwrap_or_default()
@@ -733,7 +745,7 @@ impl Desk {
                 continue;
             }
             let status = match g.status.as_deref() {
-                Some("waiting" | "approval" | "question") => IslandStatus::Waiting,
+                Some("attention" | "waiting" | "approval" | "question") => IslandStatus::Waiting,
                 Some("working" | "running") => IslandStatus::Running,
                 Some("failed" | "error") => IslandStatus::Failed,
                 Some("done" | "completed" | "finished") => IslandStatus::Done,
@@ -760,18 +772,33 @@ impl Desk {
         items
     }
 
-    /// Top-Center Turn Island (`灵动岛`) floating pill + Auto-Peek + expandable interactive turn tray.
-    pub(super) fn turn_island_layer(&self) -> Option<Element> {
-        if self.stage.island_hidden {
+    /// A floating control must never obscure a tab or its close button.
+    fn island_in_strip(&self) -> bool {
+        self.mode == super::Mode::Workspace
+            && self
+                .workspace
+                .as_ref()
+                .and_then(|id| self.rooms.get(id))
+                .is_some_and(|room| {
+                    !room.groups.is_empty()
+                        && (room.groups.len() > 1
+                            || self.size.width - self.sidebar_span() - self.side_width() < 860.0)
+                })
+    }
+
+    pub(super) fn compact_island(&self) -> Option<Element> {
+        if self.stage.island_hidden || !self.island_in_strip() {
             return None;
         }
         let items = self.collect_island_turns();
-        let show_always = self.stage.layout == LayoutMode::Glide;
-        if items.is_empty() && !self.stage.island_open && !show_always {
+        if items.is_empty() && !self.stage.island_open && self.stage.layout != LayoutMode::Glide {
             return None;
         }
+        Some(self.island_pill(&items, true))
+    }
+
+    fn island_pill(&self, items: &[IslandTurn], compact: bool) -> Element {
         let theme = &self.theme;
-        let cur_now = now();
         let waiting_cnt = items
             .iter()
             .filter(|i| i.status == IslandStatus::Waiting)
@@ -819,32 +846,47 @@ impl Desk {
             )
         };
 
-        // Compact floating pill handle with blinking "matrix eyes" indicator + live status ear.
-        let eye_color = if waiting_cnt > 0 {
-            theme.warning
-        } else if running_cnt > 0 {
-            theme.primary
+        let sign = if running_cnt > 0 && waiting_cnt == 0 {
+            spinner(10.0)
         } else {
-            theme.muted_foreground.alpha(0.65)
+            row([]).size(6.0, 6.0).radius(3.0).background(dot_color)
         };
-        let blinking = (cur_now / 180).is_multiple_of(24);
-        let eye_h = if blinking { 1.5 } else { 6.0 };
-        let eyes = row([
-            row([]).size(4.0, eye_h).radius(2.0).background(eye_color),
-            row([]).size(4.0, eye_h).radius(2.0).background(eye_color),
-        ])
-        .gap(3.0)
-        .pad_x(4.0);
-
-        let pill = row([
-            eyes,
-            if running_cnt > 0 && waiting_cnt == 0 {
-                spinner(10.0)
+        let label = if compact {
+            let n = waiting_cnt + running_cnt + failed_cnt;
+            if n == 0 {
+                None
             } else {
-                row([]).size(6.0, 6.0).radius(3.0).background(dot_color)
-            },
-            words(&badge_label, 11.5, theme.foreground).medium(),
-            icon(
+                Some(n.to_string())
+            }
+        } else {
+            Some(badge_label.clone())
+        };
+        let mut parts = Vec::new();
+        if !compact {
+            let eye_color = if waiting_cnt > 0 {
+                theme.warning
+            } else if running_cnt > 0 {
+                theme.primary
+            } else {
+                theme.muted_foreground.alpha(0.65)
+            };
+            let eye_height = if (now() / 180).is_multiple_of(24) {
+                1.5
+            } else {
+                6.0
+            };
+            let eye = || {
+                row([])
+                    .size(4.0, eye_height)
+                    .radius(2.0)
+                    .background(eye_color)
+            };
+            parts.push(row([eye(), eye()]).gap(3.0).pad_x(4.0));
+        }
+        parts.push(sign);
+        parts.extend(label.map(|text| words(text, 11.5, theme.foreground).medium()));
+        if !compact || items.is_empty() {
+            parts.push(icon(
                 if self.stage.island_open {
                     "chevron.up"
                 } else {
@@ -852,33 +894,73 @@ impl Desk {
                 },
                 8.5,
                 theme.muted_foreground,
-            ),
-        ])
-        .name("turn island pill")
-        .hint(self.say(
-            "点击展开/收起灵动岛（右键可隐藏）",
-            "Click to expand/collapse Turn Island (right-click to hide)",
-        ))
-        .gap(6.0)
-        .height(24.0)
-        .pad_x(10.0)
-        .radius(12.0)
-        .border(if waiting_cnt > 0 {
-            theme.warning.alpha(0.55)
-        } else {
-            theme.border
-        })
-        .background(theme.popover)
-        .shadow()
-        .on_click(on(Self::toggle_turn_island))
-        .on_menu(menu(|desk| desk.dock_tools_menu()));
+            ));
+        }
+        row(parts)
+            .name("turn island pill")
+            .hint(format!(
+                "{} · {}",
+                badge_label,
+                self.say(
+                    "点击展开或收起，右键可隐藏",
+                    "Click to expand or collapse, right-click to hide"
+                )
+            ))
+            .gap(6.0)
+            .height(24.0)
+            .pad_x(if compact { 8.0 } else { 10.0 })
+            .radius(12.0)
+            .border(if waiting_cnt > 0 {
+                theme.warning.alpha(0.55)
+            } else {
+                theme.border
+            })
+            .background(theme.popover)
+            .hover(theme.accent)
+            .on_click(on(Self::toggle_turn_island))
+            .on_menu(menu(|desk| desk.dock_tools_menu()))
+    }
 
-        let mut stack_col = vec![row([pill]).justify(Align::Center)];
+    /// Top-Center Turn Island (`灵动岛`) floating pill + Auto-Peek + expandable interactive turn tray.
+    pub(super) fn turn_island_layer(&self) -> Option<Element> {
+        if self.stage.island_hidden {
+            return None;
+        }
+        let items = self.collect_island_turns();
+        let show_always = self.stage.layout == LayoutMode::Glide;
+        if items.is_empty() && !self.stage.island_open && !show_always {
+            return None;
+        }
+        let theme = &self.theme;
+        let cur_now = now();
+        let compact = self.island_in_strip();
+        // Leave the status bar clear. The peek and the full tray have different
+        // headers, but neither needs the space reserved for a chat composer.
+        let panel_top = if compact { 40.0 } else { 36.0 };
+        let available = (self.size.height - panel_top - 32.0).max(240.0);
+        let mut stack_col = Vec::new();
+        if !compact {
+            stack_col.push(row([self.island_pill(&items, false)]).justify(Align::Center));
+        }
 
         // Auto-Peek card when an active turn needs user approval/reply while the full tray is closed.
+        let current = self.current_chat();
+        let left_offset = self.sidebar_span();
+        let avail_w = (self.size.width - left_offset - self.side_width()).max(0.0);
+        let has_question = items.iter().any(|it| {
+            it.waiting_ask_id.is_some()
+                && it.ask_options.is_empty()
+                && current.as_ref() != Some(&it.chat_id)
+        });
+        let tray_width = if has_question {
+            (avail_w - 16.0).clamp(360.0, 420.0)
+        } else {
+            360.0
+        };
         let auto_peek = if !self.stage.island_open {
             items.iter().find(|it| {
                 it.status == IslandStatus::Waiting
+                    && current.as_ref() != Some(&it.chat_id)
                     && it
                         .waiting_ask_id
                         .as_deref()
@@ -946,7 +1028,11 @@ impl Desk {
                     }
                     peek_parts.push(row(btns).gap(6.0));
                 } else {
-                    peek_parts.push(self.island_inline_reply_row(&peek.chat_id, Some(ask_id)));
+                    peek_parts.extend(self.island_question(
+                        &peek.chat_id,
+                        ask_id,
+                        available - 56.0,
+                    ));
                 }
             }
             stack_col.push(
@@ -963,6 +1049,7 @@ impl Desk {
         }
 
         if self.stage.island_open {
+            let tray_height = (available - 31.0).min(520.0);
             let mut rows_ui: Vec<Element> = Vec::new();
             if items.is_empty() {
                 rows_ui.push(
@@ -1007,7 +1094,10 @@ impl Desk {
                         .hover(theme.accent.alpha(0.6))
                         .on_click(on(move |desk| {
                             desk.stage.island_open = false;
-                            desk.jump_to_chat(&cid_jump);
+                            if desk.current_chat().as_ref() != Some(&cid_jump) {
+                                desk.jump_to_chat(&cid_jump);
+                            }
+                            desk.show_pending_question(&cid_jump);
                         }))];
                     if let Some(ask_id) = &it.waiting_ask_id {
                         if !it.ask_options.is_empty() {
@@ -1033,14 +1123,16 @@ impl Desk {
                             }
                             item_parts.push(row(btns).gap(6.0).pad(0.0, 8.0, 6.0, 30.0));
                         } else {
-                            item_parts.push(
-                                column([self.island_inline_reply_row(&it.chat_id, Some(ask_id))])
-                                    .pad(0.0, 8.0, 6.0, 30.0),
-                            );
+                            // Session row, gap and vertical scroll insets.
+                            item_parts.extend(self.island_question(
+                                &it.chat_id,
+                                ask_id,
+                                tray_height - 61.0,
+                            ));
                         }
                     } else if it.status == IslandStatus::Waiting {
                         item_parts.push(
-                            column([self.island_inline_reply_row(&it.chat_id, None)])
+                            column([self.island_inline_reply_row(&it.chat_id)])
                                 .pad(0.0, 8.0, 6.0, 30.0),
                         );
                     }
@@ -1074,10 +1166,11 @@ impl Desk {
                 .gap(6.0)
                 .pad(6.0, 8.0, 4.0, 10.0),
                 line(theme.border),
-                scroll([column(rows_ui).gap(4.0).padding(6.0)]).up_to(320.0),
+                scroll([column(rows_ui).gap(4.0).padding(6.0)]).up_to(tray_height),
             ])
             .name("turn island tray")
-            .width(360.0)
+            .fade_in()
+            .width(tray_width)
             .radius(14.0)
             .border(theme.border)
             .background(theme.popover)
@@ -1085,28 +1178,46 @@ impl Desk {
             stack_col.push(tray);
         }
 
-        let left_offset = if self.sidebar_hidden || self.mode == Mode::Settings {
-            0.0
-        } else {
-            self.sidebar_width
-        };
-        let avail_w = (self.size.width - left_offset - self.side_width()).max(360.0);
+        if stack_col.is_empty() {
+            return None;
+        }
         let box_w = if self.stage.island_open {
-            360.0
+            tray_width
         } else if auto_peek.is_some() {
             340.0
         } else {
             240.0
         };
-        let x = left_offset + ((avail_w - box_w) / 2.0).max(8.0);
-        let panel = column(stack_col)
-            .gap(6.0)
-            .width(box_w)
-            .place(Some(6.0), None, None, Some(x));
+        let x = (left_offset + (avail_w - box_w) / 2.0)
+            .clamp(8.0, (self.size.width - box_w - 8.0).max(8.0));
+        let panel = column(stack_col).gap(6.0).width(box_w).place(
+            Some(if compact { 40.0 } else { 6.0 }),
+            None,
+            None,
+            Some(x),
+        );
         Some(row([panel]).key("turn island").lets_through())
     }
 
-    fn island_inline_reply_row(&self, chat_id: &str, ask_id: Option<&str>) -> Element {
+    /// An open chat already shows its own question. Elsewhere use that very same
+    /// card so choices, question IDs and drafts cannot diverge between surfaces.
+    fn island_question(&self, chat_id: &str, ask_id: &str, available: f64) -> Option<Element> {
+        if self.current_chat().as_deref() == Some(chat_id) {
+            return None;
+        }
+        let chat = self.chats.get(chat_id)?;
+        let book = chat.book.borrow();
+        let item = book.journal.get(ask_id)?;
+        if !matches!(&item.body,Body::Ask(body) if body["kind"]=="question") {
+            return None;
+        }
+        Some(
+            self.chat_prompt_card(chat, item, true)
+                .max_height(available),
+        )
+    }
+
+    fn island_inline_reply_row(&self, chat_id: &str) -> Element {
         let theme = &self.theme;
         let draft = self
             .stage
@@ -1116,7 +1227,6 @@ impl Desk {
             .unwrap_or_default();
         let cid_ch = chat_id.to_owned();
         let cid_send = chat_id.to_owned();
-        let ask_send = ask_id.map(ToOwned::to_owned);
         let mut f = typed(
             theme,
             &draft,
@@ -1126,11 +1236,11 @@ impl Desk {
         f.changed = Some(hears(move |desk: &mut Self, text| {
             desk.stage.island_reply_drafts.insert(cid_ch.clone(), text);
         }));
-        let (cid_k, ask_k) = (chat_id.to_owned(), ask_id.map(ToOwned::to_owned));
+        let cid_k = chat_id.to_owned();
         f.key = Some(std::rc::Rc::new(move |key| match key {
             Key::Enter { .. } => {
-                let (c, a) = (cid_k.clone(), ask_k.clone());
-                super::enter(move |desk| desk.submit_island_reply(&c, a.as_deref()));
+                let c = cid_k.clone();
+                super::enter(move |desk| desk.submit_island_reply(&c));
                 true
             }
             _ => false,
@@ -1141,14 +1251,14 @@ impl Desk {
                 theme,
                 self.say("回复", "Reply"),
                 Kind::Primary,
-                on(move |desk| desk.submit_island_reply(&cid_send, ask_send.as_deref())),
+                on(move |desk| desk.submit_island_reply(&cid_send)),
             )
             .height(24.0),
         ])
         .gap(5.0)
     }
 
-    pub(super) fn submit_island_reply(&mut self, chat_id: &str, ask_id: Option<&str>) {
+    fn submit_island_reply(&mut self, chat_id: &str) {
         let text = self
             .stage
             .island_reply_drafts
@@ -1158,23 +1268,7 @@ impl Desk {
         if trimmed.is_empty() {
             return;
         }
-        if let Some(aid) = ask_id {
-            let req = json!({
-                "sessionId": chat_id,
-                "itemId": aid,
-                "answers": [{ "answer": trimmed }],
-            });
-            let cid = chat_id.to_owned();
-            let fallback = trimmed.to_owned();
-            self.client
-                .call("agentSession.respondToQuestion", req, move |desk, res| {
-                    if res.is_err() {
-                        desk.quick_reply_in_chat(&cid, &fallback);
-                    }
-                });
-        } else {
-            self.quick_reply_in_chat(chat_id, trimmed);
-        }
+        self.quick_reply_in_chat(chat_id, trimmed);
     }
 
     /// Resolves a pending approval prompt directly from the Turn Island.

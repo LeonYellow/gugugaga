@@ -13,6 +13,7 @@ type LookSpec = {
   r?: number
   op?: number
   sh?: boolean
+  fade?: boolean
   cl?: boolean
 }
 type ActsSpec = {
@@ -24,6 +25,7 @@ type ActsSpec = {
   dp?: boolean
   wh?: boolean
   sc?: boolean
+  sw?: boolean
   mw?: boolean
   th?: boolean
   cu?: string
@@ -52,15 +54,17 @@ type RichParaSpec = {
   sp?: SpanSpec[]
 }
 type ListRowSpec = {
+  i: number
   k: string | number
   y?: number
   h?: number
-  n: SurfaceNode
+  n?: SurfaceNode
 }
 type ListSpec = {
   h?: number
   fix?: boolean
   st?: number | null
+  from?: number
   rows?: ListRowSpec[]
 }
 type SketchStrokeSpec = {
@@ -251,6 +255,10 @@ function reportLayout(): void {
   const inv = 1 / (currentZoom || 1)
   for (const [id, el] of domById) {
     if (!el.isConnected) {
+      domById.delete(id)
+      metaById.delete(id)
+      treeByNode.delete(id)
+      fieldSeq.delete(id)
       continue
     }
     const r = el.getBoundingClientRect()
@@ -683,6 +691,8 @@ function applyStyle(
   if (lk?.cl) {
     s.overflow = 'hidden'
   }
+  el.classList.toggle('ts-enter', !!lk?.fade)
+  el.classList.toggle('ts-hoverable', !!lk?.hv)
   el.dataset.bg = lk?.bg ?? ''
   el.dataset.hv = lk?.hv ?? ''
   el.dataset.pr = lk?.pr ?? ''
@@ -967,6 +977,22 @@ function attachPaneEvents(el: HTMLElement, id: number): void {
         e.preventDefault()
         e.stopPropagation()
         post({ ev: 'wheel', tree: treeByNode.get(id), id, dx: e.deltaX })
+      } else if (m.ac.sw && Math.abs(e.deltaY) > Math.abs(e.deltaX) && !e.ctrlKey) {
+        // A short composer shares its conversation's scroll. A tall input, a menu
+        // or a code block retains native scrolling when it can consume the event.
+        const target = (e.target as HTMLElement).closest<HTMLElement>(
+          'textarea, .ts-scroll, .ts-list'
+        )
+        if (target && target.scrollHeight > target.clientHeight + 1) {
+          return
+        }
+        const list = el.querySelector<HTMLElement>('.ts-list[data-name="conversation"]')
+        if (list && list.scrollHeight > list.clientHeight + 1) {
+          e.preventDefault()
+          e.stopPropagation()
+          const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? list.clientHeight : 1
+          list.scrollTop += (e.deltaY * scale) / (currentZoom || 1)
+        }
       }
     },
     { passive: false }
@@ -1303,36 +1329,70 @@ function attachRichEvents(el: HTMLElement, id: number): void {
   })
 }
 
+// At most one IPC report per frame. Ordinary scroll events only read the
+// scroll offset, not the layout of all the paragraphs and images in the list.
+const listReports = new WeakMap<HTMLElement, (measure: boolean) => void>()
+
 function attachListEvents(el: HTMLElement, id: number): void {
   let raf = 0
+  let needsMeasure = false
+  let moved = false
+  let lastViewport = 0
   const send = () => {
     raf = 0
-    const heights: Record<string, number> = {}
+    if (!el.isConnected) {
+      return
+    }
+    const heights: Record<string, [number, number]> = Object.create(null)
     const canvas = el.firstElementChild as HTMLElement | null
-    if (canvas) {
+    const vh = el.clientHeight
+    let changed = vh !== lastViewport
+    if (needsMeasure && canvas && el.dataset.fixed !== '1') {
+      const inv = 1 / (currentZoom || 1)
       for (const child of Array.from(canvas.children) as HTMLElement[]) {
-        if (child.dataset.rk) {
-          const h = child.getBoundingClientRect().height / (currentZoom || 1)
-          if (h >= 1) {
-            heights[child.dataset.rk] = h
-          }
+        const key = child.dataset.rk
+        if (!key) {
+          continue
+        }
+        const h = child.getBoundingClientRect().height * inv
+        if (h >= 1 && Math.abs(h - Number(child.dataset.mh || '0')) > 0.25) {
+          child.dataset.mh = String(h)
+          heights[key] = [Number(child.dataset.index), h]
+          changed = true
         }
       }
     }
-    post({
-      ev: 'listScroll',
-      tree: treeByNode.get(id),
-      id,
-      top: el.scrollTop,
-      vh: el.clientHeight || 640,
-      heights
-    })
+    if (vh > 0 && (changed || moved)) {
+      lastViewport = vh
+      post({
+        ev: 'listScroll',
+        tree: treeByNode.get(id),
+        id,
+        top: el.scrollTop,
+        vh,
+        moved,
+        heights
+      })
+    }
+    moved = false
+    needsMeasure = false
   }
-  el.addEventListener('scroll', () => {
+  const queue = (measure: boolean) => {
+    needsMeasure ||= measure
     if (!raf) {
       raf = requestAnimationFrame(send)
     }
-  })
+  }
+  listReports.set(el, queue)
+  el.addEventListener(
+    'scroll',
+    () => {
+      moved = true
+      queue(false)
+    },
+    { passive: true }
+  )
+  new ResizeObserver(() => queue(true)).observe(el)
 }
 
 function renderSpansInto(
@@ -1413,6 +1473,8 @@ function patchChildren(parent: HTMLElement, children: SurfaceNode[], treeId: num
 
 function patchList(el: HTMLElement, ls: ListSpec, treeId: number): void {
   const canvas = el.firstElementChild as HTMLElement
+  const before = el.scrollTop
+  el.dataset.fixed = ls.fix ? '1' : '0'
   canvas.style.height = `${Math.max(ls.h || 0, 0)}px`
   const existing = new Map<string, HTMLElement>()
   for (const ch of Array.from(canvas.children) as HTMLElement[]) {
@@ -1431,8 +1493,13 @@ function patchList(el: HTMLElement, ls: ListSpec, treeId: number): void {
       wrap.dataset.rk = rk
       canvas.appendChild(wrap)
     }
+    wrap.dataset.index = String(row.i)
     wrap.style.top = `${row.y || 0}px`
     wrap.style.height = row.h !== undefined ? `${row.h}px` : ''
+    if (!row.n) {
+      // Already-mounted rows are moved in place by scroll-only patches.
+      continue
+    }
     const prevInner = wrap.firstElementChild as HTMLElement | undefined
     const inner = renderNode(row.n, treeId, prevInner)
     if (row.h !== undefined && !row.n?.st?.height) {
@@ -1449,46 +1516,21 @@ function patchList(el: HTMLElement, ls: ListSpec, treeId: number): void {
     }
   }
   if (ls.st !== undefined && ls.st !== null) {
-    el.scrollTop = Number(ls.st)
-  }
-  if (!ls.fix && !el.dataset.measureQueued) {
-    el.dataset.measureQueued = '1'
-    const id = Number(el.dataset.nid)
-    requestAnimationFrame(() => {
-      delete el.dataset.measureQueued
-      if (!el.isConnected) {
-        return
-      }
-      const heights: Record<string, number> = {}
-      let changed = false
-      const inv = 1 / (currentZoom || 1)
-      for (const child of Array.from(canvas.children) as HTMLElement[]) {
-        const rk = child.dataset.rk
-        if (!rk) {
-          continue
+    // An asynchronous measurement must not undo a newer wheel event. Explicit
+    // reveals have no `from` value and always win.
+    if (!el.isConnected) {
+      // New elements are built detached. Their scrollTop stays zero until mount.
+      const top = Number(ls.st)
+      requestAnimationFrame(() => {
+        if (el.isConnected && el.scrollTop === 0) {
+          el.scrollTop = top
         }
-        const h = child.getBoundingClientRect().height * inv
-        if (h >= 1) {
-          heights[rk] = h
-          const prev = Number(child.dataset.mh || '0')
-          if (Math.abs(h - prev) >= 1) {
-            child.dataset.mh = String(h)
-            changed = true
-          }
-        }
-      }
-      if (changed) {
-        post({
-          ev: 'listScroll',
-          tree: treeByNode.get(id) ?? treeId,
-          id,
-          top: el.scrollTop,
-          vh: el.clientHeight || 640,
-          heights
-        })
-      }
-    })
+      })
+    } else if (ls.from === undefined || Math.abs(before - ls.from) <= 1) {
+      el.scrollTop = Number(ls.st)
+    }
   }
+  listReports.get(el)?.(true)
 }
 
 function patchContent(el: HTMLElement, node: SurfaceNode, treeId: number): void {
@@ -1501,6 +1543,11 @@ function patchContent(el: HTMLElement, node: SurfaceNode, treeId: number): void 
     }
   } else if (kind === 'label') {
     const w = node.w
+    const sig = JSON.stringify(w)
+    if (el.dataset.sig === sig) {
+      return
+    }
+    el.dataset.sig = sig
     el.style.fontSize = `${w.sz}px`
     el.style.fontWeight = String(w.wt)
     el.style.color = w.c

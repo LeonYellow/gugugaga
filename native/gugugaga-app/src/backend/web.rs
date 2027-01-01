@@ -18,6 +18,7 @@ pub struct Request<'a> {
     seconds: u32,
     /// The most bytes an answer may have, where that matters.
     most: Option<u64>,
+    follow: bool,
 }
 
 pub struct Response {
@@ -35,6 +36,7 @@ impl<'a> Request<'a> {
             body: None,
             seconds: LIMIT,
             most: None,
+            follow: true,
         }
     }
 
@@ -49,6 +51,11 @@ impl<'a> Request<'a> {
     /// Waits for no longer than this, and takes no more than so many bytes.
     pub fn within(mut self, seconds: u32, most: u64) -> Self {
         (self.seconds, self.most) = (seconds, Some(most));
+        self
+    }
+
+    pub(super) fn direct(mut self) -> Self {
+        self.follow = false;
         self
     }
 
@@ -94,10 +101,10 @@ impl<'a> Request<'a> {
             "/usr/bin/curl"
         })
         .args(most)
+        .args(self.follow.then_some("--location"))
         .args([
             "--silent",
             "--show-error",
-            "--location",
             "--compressed",
             "--include",
             // Brackets in an address are letters like others, not a thousand addresses.

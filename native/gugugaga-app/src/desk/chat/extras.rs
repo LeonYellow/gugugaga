@@ -480,10 +480,7 @@ pub fn extract_turn_deliverables(journal: &Journal, turn_idx: usize) -> Vec<Deli
             }
         }
     }
-    for item in &journal.items {
-        if item.turn.as_deref() != Some(turn_id) || item.helper.is_some() {
-            continue;
-        }
+    for item in journal.in_turn(turn_id).filter(|it| it.helper.is_none()) {
         if let Body::Tool(tool) = &item.body {
             if matches!(tool.name.as_str(), "Write" | "Edit" | "NotebookEdit") {
                 for key in ["file_path", "path", "notebook_path"] {
@@ -504,41 +501,22 @@ pub fn extract_turn_deliverables(journal: &Journal, turn_idx: usize) -> Vec<Deli
     out
 }
 
-/// Collects local image paths viewed/read by the agent during a turn (`Read` / `imageView`).
-pub fn extract_viewed_images(journal: &Journal, turn_idx: usize) -> Vec<String> {
-    let Some(turn_item) = journal.items.get(turn_idx) else {
-        return Vec::new();
-    };
-    let turn_id = turn_item.id.as_str();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-    for item in &journal.items {
-        if item.turn.as_deref() != Some(turn_id) || item.helper.is_some() {
-            continue;
-        }
-        if let Body::Tool(Tool { name, input, .. }) = &item.body {
-            if name == "Read" {
-                if let Some(p) = input["file_path"]
-                    .as_str()
-                    .or_else(|| input["path"].as_str())
-                {
-                    let is_img = Path::new(p)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| {
-                            matches!(
-                                ext.to_ascii_lowercase().as_str(),
-                                "png" | "jpg" | "jpeg" | "webp" | "gif"
-                            )
-                        });
-                    if is_img && seen.insert(p.to_owned()) {
-                        out.push(p.to_owned());
-                    }
-                }
-            }
-        }
+/// The input may arrive as a tool object or as the original path string.
+pub(super) fn viewed_image(tool: &Tool) -> Option<&str> {
+    if !matches!(
+        tool.name.rsplit("__").next(),
+        Some("view_image" | "Read" | "imageView" | "read_file")
+    ) || tool.state == super::journal::State::Failed
+    {
+        return None;
     }
-    out
+    let raw = tool.input["file_path"]
+        .as_str()
+        .or_else(|| tool.input["path"].as_str())
+        .or_else(|| tool.input["filePath"].as_str())
+        .or_else(|| tool.input.as_str())?
+        .trim();
+    super::pictures::is_image(raw).then_some(raw)
 }
 
 /// Extracts unique HTTP(S) source URLs cited in assistant answers of a turn.

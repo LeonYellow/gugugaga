@@ -507,6 +507,13 @@ impl Codex {
         };
         match item["type"].as_str().unwrap_or_default() {
             "agentMessage" if done => {
+                // request_user_input_async is an agent message, not a JSON-RPC request.
+                // Its text is the fallback rendering of the same questions.
+                if helper.is_none() {
+                    if let Some(prompt) = async_prompt(item) {
+                        return hear(Said::Asks { id, item: prompt });
+                    }
+                }
                 let text = item["text"].as_str().unwrap_or_default();
                 hear(Said::Whole {
                     id,
@@ -595,6 +602,14 @@ impl Codex {
                 tool("Edit", input, Some(patches.collect::<Vec<_>>().join("\n")));
             }
             "mcpToolCall" => {
+                if done && !failed {
+                    super::driver::output_images(
+                        hear,
+                        &id,
+                        &item["result"]["content"],
+                        helper.clone(),
+                    );
+                }
                 let name = |part: &str| item[part].as_str().unwrap_or_default().to_owned();
                 let error = item["error"]["message"].as_str().map(Into::into);
                 let parts = item["result"]["content"].as_array().into_iter().flatten();
@@ -608,6 +623,18 @@ impl Codex {
             }
             "webSearch" => tool("WebSearch", json!({ "query": item["query"] }), None),
             "imageView" => tool("Read", json!({ "file_path": item["path"] }), None),
+            "imageGeneration" if done && !failed => {
+                if let Some(path) = generated_image(item) {
+                    hear(Said::Pictures {
+                        id: id.clone(),
+                        paths: vec![path],
+                        helper: helper.clone(),
+                    });
+                }
+            }
+            "dynamicToolCall" if done && !failed => {
+                super::driver::output_images(hear, &id, &item["contentItems"], helper.clone());
+            }
             "subAgentActivity" => {
                 let Some(thread) = item["agentThreadId"].as_str() else {
                     return;
@@ -770,6 +797,43 @@ fn options_match_for_steer(applied: Option<&Options>, current: &Options) -> bool
         .all(|key| applied.get(key) == current.get(key))
 }
 
+pub(crate) fn generated_image(item: &Value) -> Option<String> {
+    if let Some(path) = item["savedPath"]
+        .as_str()
+        .or_else(|| item["saved_path"].as_str())
+        .filter(|p| !p.is_empty())
+    {
+        return Some(path.to_owned());
+    }
+    let data = item["result"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 44 << 20)?;
+    if data.starts_with("data:image/") {
+        return Some(data.to_owned());
+    }
+    Some(format!("data:image/png;base64,{data}"))
+}
+
+fn async_prompt(item: &Value) -> Option<Value> {
+    let questions = item["questions"].as_array()?;
+    let valid: Vec<_> = questions
+        .iter()
+        .filter(|q| {
+            q["title"]
+                .as_str()
+                .or_else(|| q["question"].as_str())
+                .is_some_and(|t| !t.trim().is_empty())
+        })
+        .cloned()
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let mut prompt = super::driver::prompt_questions(&valid);
+    prompt["delivery"] = json!("async");
+    Some(prompt)
+}
+
 fn questions(params: &Value) -> Value {
     let asked = params["questions"].as_array().into_iter().flatten();
     let questions: Vec<Value> = asked
@@ -778,7 +842,7 @@ fn questions(params: &Value) -> Value {
                 json!({ "id": option["label"], "label": option["label"], "description": option["description"] })
             });
             let mut question = json!({
-                "id": it["id"], "question": it["question"], "header": it["header"], "multiSelect": false,
+                "id": it["id"], "question": it["question"], "header": it["header"], "multiSelect": it["multiSelect"] == true || it["is_multi_select"] == true,
                 "options": options.collect::<Value>(),
             });
             if it["isOther"] == true || it["options"].is_null() {
@@ -986,6 +1050,64 @@ fn unwrapped(command: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_questions_use_the_question_card_without_echoing_the_fallback_message() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        let codex = Codex {
+            own: Weak::new(),
+            rpc: OnceLock::new(),
+            hear: Arc::new(move |said| lock(&seen).push(said)),
+            state: Mutex::default(),
+        };
+        let message = json!({"id":"async-1", "type":"agentMessage", "delivery":"async",
+            "text":"Which?\n- (Recommended) A\n- B",
+            "questions":[{"title":"Which?", "options":["(Recommended) A","B"]},
+                {"title":"More?", "options":null},
+                {"title":"Files", "multiSelect":true, "options":["One","Two"]}]});
+        codex.item(&message, false, None);
+        codex.item(&message, true, None);
+        let events = lock(&events);
+        let [Said::Asks { id, item }] = &events[..] else {
+            panic!("expected one question card")
+        };
+        assert_eq!(id, "codex:async-1");
+        assert_eq!(item["delivery"], "async");
+        assert_eq!(item["question"], "Which?");
+        assert_eq!(item["options"][0]["label"], "(Recommended) A");
+        assert_eq!(item["questions"][1]["freeTextQuestionId"], "q1");
+        assert_eq!(item["questions"][2]["multiSelect"], true);
+        let reply = super::super::driver::format_question_reply(
+            item["questions"].as_array().unwrap(),
+            &[
+                json!({"questionId":"q0","optionIds":["B"]}),
+                json!({"questionId":"q1","other":"Ready"}),
+                json!({"questionId":"q2","optionIds":["One","Two"]}),
+            ],
+        );
+        assert_eq!(
+            reply,
+            "Which?\n- B\n\nMore?\n- Ready\n\nFiles\n- One\n- Two"
+        );
+        assert!(async_prompt(&json!({"questions":null})).is_none());
+        assert!(async_prompt(&json!({"questions":[{"title":" "}]})).is_none());
+    }
+
+    #[test]
+    fn keeps_saved_generated_images_and_image_blocks() {
+        let path = generated_image(&json!({"savedPath":"/tmp/render 1.png","result":"fallback"}));
+        assert_eq!(path.as_deref(), Some("/tmp/render 1.png"));
+        assert_eq!(generated_image(&json!({"fileId":"only-id"})), None);
+        assert_eq!(
+            super::super::image_ref(
+                &json!({"type":"image","data":"aGVsbG8=","mimeType":"image/jpeg"})
+            )
+            .as_deref(),
+            Some("data:image/jpeg;base64,aGVsbG8=")
+        );
+        assert!(super::super::image_ref(&json!({"type":"text","path":"wrong.png"})).is_none());
+    }
 
     /// As Codex 0.180 tells it.
     #[test]

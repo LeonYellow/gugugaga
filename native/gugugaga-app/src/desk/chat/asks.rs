@@ -344,7 +344,64 @@ impl Desk {
         self.settle_ask(chat, item, "agentSession.respondToQuestion", params);
     }
 
-    pub(super) fn ask_card(&self, chat: &Chat, item: &Item) -> Element {
+    /// Give the options room while leaving a real, editable composer below them.
+    pub(super) fn compact_question(&self, chat: &Chat, high: f64) -> bool {
+        if high >= 510.0
+            || !chat.writing.is_blank()
+            || chat.code_block.open
+            || chat.schedule.open
+            || chat.editing_queued.is_some()
+        {
+            return false;
+        }
+        let Some(id) = chat.waiting.first() else {
+            return false;
+        };
+        !chat.replies.get(id).is_some_and(|it| it.folded)
+            && matches!(chat.book.borrow().journal.get(id).map(|it|&it.body),
+                        Some(Body::Ask(body)) if body["kind"]=="question")
+    }
+
+    pub(super) fn expand_while_answering(&mut self, id: &str) {
+        if let Some(chat) = self.chats.get_mut(id) {
+            if let Some(request) = chat.waiting.first() {
+                chat.replies.entry(request.clone()).or_default().folded = true;
+            }
+            chat.writing.focused = true;
+        }
+    }
+
+    pub(in crate::desk) fn show_pending_question(&mut self, id: &str) {
+        if let Some(chat) = self.chats.get_mut(id) {
+            if let Some(pending) = chat.waiting.first() {
+                chat.replies.entry(pending.clone()).or_default().folded = false;
+            }
+        }
+    }
+
+    pub(super) fn ask_card(&self, chat: &Chat, item: &Item, high: f64) -> Element {
+        let card = self.chat_prompt_card(chat, item, high < 510.0);
+        if !matches!(&item.body, Body::Ask(ask) if ask["kind"] == "question") {
+            return card;
+        }
+        // Budget the whole card, including wrapped titles. A tall header should
+        // take space from the choices, never push the composer off the bottom.
+        let reserved = if self.compact_question(chat, high) {
+            100.0
+        } else {
+            232.0
+        };
+        card.max_height((high - reserved).max(240.0))
+    }
+
+    /// Both hosts keep the header and the actions in place. Only choices give up
+    /// space when the title wraps or the available height changes.
+    pub(in crate::desk) fn chat_prompt_card(
+        &self,
+        chat: &Chat,
+        item: &Item,
+        compact: bool,
+    ) -> Element {
         let Body::Ask(ask) = &item.body else {
             return space();
         };
@@ -357,10 +414,11 @@ impl Desk {
         };
         inside
             .key(format!("ask {}", item.id))
+            .fade_in()
             .name("ask")
-            .gap(10.0)
-            .padding(14.0)
-            .radius(16.0)
+            .gap(if compact { 7.0 } else { 10.0 })
+            .padding(if compact { 10.0 } else { 14.0 })
+            .radius(14.0)
             .border(self.theme.warning.alpha(0.45))
             .background(self.theme.card)
             .opacity(if reply.sent { 0.6 } else { 1.0 })
@@ -446,7 +504,8 @@ impl Desk {
         let options = ask["options"].as_array().into_iter().flatten();
         let mut options: Vec<&Value> = options.collect();
         options.sort_by_key(|it| rank(it));
-        let is_first = chat.waiting.first().is_some_and(|it| it == item);
+        let is_first = self.current_chat().as_deref() == Some(&chat.id)
+            && chat.waiting.first().is_some_and(|it| it == item);
         for option in options {
             let id = text(&option["id"]);
             let refuses = rank(option) == 0;
@@ -600,17 +659,48 @@ impl Desk {
             )
         };
         let lines = if reply.folded { 1 } else { 6 };
-        row([
+        let remaining = chat.waiting.len().saturating_sub(1);
+        let mut header = vec![
             row([icon(sign, 14.0, theme.warning)]).height(18.0),
             words(title, 13.5, theme.foreground)
                 .semibold()
                 .lines(lines)
+                .hint(title)
                 .grow(),
-            symbol(theme, arrow, hint, fold.clone()).size(22.0, 20.0),
-        ])
-        .align(Align::Start)
-        .gap(8.0)
-        .on_click(if reply.folded { fold } else { on(|_| {}) })
+        ];
+        if remaining > 0 {
+            let label = if self.chinese {
+                format!("另有 {remaining} 条")
+            } else {
+                format!("{remaining} more")
+            };
+            let chat_id = chat.id.clone();
+            header.push(
+                row([
+                    words(label, 11.5, theme.muted_foreground).medium(),
+                    icon("arrow.right", 10.0, theme.muted_foreground),
+                ])
+                .name("next request")
+                .hint(self.say("切换待处理的问题", "Switch between pending requests"))
+                .height(22.0)
+                .pad_x(6.0)
+                .gap(4.0)
+                .radius(6.0)
+                .hover(theme.accent)
+                .on_click(on(move |desk| {
+                    if let Some(chat) = desk
+                        .chats
+                        .get_mut(&chat_id)
+                        .filter(|chat| chat.waiting.len() > 1)
+                    {
+                        chat.waiting.rotate_left(1);
+                        chat.selected_ask = chat.waiting.first().cloned();
+                    }
+                })),
+            );
+        }
+        header.push(symbol(theme, arrow, hint, fold.clone()).size(22.0, 20.0));
+        row(header).align(Align::Start).gap(8.0).on_click(fold)
     }
 
     fn question(&self, chat: &Chat, item: &str, ask: &Value, reply: &Reply) -> Element {
@@ -630,8 +720,12 @@ impl Desk {
             return column([head]);
         }
         let mut inside = Vec::new();
-        if question.several {
-            let said = self.say("可以选几个", "Choose as many as you like");
+        if question.several && !question.text.contains("可多选") {
+            let said = if self.chinese {
+                format!("可多选 · 共 {} 项", question.options.len())
+            } else {
+                format!("Choose any of {} options", question.options.len())
+            };
             inside.push(words(said, 12.0, theme.muted_foreground));
         }
         let options = question.options.iter().enumerate();
@@ -649,9 +743,16 @@ impl Desk {
                 (hint, count, !question.several),
             ));
         }
-        let mut parts = vec![head, scroll([column(inside).gap(8.0)]).up_to(380.0)];
+        let mut parts = vec![
+            head,
+            scroll([column(inside).gap(6.0)])
+                .key(format!("question page {at}"))
+                .name("question choices")
+                .up_to(360.0),
+        ];
         let ids = || (chat.id.clone(), item.to_owned());
-        let is_first = chat.waiting.first().is_some_and(|it| it == item);
+        let is_first = self.current_chat().as_deref() == Some(&chat.id)
+            && chat.waiting.first().is_some_and(|it| it == item);
         let key = |key: &'static str| if is_first { key } else { "" };
         let mut buttons = Vec::new();
         if at > 0 {
@@ -757,12 +858,22 @@ impl Desk {
         });
         let shown = row([badge, column(told).gap(2.0).grow()])
             .name(format!("option {}", option.label))
+            .hint(if option.about.is_empty() {
+                option.label.clone()
+            } else {
+                format!("{}\n{}", option.label, option.about)
+            })
             .align(Align::Start)
             .gap(10.0)
-            .pad(9.0, 12.0, 9.0, 11.0)
-            .radius(9.0)
-            .background(theme.muted.alpha(if is_chosen { 1.0 } else { 0.6 }))
+            .pad(7.0, 10.0, 7.0, 10.0)
+            .radius(8.0)
+            .background(if is_chosen {
+                theme.primary.alpha(0.09)
+            } else {
+                theme.muted.alpha(0.56)
+            })
             .hover(theme.accent)
+            .pressed(theme.muted)
             .on_click(act);
         if option.preview.is_empty() {
             return shown;

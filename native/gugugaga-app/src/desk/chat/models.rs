@@ -1156,7 +1156,42 @@ impl Desk {
             );
         }
 
-        parts.push(scroll(rows).up_to(LIST_MAX_H));
+        let (bx, by, bw, bh) = self
+            .tree
+            .frame(&format!("composer box {chat_id}"))
+            .unwrap_or((
+                self.size.width * 0.5 - 200.0,
+                self.size.height - 140.0,
+                400.0,
+                100.0,
+            ));
+        let popover_w = POPOVER_W.min((self.size.width - 24.0).max(180.0));
+        let left =
+            (bx + bw - popover_w).clamp(12.0, (self.size.width - popover_w - 12.0).max(12.0));
+        let above = by - 18.0;
+        let below = self.size.height - by - bh - self.status_bar_height() - 18.0;
+        let overhead = 92.0
+            + if known_model.is_some_and(|m| m["supportsFastMode"] == true) {
+                44.0
+            } else {
+                0.0
+            };
+        let under = below > above && above < LIST_MAX_H + overhead;
+        let room = if under { below } else { above };
+        let overlay = room < overhead + 134.0;
+        let room = if overlay {
+            self.size.height - 32.0 - self.status_bar_height()
+        } else {
+            room
+        };
+        let max_h = (room - overhead).clamp(58.0, LIST_MAX_H);
+        let top = if overlay {
+            Some(((self.size.height - max_h - overhead) * 0.5).max(12.0))
+        } else {
+            under.then_some(by + bh + 6.0)
+        };
+        let bottom = (!under && !overlay).then_some(self.size.height - by + 6.0);
+        parts.push(scroll(rows).up_to(max_h));
 
         // Fast mode switch
         if known_model.is_some_and(|m| m["supportsFastMode"] == true) {
@@ -1191,8 +1226,9 @@ impl Desk {
         let panel = column(parts)
             .name("model picker")
             .key("model picker")
+            .fade_in()
             .gap(8.0)
-            .width(POPOVER_W)
+            .width(popover_w)
             .padding(10.0)
             .radius(12.0)
             .border(theme.border)
@@ -1200,18 +1236,9 @@ impl Desk {
             .shadow()
             .on_click(on(|_| {}));
 
-        let (bx, by, bw, _) = self.tree.frame("composer box").unwrap_or((
-            self.size.width / 2.0 - 200.0,
-            self.size.height - 140.0,
-            400.0,
-            100.0,
-        ));
-        let left =
-            (bx + bw - POPOVER_W).clamp(12.0, (self.size.width - POPOVER_W - 12.0).max(12.0));
-        let bottom = (self.size.height - by + 6.0).max(16.0);
         let cid_away = chat_id.clone();
         Some(
-            column([panel.place(None, None, Some(bottom), Some(left))])
+            column([panel.place(top, None, bottom, Some(left))])
                 .key("model picker backdrop")
                 .cover()
                 .on_click(on(move |desk| desk.close_model_picker(&cid_away))),

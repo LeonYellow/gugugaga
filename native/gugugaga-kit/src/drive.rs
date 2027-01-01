@@ -316,7 +316,12 @@ thread_local! {
     static GESTURE: RefCell<Option<Rc<Gesture>>> = const { RefCell::new(None) };
 }
 
+const SAMPLE_NS: u64 = 8_000_000;
+
 struct Gesture {
+    // Device sampling and main-thread delivery are separate clocks. NSTimer can
+    // deliver two adjacent ticks only microseconds apart after a slow frame.
+    next_sample: Cell<u64>,
     window: Retained<NSWindow>,
     scroll: Retained<NSScrollView>,
     /// Where the pointer is: on the screen as the system counts, and in the window.
@@ -348,8 +353,9 @@ impl Gesture {
         let event = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, y, x, 0)?;
         CGEvent::set_location(Some(&event), self.spots.0);
         put_in_window(&event, self.spots.1);
-        let now = NSProcessInfo::processInfo().systemUptime() * 1e9;
-        CGEvent::set_timestamp(Some(&event), now as u64);
+        let timestamp = self.next_sample.get();
+        self.next_sample.set(timestamp + SAMPLE_NS);
+        CGEvent::set_timestamp(Some(&event), timestamp);
         let set = |field, value| CGEvent::set_integer_value_field(Some(&event), field, value);
         set(WINDOW, self.window.windowNumber() as i64);
         set(CGEventField::ScrollWheelEventIsContinuous, 1);
@@ -411,6 +417,7 @@ pub fn swipe(view: &View, place: Option<(f64, f64)>, moves: &[(f64, f64)]) -> bo
     let steps = moves.iter().enumerate().map(|(at, by)| (*by, phase(at)));
     let steps = steps.chain([((0.0, 0.0), ends)]).collect();
     let gesture = Rc::new(Gesture {
+        next_sample: Cell::new((NSProcessInfo::processInfo().systemUptime() * 1e9) as u64),
         window,
         scroll,
         spots: (on_screen, in_window),
@@ -430,7 +437,8 @@ pub fn swipe(view: &View, place: Option<(f64, f64)>, moves: &[(f64, f64)]) -> bo
     });
     // SAFETY: the block only runs on this thread, which is where the timer is. The mode is a constant string.
     unsafe {
-        let timer = NSTimer::timerWithTimeInterval_repeats_block(0.008, true, &tick);
+        let timer =
+            NSTimer::timerWithTimeInterval_repeats_block(SAMPLE_NS as f64 / 1e9, true, &tick);
         NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
     }
     true

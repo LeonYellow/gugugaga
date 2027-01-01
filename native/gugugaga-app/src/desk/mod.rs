@@ -192,6 +192,7 @@ pub struct Desk {
     titles: Titles,
     /// The chats that were in sight, with what is written in them so far.
     chats: HashMap<String, Chat>,
+    chat_images: chat::pictures::Pictures,
     drafts: chat::Drafts,
     chat_names: HashMap<String, String>,
     /// The workspace, the chat and the agent of a conversation, by the name its agent has for it.
@@ -476,6 +477,7 @@ pub fn open(
         terminals: Terminals::new(main, feeds),
         titles,
         chats: HashMap::new(),
+        chat_images: Default::default(),
         drafts: chat::Drafts::default(),
         chat_names: HashMap::new(),
         chat_of: HashMap::new(),
@@ -780,9 +782,9 @@ impl Desk {
         self.order_spaces();
         self.show_menu_bar();
         let mut parts = Vec::new();
-        if !self.sidebar_hidden && self.mode != Mode::Settings {
+        if self.sidebar_span() > 0.0 {
             parts.push(self.sidebar());
-            let width = self.sidebar_width;
+            let width = self.sidebar_span() - 1.0;
             parts.push(
                 row([gugugaga_kit::element::upright_line(self.theme.border)])
                     .key("sidebar edge")
@@ -1400,7 +1402,8 @@ impl Desk {
     }
 
     fn toggle_sidebar(&mut self) {
-        self.sidebar_hidden = !self.sidebar_hidden;
+        self.sidebar_hidden = self.sidebar_span() > 0.0;
+        self.side.prefer_panel = false;
         self.remember();
     }
 

@@ -122,9 +122,34 @@ pub fn items(messages: &[Value], goes_on: bool) -> Vec<Item> {
         let id = id.as_str().unwrap_or_default();
         let role = message["role"].as_str().unwrap_or_default();
         let blocks = message["blocks"].as_array().into_iter().flatten();
+        let mut images = Vec::new();
+        let mut first_image = None;
+        for (part, block) in blocks.clone().enumerate() {
+            if let Some(path) = crate::backend::chat::image_ref(block) {
+                first_image.get_or_insert(part);
+                images.push(path);
+            }
+        }
+        let only_images = first_image.is_some()
+            && !blocks.clone().any(|block| {
+                block["type"] == "text"
+                    && block["presentation"] != "reasoning"
+                    && block["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+            });
         for (part, block) in blocks.enumerate() {
             let text = block["text"].as_str().unwrap_or_default();
-            let body = match (role, block["type"].as_str().unwrap_or_default()) {
+            let mut body = match (role, block["type"].as_str().unwrap_or_default()) {
+                _ if only_images && first_image == Some(part) => said(
+                    if role == "user" {
+                        Role::User
+                    } else {
+                        Role::Agent
+                    },
+                    String::new(),
+                    at,
+                ),
                 ("user", "text") => {
                     if text.starts_with("[Request interrupted by user") {
                         Body::Note {
@@ -132,7 +157,9 @@ pub fn items(messages: &[Value], goes_on: bool) -> Vec<Item> {
                             failed: false,
                         }
                     } else {
-                        let Some(text) = said_by_user(text).filter(|it| *it != last[0]) else {
+                        let Some(text) =
+                            said_by_user(text).filter(|it| !images.is_empty() || *it != last[0])
+                        else {
                             continue;
                         };
                         last = [text.clone(), String::new()];
@@ -147,7 +174,7 @@ pub fn items(messages: &[Value], goes_on: bool) -> Vec<Item> {
                     failed: false,
                 },
                 (_, "text") => {
-                    if text == last[1] || text.is_empty() {
+                    if (text == last[1] && images.is_empty()) || text.is_empty() {
                         continue;
                     }
                     text.clone_into(&mut last[1]);
@@ -180,6 +207,14 @@ pub fn items(messages: &[Value], goes_on: bool) -> Vec<Item> {
                 }
                 _ => continue,
             };
+            if let Body::Said {
+                role: Role::User | Role::Agent,
+                images: paths,
+                ..
+            } = &mut body
+            {
+                *paths = std::mem::take(&mut images);
+            }
             let is_asked = matches!(
                 body,
                 Body::Said {
@@ -196,7 +231,11 @@ pub fn items(messages: &[Value], goes_on: bool) -> Vec<Item> {
             );
             let own = format!("{id}:{part}");
             all.push(Item {
-                turn: None,
+                turn: if is_asked {
+                    None
+                } else {
+                    turn.map(|t| all[t].id.clone())
+                },
                 helper: None,
                 // How long it thought is all that is known of when it began.
                 at: if thinks { before } else { at },
@@ -279,6 +318,43 @@ mod tests {
             Body::Ask(_) => "ask".into(),
         };
         items.iter().map(one).collect()
+    }
+
+    #[test]
+    fn restores_image_only_messages_and_user_attachments() {
+        let history = items(
+            &[
+                message(
+                    1,
+                    "user",
+                    json!([{"type":"image-ref","path":"example.png"},{"type":"text","text":"compare"}]),
+                ),
+                message(
+                    2,
+                    "assistant",
+                    json!([{"type":"image-ref","path":"result.png"}]),
+                ),
+                message(
+                    3,
+                    "assistant",
+                    json!([{"type":"text","text":""},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"YWJj"}}]),
+                ),
+            ],
+            false,
+        );
+        assert!(
+            matches!(&history[0].body,Body::Said {role:Role::User,text,images,..}
+            if text=="compare" && images == &["example.png"])
+        );
+        assert!(
+            matches!(&history[2].body,Body::Said {role:Role::Agent,text,images,..}
+            if text.is_empty() && images == &["result.png"])
+        );
+        assert_eq!(history[2].turn.as_deref(), Some(history[1].id.as_str()));
+        assert!(
+            matches!(&history[3].body, Body::Said {role:Role::Agent,images,..}
+            if images == &["data:image/jpeg;base64,YWJj"])
+        );
     }
 
     #[test]

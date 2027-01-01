@@ -90,12 +90,49 @@ struct Maker {
 type TableData = (Vec<Align>, Vec<Vec<Vec<Bit>>>);
 
 pub fn parse(text: &str) -> Vec<Block> {
+    parse_blocks(text, false)
+}
+
+/// Chat can lay out an illustration between two runs of text. Code and table cells
+/// keep their normal handling and formatters using `parse` keep their own line layout.
+pub fn parse_chat(text: &str) -> Vec<Block> {
+    parse_blocks(text, true)
+}
+
+fn parse_blocks(text: &str, illustrate: bool) -> Vec<Block> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH;
     let mut maker = Maker::default();
-    for event in Parser::new_ext(text, options) {
+    let mut events = Parser::new_ext(text, options);
+    while let Some(event) = events.next() {
+        if illustrate && maker.table.is_none() {
+            if let Event::Start(Tag::Image { dest_url, .. }) = event {
+                let mut about = String::new();
+                let mut depth = 1;
+                for alt in events.by_ref() {
+                    match alt {
+                        Event::Text(t) | Event::Code(t) => about.push_str(&t),
+                        Event::SoftBreak | Event::HardBreak => about.push(' '),
+                        Event::Start(Tag::Image { .. }) => depth += 1,
+                        Event::End(TagEnd::Image) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                maker.end_line();
+                maker.blocks.push(Block::Picture {
+                    address: dest_url.into_string(),
+                    about,
+                });
+                continue;
+            }
+        }
         maker.take(event);
     }
     maker.end_line();
@@ -358,7 +395,10 @@ impl Maker {
         let written = self.written();
         let pictures = std::mem::take(&mut self.pictures);
         let Some(line) = self.line.take() else { return };
-        if line.bits.is_empty() && line.marker.is_none() && line.heading == 0 && pictures.is_empty()
+        if line.bits.iter().all(|b| b.text.trim().is_empty())
+            && line.marker.is_none()
+            && line.heading == 0
+            && pictures.is_empty()
         {
             return;
         }
@@ -512,6 +552,27 @@ mod tests {
         // Among words it is one of them.
         assert_eq!(told("a ![b](c.png)"), ["a [b](c.png)"]);
         assert_eq!(told("[![b](c.png)](x)"), ["!b(c.png)"]);
+    }
+
+    #[test]
+    fn chat_keeps_inline_illustrations_and_both_runs_of_text() {
+        let blocks = parse_chat("对照 **原图** ![a](old.png) ![新图](<new 1.png>) 处理完毕");
+        assert_eq!(blocks.len(), 4);
+        assert!(blocks[0].plain().contains("原图"));
+        assert!(matches!(&blocks[1], Block::Picture {address,..} if address=="old.png"));
+        assert!(
+            matches!(&blocks[2], Block::Picture {address,about} if address=="new 1.png" && about=="新图")
+        );
+        assert!(blocks[3].plain().contains("处理完毕"));
+        assert!(matches!(
+            &parse_chat("示例 `![xx](a.jpg)`")[..],
+            [Block::Text(_)]
+        ));
+        assert!(matches!(
+            &parse_chat("![a](x.png)\n\n接下来")[..],
+            [Block::Picture { .. }, Block::Text(_)]
+        ));
+        assert!(matches!(&parse_chat("![a](x")[..], [Block::Text(_)]));
     }
 
     #[test]

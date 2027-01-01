@@ -1113,6 +1113,7 @@ impl Desk {
     pub(super) fn hear_file(&mut self, news: &Value) {
         for change in news.as_array().into_iter().flatten() {
             let path = change["filePath"].as_str().unwrap_or_default().to_owned();
+            self.chat_images.invalidate(&path);
             let Some(document) = self.document_mut(&path) else {
                 continue;
             };

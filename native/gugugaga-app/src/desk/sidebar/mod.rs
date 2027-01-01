@@ -196,7 +196,7 @@ impl Desk {
     pub(super) fn sidebar(&self) -> Element {
         let theme = &self.theme;
         let top = row([
-            if self.sidebar_width < NAMELESS {
+            if self.sidebar_span() - 1.0 < NAMELESS {
                 space()
             } else {
                 let name = words(self.say("咕咕嘎嘎", "GuguGaga"), 13.0, theme.foreground);
@@ -386,7 +386,7 @@ impl Desk {
         ])
         .with_some(self.hidden_shelf().filter(|_| !self.inbox.open))
         .key("sidebar")
-        .width(self.sidebar_width)
+        .width((self.sidebar_span() - 1.0).max(0.0))
         .background(theme.sidebar);
         let side = match self.picks_bar() {
             Some(bar) => side.with(bar),

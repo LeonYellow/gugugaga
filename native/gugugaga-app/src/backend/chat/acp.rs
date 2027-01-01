@@ -855,6 +855,14 @@ impl Acp {
         }
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" | "agent_message" => {
+                if let Some(path) = super::driver::image_ref(&update["content"]) {
+                    (self.hear)(Said::Pictures {
+                        id: format!("acp-image:{}", crate::backend::new_id()),
+                        paths: vec![path],
+                        helper,
+                    });
+                    return;
+                }
                 if let Some(text) = chunk_text(update) {
                     if !text.is_empty() {
                         let suppress = helper.is_none()
@@ -1048,6 +1056,9 @@ impl Acp {
         }
         let (name, input) = describe(&whole);
         let id = format!("acp-tool:{}:{key}", lock(&self.state).start);
+        if whole["status"] == "completed" && name != "Read" {
+            super::driver::output_images(&self.hear, &id, &whole["content"], helper.clone());
+        }
         let calls = name == "Agent" && is_root;
         let is_plan_tool =
             is_root && matches!(name.as_str(), "update_steps" | "TodoWrite" | "update_plan");
@@ -1288,53 +1299,7 @@ fn extract_questions(tool: &Value) -> Option<(Value, Vec<Value>)> {
     if raw.is_empty() {
         return None;
     }
-    let questions: Vec<Value> = raw
-        .iter()
-        .enumerate()
-        .map(|(index, it)| {
-            let options: Vec<Value> = it["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|option| {
-                    if let Some(label) = option.as_str() {
-                        Some(json!({ "id": label, "label": label }))
-                    } else if let Some(label) = option["label"].as_str() {
-                        let id = option["id"].as_str().unwrap_or(label);
-                        let mut shown = json!({ "id": id, "label": label });
-                        for name in ["description", "preview"] {
-                            if option[name].is_string() {
-                                shown[name] = option[name].clone();
-                            }
-                        }
-                        Some(shown)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let id = format!("q{index}");
-            let mut q = json!({
-                "id": id,
-                "question": it["question"].as_str().unwrap_or_default(),
-                "multiSelect": it["is_multi_select"] == true || it["multiSelect"] == true,
-                "options": options,
-                "freeTextQuestionId": id,
-            });
-            if it["header"].is_string() {
-                q["header"] = it["header"].clone();
-            }
-            q
-        })
-        .collect();
-    let first = questions.first().cloned().unwrap_or_default();
-    let item = json!({
-        "kind": "question",
-        "question": first["question"].as_str().unwrap_or_default(),
-        "options": if first["options"].is_array() { first["options"].clone() } else { json!([]) },
-        "questions": questions,
-        "freeTextQuestionId": "q0",
-    });
+    let item = super::driver::prompt_questions(&raw);
     Some((item, raw))
 }
 
@@ -1373,48 +1338,6 @@ fn append_image_paths_text(text: &str, images: &[String]) -> String {
         ));
     }
     out
-}
-
-fn format_question_reply(raw_questions: &[Value], answers: &[Value]) -> String {
-    let mut sections = Vec::new();
-    for (index, question) in raw_questions.iter().enumerate() {
-        let qid = format!("q{index}");
-        let qtext = question["question"].as_str().unwrap_or_default().trim();
-        let Some(answer) = answers
-            .iter()
-            .find(|it| it["questionId"].as_str() == Some(qid.as_str()))
-        else {
-            continue;
-        };
-        let mut parts: Vec<&str> = answer["optionIds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if let Some(other) = answer["other"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parts.push(other);
-        }
-        if parts.is_empty() {
-            continue;
-        }
-        if qtext.is_empty() {
-            sections.push(parts.join(", "));
-        } else {
-            sections.push(format!("{qtext}\n- {}", parts.join("\n- ")));
-        }
-    }
-    if sections.is_empty() {
-        "Skipped".to_owned()
-    } else {
-        sections.join("\n\n")
-    }
 }
 
 fn is_exit_plan_tool(tool: &Value) -> bool {
@@ -1888,7 +1811,7 @@ impl Driver for Acp {
             let Some(pq) = state.pending_question.take() else {
                 return;
             };
-            let text = format_question_reply(&pq.raw_questions, answers);
+            let text = super::driver::format_question_reply(&pq.raw_questions, answers);
             let params = json!({
                 "sessionId": state.session,
                 "prompt": [{ "type": "text", "text": text }],

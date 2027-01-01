@@ -207,8 +207,20 @@ pub fn seed_resumed_chat(
         return;
     }
     let mut lines = String::new();
-    for (idx, msg) in messages.iter().enumerate() {
+    for (idx, mut msg) in messages.into_iter().enumerate() {
         let seq = (idx + 1) as u64;
+        // Do not copy the provider's base64 payload into every journal snapshot.
+        for block in msg["blocks"].as_array_mut().into_iter().flatten() {
+            if let Some(path) = block["path"]
+                .as_str()
+                .filter(|s| s.starts_with("data:image/"))
+            {
+                if let Some(file) = crate::backend::chat::driver::store_picture(&backend.data, path)
+                {
+                    block["path"] = json!(file);
+                }
+            }
+        }
         let role = msg["role"].as_str().unwrap_or("assistant");
         let observed = msg["timestamp"].as_u64().unwrap_or_else(now);
         let row = json!({
@@ -471,7 +483,10 @@ fn claude_line(record: &Value, at: u64) -> (Vec<Value>, Option<Value>) {
         return Default::default();
     }
     let all = |is: &dyn Fn(&Value) -> bool| blocks.iter().all(is);
-    let role = if kind == "user" && all(&|it| it["type"] == "tool-result") {
+    let role = if kind == "user"
+        && blocks.iter().any(|it| it["type"] == "tool-result")
+        && all(&|it| it["type"] == "tool-result" || it["type"] == "image-ref")
+    {
         "tool"
     } else if kind == "assistant" && all(&|it| it["presentation"] == "reasoning") {
         "reasoning"
@@ -485,6 +500,11 @@ fn claude_line(record: &Value, at: u64) -> (Vec<Value>, Option<Value>) {
         made["model"] = json!(model);
     }
     (vec![made], ended)
+}
+
+fn picture_blocks(content: &Value) -> impl Iterator<Item = Value> + '_ {
+    crate::backend::chat::driver::image_paths(content)
+        .map(|path| json!({"type":"image-ref","path":path}))
 }
 
 fn decode_claude_blocks(content: &Value) -> Vec<Value> {
@@ -502,6 +522,10 @@ fn decode_claude_blocks(content: &Value) -> Vec<Value> {
     };
     let mut blocks = Vec::new();
     for item in content.as_array().into_iter().flatten() {
+        if let Some(path) = crate::backend::chat::image_ref(item) {
+            blocks.push(json!({"type":"image-ref","path":path}));
+            continue;
+        }
         match item["type"].as_str().unwrap_or_default() {
             "text" | "input_text" | "output_text" => {
                 blocks.extend(trimmed(&item["text"]).map(|it| text_block(&it)));
@@ -519,6 +543,9 @@ fn decode_claude_blocks(content: &Value) -> Vec<Value> {
                 let output = extract_text_from_content(&item["content"]).unwrap_or_default();
                 let failed = item["is_error"] == true;
                 blocks.push(result_block(&output, failed, &item["tool_use_id"]));
+                if !failed {
+                    blocks.extend(picture_blocks(&item["content"]));
+                }
             }
             _ => {}
         }
@@ -583,7 +610,12 @@ fn codex_line(record: &Value, at: u64, paged: bool) -> (Vec<Value>, Option<Value
             return one(own_id(payload), "assistant", vec![call]);
         }
         ("response_item", "function_call_output" | "custom_tool_call_output") if !paged => {
-            let output = payload["output"].as_str().unwrap_or_default();
+            let content = &payload["output"];
+            let text = content
+                .is_array()
+                .then(|| extract_text_from_content(content))
+                .flatten();
+            let output = content.as_str().or(text.as_deref()).unwrap_or_default();
             // Some wrap what was printed in JSON, together with the exit code.
             let wrapped: Option<Value> = serde_json::from_str(output).ok();
             let inner = wrapped.as_ref().and_then(|it| it["output"].as_str());
@@ -592,29 +624,68 @@ fn codex_line(record: &Value, at: u64, paged: bool) -> (Vec<Value>, Option<Value
                 .and_then(|it| it["metadata"]["exit_code"].as_i64());
             let failed = code.is_some_and(|it| it != 0);
             let result = result_block(inner.unwrap_or(output), failed, &payload["call_id"]);
-            return one(own_id(payload), "tool", vec![result]);
+            let mut blocks = vec![result];
+            if !failed {
+                blocks.extend(picture_blocks(content));
+            }
+            return one(own_id(payload), "tool", blocks);
+        }
+        ("response_item", "image_generation_call") if !paged && payload["status"] != "failed" => {
+            if let Some(path) = crate::backend::chat::generated_image(payload) {
+                return one(
+                    own_id(payload),
+                    "assistant",
+                    vec![json!({"type":"image-ref","path":path})],
+                );
+            }
         }
         ("event_msg", "item_completed") if paged => {
             let item = &payload["item"];
             let id = own_id(item);
             let text = || extract_text_from_content(&item["content"]);
             return match item["type"].as_str().unwrap_or_default() {
-                "UserMessage" | "user_message" => match text() {
-                    Some(text) => one(id, "user", vec![text_block(&text)]),
-                    None => Default::default(),
-                },
-                "AgentMessage" | "agent_message" => match text() {
-                    Some(text) => one(id, "assistant", vec![text_block(&text)]),
-                    None => Default::default(),
-                },
+                "UserMessage" | "user_message" | "AgentMessage" | "agent_message" => {
+                    let role =
+                        if matches!(item["type"].as_str(), Some("UserMessage" | "user_message")) {
+                            "user"
+                        } else {
+                            "assistant"
+                        };
+                    let mut blocks = Vec::new();
+                    if let Some(text) = text() {
+                        blocks.push(text_block(&text));
+                    }
+                    blocks.extend(picture_blocks(&item["content"]));
+                    if blocks.is_empty() {
+                        Default::default()
+                    } else {
+                        one(id, role, blocks)
+                    }
+                }
+                "ImageGeneration" | "imageGeneration" | "image_generation"
+                    if item["status"] != "failed" =>
+                {
+                    match crate::backend::chat::generated_image(item) {
+                        Some(path) => one(
+                            id,
+                            "assistant",
+                            vec![json!({"type":"image-ref","path":path})],
+                        ),
+                        None => Default::default(),
+                    }
+                }
                 _ => match codex_step(item) {
                     Some((name, input, output, failed)) => {
                         let own = json!(id);
                         let call = call_block(&name, input, &own);
                         let result = result_block(&output, failed, &own);
+                        let mut blocks = vec![result];
+                        if !failed {
+                            blocks.extend(picture_blocks(&item["result"]["content"]));
+                        }
                         let messages = vec![
                             message(id.clone(), "assistant", vec![call], timestamp),
-                            message(format!("{id}:result"), "tool", vec![result], timestamp),
+                            message(format!("{id}:result"), "tool", blocks, timestamp),
                         ];
                         (messages, None)
                     }
@@ -990,6 +1061,33 @@ mod tests {
         let roles: Vec<&Value> = page.messages.iter().map(|it| &it["role"]).collect();
         assert_eq!(roles, ["system", "user"]);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn restores_provider_output_images_without_inventing_user_messages() {
+        let image = json!({"type":"image","data":"YWJj","mimeType":"image/png"});
+        let claude = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"x","content":[image]}
+        ]}});
+        let (messages, _) = claude_line(&claude, 0);
+        assert_eq!(messages[0]["role"], "tool");
+        let picture = json!({"type":"image-ref","path":"data:image/png;base64,YWJj"});
+        assert_eq!(messages[0]["blocks"][1], picture);
+        let paged = json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "id":"x","type":"McpToolCall","server":"s","tool":"t","result":{"content":[image]}
+        }}});
+        let (messages, _) = codex_line(&paged, 0, true);
+        assert_eq!(messages[1]["blocks"][1], picture);
+        let old = json!({"type":"response_item","payload":{"type":"function_call_output",
+            "output":[{"type":"input_text","text":"saved"},{"type":"input_image","image_url":picture["path"]}]
+        }});
+        let (messages, _) = codex_line(&old, 0, false);
+        assert_eq!(messages[0]["blocks"][0]["output"], "saved");
+        assert_eq!(messages[0]["blocks"][1], picture);
+        let generated = json!({"type":"response_item","payload":{"type":"image_generation_call",
+            "result":"YWJj","status":"completed"}});
+        assert_eq!(codex_line(&generated, 0, false).0[0]["blocks"][0], picture);
+        assert!(codex_line(&generated, 0, true).0.is_empty());
     }
 
     #[test]

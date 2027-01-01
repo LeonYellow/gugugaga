@@ -1045,8 +1045,8 @@ impl Desk {
         let has_turns = self.chats.get(chat_id).is_some_and(|c| !c.is_empty());
 
         let mut head: Vec<Element> = Vec::new();
-        if self.sidebar_hidden {
-            let show = on(|desk: &mut Self| desk.sidebar_hidden = false);
+        if self.sidebar_span() == 0.0 {
+            let show = on(Self::toggle_sidebar);
             let hint = self.say("显示侧栏", "Show sidebar");
             head.push(row([symbol(theme, "sidebar.left", hint, show)]).pad(
                 0.0,
@@ -1141,15 +1141,8 @@ impl Desk {
             .drags_window()
             .background(theme.background);
 
-        let across = (self.size.width
-            - if self.sidebar_hidden {
-                0.0
-            } else {
-                self.sidebar_width
-            }
-            - self.side_width())
-        .max(320.0);
-        let high = (self.size.height - HEADER).max(240.0);
+        let across = (self.size.width - self.sidebar_span() - self.side_width()).max(160.0);
+        let high = (self.size.height - HEADER - self.status_bar_height()).max(160.0);
         let body = match self.chats.get(chat_id) {
             Some(chat) => self.chat_surface(chat, (across, high)),
             None => space(),
@@ -1160,87 +1153,68 @@ impl Desk {
             .background(theme.background)
     }
 
-    /// Inviting Greeting Starter Home shown inside a fresh global chat.
-    pub(super) fn global_chat_beginning(&self, chat: &Chat) -> Element {
+    /// Keep project-specific suggestions for conversations that can act on that project.
+    pub(super) fn chat_starters(&self, chat: &Chat, width: f64) -> Element {
         let theme = &self.theme;
-        let heading = crate::desk::stage::time_greeting(now(), self.chinese);
-        let model_name = {
-            let cur = chat.options["current"]["model"]
-                .as_str()
-                .unwrap_or_default();
-            let models = chat.options["models"]
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .map(Vec::as_slice)
-                .unwrap_or_else(|| self.known_models(&chat.agent));
-            let known = models
-                .iter()
-                .find(|m| m["id"] == cur || m["resolvedModel"] == cur || m["alias"] == cur)
-                .or_else(|| models.iter().find(|m| m["isDefault"] == true));
-            known
-                .and_then(|m| m["label"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    if cur.is_empty() {
-                        agents::name(&chat.agent)
-                    } else {
-                        cur.to_owned()
-                    }
-                })
-        };
-        let subtitle = match self.chat_context_label(&chat.id) {
-            Some(ctx) if chat.draft_worktree => {
-                if self.chinese {
-                    format!("{model_name}  ·  {ctx}  ·  首条消息将在新 Worktree 中隔离执行")
+        let has_project = !self.is_global_chat(&chat.id) || self.chat_home(&chat.id).is_some();
+        let mut templates = crate::desk::stage::starter_templates(self.chinese);
+        if !has_project {
+            templates[0] = (
+                "doc.text.magnifyingglass",
+                self.say("审查代码", "Review code"),
+                self.say(
+                    "帮我检查下面的代码，指出可能出错的地方并给出修改建议。\n",
+                    "Review the code below and suggest fixes.\n",
+                ),
+            );
+            templates[3] = (
+                "checkmark.seal",
+                self.say("设计测试", "Design tests"),
+                self.say(
+                    "为下面的功能设计测试，覆盖正常流程和容易出错的边界。\n",
+                    "Design tests for the following feature, including edge cases.\n",
+                ),
+            );
+        }
+        let compact = width < 460.0;
+        let pair = width < if self.chinese { 500.0 } else { 570.0 };
+        let starters = templates.into_iter().map(|(sym, label, prompt)| {
+            let cid = chat.id.clone();
+            let button = row([
+                icon(sym, 12.0, theme.muted_foreground),
+                words(label, 12.0, theme.foreground).shrink(),
+            ])
+            .name(format!("starter {label}"))
+            .hint(prompt)
+            .gap(6.0)
+            .height(30.0)
+            .max_width((width - 6.0) * 0.5)
+            .pad_x(if compact { 8.0 } else { 12.0 })
+            .radius(9.0)
+            .border(theme.border)
+            .background(theme.card)
+            .hover(theme.accent)
+            .pressed(theme.muted)
+            .on_click(on(move |desk| {
+                if desk.chats.get(&cid).is_some_and(|c| c.writing.is_blank()) {
+                    desk.reuse_user_message(&cid, prompt, &[]);
                 } else {
-                    format!("{model_name}  ·  {ctx}  ·  First message runs in an isolated Worktree")
+                    desk.insert_in_chat(&cid, prompt);
                 }
+            }));
+            if pair {
+                button
+                    .width(((width - 8.0) * 0.5).min(168.0))
+                    .justify(Align::Center)
+            } else {
+                button
             }
-            Some(ctx) => format!("{model_name}  ·  {ctx}"),
-            None => {
-                if self.chinese {
-                    format!("{model_name}  ·  未绑定项目（可在下方随时切换模型或绑定目录）")
-                } else {
-                    format!("{model_name}  ·  No project attached (switch models or attach a folder below)")
-                }
-            }
-        };
-        let starter_chips: Vec<Element> = crate::desk::stage::starter_templates(self.chinese)
-            .into_iter()
-            .map(|(sym, label, prompt)| {
-                let cid = chat.id.clone();
-                let p_txt = prompt.to_owned();
-                row([
-                    icon(sym, 12.0, theme.primary),
-                    words(label, 12.0, theme.foreground).medium(),
-                ])
-                .name(format!("starter {label}"))
-                .gap(6.0)
-                .height(30.0)
-                .pad_x(12.0)
-                .radius(15.0)
-                .border(theme.border)
-                .background(theme.card)
-                .hover(theme.accent)
-                .on_click(on(move |desk| {
-                    desk.reuse_user_message(&cid, &p_txt, &[]);
-                }))
-            })
-            .collect();
-        column([
-            agents::sign(theme, &chat.agent, 34.0),
-            words(heading, 20.0, theme.foreground).semibold(),
-            words(subtitle, 12.5, theme.muted_foreground),
-            row(starter_chips)
-                .name("starter templates")
-                .gap(8.0)
-                .wrap()
-                .justify(Align::Center)
-                .pad(10.0, 20.0, 0.0, 20.0),
-        ])
-        .gap(8.0)
-        .align(Align::Center)
-        .justify(Align::Center)
+        });
+        row(starters)
+            .name("starter templates")
+            .gap(7.0)
+            .wrap()
+            .justify(Align::Center)
+            .width(if pair { width.min(344.0) } else { width })
     }
 }

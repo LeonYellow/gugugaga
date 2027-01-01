@@ -213,6 +213,20 @@ fn parse_html_head_meta(html: &str) -> (String, String, String, String) {
     (title, description, site_name, image)
 }
 
+/// Only after a click on a remote illustration. Keep the validated host and the
+/// response-size cap for the entire request, including redirects.
+pub(crate) fn linked_picture(url: &str) -> Option<Vec<u8>> {
+    host_is_public(url)?;
+    let response = super::web::Request::get(url)
+        .direct()
+        .within(12, 16 << 20)
+        .header("Accept", "image/*")
+        .send()
+        .ok()?;
+    (response.status == 200 && response.header("content-type")?.starts_with("image/"))
+        .then_some(response.body)
+}
+
 fn fetch_web_preview(backend: &Backend, url: &str) -> Value {
     let now_ms = super::now();
     {

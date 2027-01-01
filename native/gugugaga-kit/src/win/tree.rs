@@ -3,7 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use taffy::style::{
     AlignContent, AlignItems, AlignSelf, Dimension, Display, FlexDirection, FlexWrap,
@@ -12,7 +12,8 @@ use taffy::style::{
 
 use crate::element::*;
 use crate::list::{
-    place as find_place, Landing, List, Mark, Offsets, Place, Scrolled, AHEAD, END, NEAR, READY,
+    buffered, follows_after_move, place as find_place, Landing, List, Mark, Offsets, Place,
+    Scrolled, AHEAD, END, NEAR, READY,
 };
 use crate::menu;
 use crate::native::Native;
@@ -57,8 +58,8 @@ struct ListSlot {
     told: Option<Scrolled>,
     marks: Vec<Mark>,
     pending_scroll: Option<f64>,
-    #[allow(dead_code)]
-    rows: HashMap<String, NodeMeta>,
+    keys: Vec<String>,
+    band: (f64, f64),
 }
 
 struct NodeMeta {
@@ -181,6 +182,9 @@ impl Tree {
         };
         let (meta, json_node) = build.build(0, 0, element);
         inner.reg.lists = build.used_lists;
+        let mut live = HashSet::new();
+        collect_ids(&meta, &mut live);
+        inner.reg.stable_ids.retain(|_, id| live.contains(id));
 
         // Notify newly shown / hidden natives.
         for (nid, nat) in &inner.reg.natives {
@@ -766,10 +770,30 @@ impl<'a> Builder<'a> {
                         told: None,
                         marks: left.rows,
                         pending_scroll: if left.top > 0.0 { Some(left.top) } else { None },
-                        rows: HashMap::new(),
+                        keys: Vec::new(),
+                        band: (0.0, 0.0),
                     }
                 });
+                if slot.list.count != list.count {
+                    slot.told = None;
+                }
+                let reindex =
+                    slot.offsets.tops.len() != list.count + 1 || !slot.list.same_geometry(&list);
                 slot.list = list;
+                if reindex {
+                    slot.keys = (0..slot.list.count).map(|at| (slot.list.key)(at)).collect();
+                    let fixed = matches!(
+                        slot.list.height,
+                        crate::list::RowHeight::Exactly(_) | crate::list::RowHeight::Each(_)
+                    );
+                    let heights = slot.keys.iter().enumerate().map(|(i, key)| {
+                        let measured = (!fixed).then(|| slot.heights.get(key).copied()).flatten();
+                        measured
+                            .unwrap_or_else(|| slot.list.height.guess(i))
+                            .max(1.0)
+                    });
+                    slot.offsets = Offsets::new(slot.list.margin, heights);
+                }
                 if let Some(win) = &self.window {
                     if let Some((_, _, _, h)) = win.node_rect(id) {
                         if h > 16.0 {
@@ -777,7 +801,8 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                let (list_json, built_rows) = self.materialize_list(id, &mut slot);
+                let (list_json, built_rows) =
+                    self.materialize_list(id, &mut slot, &mut HashMap::new());
                 list_rows_meta = built_rows;
                 obj.insert("ls".into(), list_json);
                 self.used_lists.insert(id, slot);
@@ -821,66 +846,67 @@ impl<'a> Builder<'a> {
         &mut self,
         list_id: u64,
         slot: &mut ListSlot,
+        retained: &mut HashMap<String, NodeMeta>,
     ) -> (Value, Vec<(usize, String, f64, NodeMeta)>) {
         let count = slot.list.count;
         let margin = slot.list.margin;
-        let mut keys = Vec::with_capacity(count);
-        let mut heights = Vec::with_capacity(count);
-        for i in 0..count {
-            let k = (slot.list.key)(i);
-            let h = match &slot.list.height {
-                crate::list::RowHeight::Exactly(h) => *h,
-                crate::list::RowHeight::Each(f) => f(i),
-                crate::list::RowHeight::About(_) | crate::list::RowHeight::Near(_) => slot
-                    .heights
-                    .get(&k)
-                    .copied()
-                    .unwrap_or_else(|| slot.list.height.guess(i)),
-            };
-            keys.push(k);
-            heights.push(h.max(1.0));
-        }
-        slot.offsets = Offsets::new(margin, heights.into_iter());
         let total_height = (slot.offsets.end() + margin).max(0.0);
         let max_scroll = (total_height - slot.viewport_h).max(0.0);
 
         // Apply reveal or follow-to-end.
+        let old_top = slot.scroll_top;
         let mut scroll_cmd = slot.pending_scroll.take();
-        if let Some((stamp, target)) = slot.list.reveal {
-            if slot.revealed != Some(stamp) {
+        let reveal = slot
+            .list
+            .reveal
+            .filter(|(stamp, _)| slot.revealed != Some(*stamp));
+        if let Some((stamp, target)) = reveal {
+            if !slot.list.loads {
                 slot.revealed = Some(stamp);
-                if target == END || target >= count {
-                    slot.scroll_top = max_scroll;
-                    slot.follows = true;
-                } else if count > 0 {
-                    let row_top = slot.offsets.tops[target];
-                    let row_bot = slot.offsets.tops[target + 1];
-                    let next_top = match slot.list.landing {
-                        Landing::Top => row_top,
-                        Landing::Upper => (row_bot - slot.viewport_h * 0.4).max(0.0),
-                        Landing::Near => {
-                            if row_top < slot.scroll_top {
-                                row_top
-                            } else if row_bot > slot.scroll_top + slot.viewport_h {
-                                row_bot - slot.viewport_h
-                            } else {
-                                slot.scroll_top
-                            }
-                        }
-                    };
-                    slot.scroll_top = next_top.clamp(0.0, max_scroll);
-                    slot.follows = slot.scroll_top + NEAR >= max_scroll;
-                }
-                scroll_cmd = Some(slot.scroll_top);
             }
-        } else if slot.list.follow && slot.follows {
-            if (slot.scroll_top - max_scroll).abs() > 0.5 {
+            if target == END || target >= count {
                 slot.scroll_top = max_scroll;
-                scroll_cmd = Some(max_scroll);
+                slot.follows = true;
+            } else {
+                let row_top = slot.offsets.tops[target];
+                let row_bot = slot.offsets.tops[target + 1];
+                let next_top = match slot.list.landing {
+                    Landing::Top => row_top,
+                    Landing::Upper => row_bot - slot.viewport_h * 0.4,
+                    Landing::Near if row_top < slot.scroll_top => row_top,
+                    Landing::Near if row_bot > slot.scroll_top + slot.viewport_h => {
+                        row_bot - slot.viewport_h
+                    }
+                    Landing::Near => slot.scroll_top,
+                };
+                slot.scroll_top = next_top.clamp(0.0, max_scroll);
+                slot.follows = slot.scroll_top + NEAR >= max_scroll;
             }
-        } else if slot.scroll_top > max_scroll {
-            slot.scroll_top = max_scroll;
-            scroll_cmd = Some(max_scroll);
+            scroll_cmd = Some(slot.scroll_top);
+        } else {
+            // Reapply follow even when a reveal stamp is present but has not changed.
+            // For readers above the end, preserve the visible row while images load
+            // or older messages are prepended to the journal.
+            let target = if slot.list.follow && slot.follows {
+                max_scroll
+            } else {
+                slot.marks
+                    .iter()
+                    .find_map(|(key, was, within)| {
+                        let at = if slot.keys.get(*was) == Some(key) {
+                            *was
+                        } else {
+                            find_place(&slot.list, key, *was)?
+                        };
+                        Some(slot.offsets.tops[at] + within)
+                    })
+                    .unwrap_or(old_top)
+                    .clamp(0.0, max_scroll)
+            };
+            slot.scroll_top = target;
+            if (old_top - target).abs() > 0.5 || scroll_cmd.is_some() {
+                scroll_cmd = Some(target);
+            }
         }
 
         // Compute visible row range with overscan.
@@ -893,24 +919,28 @@ impl<'a> Builder<'a> {
         if count > 0 {
             let start_y = (slot.scroll_top - READY).max(0.0);
             let end_y = slot.scroll_top + slot.viewport_h + READY;
+            slot.band = (start_y, end_y);
             let first = slot.offsets.at(start_y);
             let last = slot.offsets.at(end_y).min(count - 1);
             // Cap visible rows to prevent accidental runaway on degenerate 1px heights.
             let last = last.min(first + 160);
-            for (i, key) in keys.iter().enumerate().take(last + 1).skip(first) {
-                let row_key = key.clone();
+            for i in first..=last {
+                let row_key = slot.keys[i].clone();
                 let top = slot.offsets.tops[i];
-                let mut el = (slot.list.row)(i);
-                if el.key.is_none() {
-                    el.key = Some(row_key.clone());
-                }
-                let (rm, rv) = self.build(list_id, i, el);
-                let mut row_obj = json!({
-                    "i": i,
-                    "k": row_key,
-                    "y": top,
-                    "n": rv,
-                });
+                let mut row_obj = json!({"i":i, "k":row_key,"y":top});
+                // A scroll-only patch can retain the DOM, callbacks and selection for
+                // rows that are still mounted, including large images and code spans.
+                let rm = if let Some(known) = retained.remove(&row_key) {
+                    known
+                } else {
+                    let mut el = (slot.list.row)(i);
+                    if el.key.is_none() {
+                        el.key = Some(row_key.clone());
+                    }
+                    let (meta, node) = self.build(list_id, i, el);
+                    row_obj["n"] = node;
+                    meta
+                };
                 if fixed {
                     row_obj["h"] = json!(slot.offsets.tops[i + 1] - top);
                 }
@@ -919,7 +949,7 @@ impl<'a> Builder<'a> {
             }
         }
 
-        update_list_place(slot, &keys);
+        update_list_place(slot);
 
         let mut out = serde_json::Map::new();
         out.insert("h".into(), json!(total_height));
@@ -927,12 +957,16 @@ impl<'a> Builder<'a> {
         out.insert("rows".into(), Value::Array(row_vals));
         if let Some(st) = scroll_cmd {
             out.insert("st".into(), json!(st));
+            if reveal.is_none() {
+                out.insert("from".into(), json!(old_top));
+            }
         }
         (Value::Object(out), row_metas)
     }
 }
 
-fn update_list_place(slot: &mut ListSlot, keys: &[String]) {
+fn update_list_place(slot: &mut ListSlot) {
+    let keys = &slot.keys;
     let count = keys.len();
     let mut marks = Vec::new();
     if count > 0 {
@@ -955,7 +989,52 @@ fn update_list_place(slot: &mut ListSlot, keys: &[String]) {
             revealed: slot.revealed,
         });
     }
-    let _ = find_place; // keep helper imported for future anchor jumps
+}
+
+fn list_meta(node: &mut NodeMeta, id: u64) -> Option<&mut NodeMeta> {
+    if node.id == id {
+        return Some(node);
+    }
+    for child in &mut node.children {
+        if let Some(found) = list_meta(child, id) {
+            return Some(found);
+        }
+    }
+    for (_, _, _, row) in &mut node.list_rows {
+        if let Some(found) = list_meta(row, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_ids(node: &NodeMeta, ids: &mut HashSet<u64>) {
+    ids.insert(node.id);
+    for child in &node.children {
+        collect_ids(child, ids);
+    }
+    for (_, _, _, row) in &node.list_rows {
+        collect_ids(row, ids);
+    }
+}
+
+fn forget_rows(reg: &mut Registry, rows: HashMap<String, NodeMeta>) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut ids = HashSet::new();
+    for old in rows.values() {
+        collect_ids(old, &mut ids);
+    }
+    for id in &ids {
+        reg.acts.remove(id);
+        reg.fields.remove(id);
+        reg.switches.remove(id);
+        reg.riches.remove(id);
+        reg.lists.remove(id);
+        reg.scroll_reveals.remove(id);
+    }
+    reg.stable_ids.retain(|_, id| !ids.contains(id));
 }
 
 // ---- Incoming WebView2 Event Dispatch ----
@@ -1375,61 +1454,82 @@ fn dispatch_tree_event(cell: &Rc<RefCell<TreeInner>>, ev: &str, msg: &Value) {
                 let Some(mut slot) = inner.reg.lists.remove(&node_id) else {
                     return;
                 };
-                if let Some(measured) = msg["heights"].as_object() {
-                    for (k, v) in measured {
-                        if let Some(h) = v.as_f64().filter(|h| *h >= 1.0) {
-                            slot.heights.insert(k.clone(), h);
+                let resized = (slot.viewport_h - viewport_h).abs() > 0.5;
+                let old_limit = (slot.offsets.end() + slot.list.margin - slot.viewport_h).max(0.0);
+                let moved = msg["moved"] != false && (slot.scroll_top - scroll_top).abs() > 0.1;
+                if moved {
+                    slot.follows =
+                        follows_after_move(slot.follows, slot.scroll_top, scroll_top, old_limit);
+                    slot.revealed = slot.list.reveal.map(|it| it.0);
+                    slot.scroll_top = scroll_top;
+                }
+                slot.viewport_h = viewport_h;
+                update_list_place(&mut slot);
+                let mut measured = Vec::new();
+                if let Some(reported) = msg["heights"].as_object() {
+                    // The index is a hint. Reject measurements for recycled or shifted rows.
+                    for (key, pair) in reported {
+                        let (Some(at), Some(h)) =
+                            (pair[0].as_u64().map(|v| v as usize), pair[1].as_f64())
+                        else {
+                            continue;
+                        };
+                        if h >= 1.0 && h.is_finite() && slot.keys.get(at) == Some(key) {
+                            slot.heights.insert(key.clone(), h);
+                            measured.push((at, h));
                         }
                     }
                 }
-                slot.scroll_top = scroll_top;
-                slot.viewport_h = viewport_h;
-                let max_scroll = (slot.offsets.end() + slot.list.margin - viewport_h).max(0.0);
-                slot.follows = slot.scroll_top + NEAR >= max_scroll;
-
-                let scrolled = Scrolled {
-                    nears_start: slot.scroll_top <= viewport_h * AHEAD,
-                    nears_end: (max_scroll - slot.scroll_top) <= viewport_h * AHEAD,
-                    at_end: slot.follows,
-                };
-                let notify_scrolled = if slot.told != Some(scrolled) {
-                    slot.told = Some(scrolled);
-                    slot.list.scrolled.clone()
-                } else {
-                    None
-                };
-                let notify_moves = slot.list.moves.clone();
-
-                let prev_fields = std::mem::take(&mut inner.reg.fields);
-                let prev_lists = std::mem::take(&mut inner.reg.lists);
-                let (list_json, _rows, restored_fields, restored_lists) = {
+                measured.sort_unstable_by_key(|it| it.0);
+                let changed = slot.offsets.measure(&measured);
+                let total = slot.offsets.end() + slot.list.margin;
+                if resized
+                    || changed
+                    || !buffered(slot.scroll_top, viewport_h, slot.band.0, slot.band.1, total)
+                {
+                    let mut old: HashMap<_, _> = inner
+                        .root
+                        .as_mut()
+                        .and_then(|r| list_meta(r, node_id))
+                        .map(|n| std::mem::take(&mut n.list_rows))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(_, key, _, row)| (key, row))
+                        .collect();
                     let mut build = Builder {
                         tree_id,
                         window: window.clone(),
                         reg: &mut inner.reg,
-                        prev_fields,
-                        prev_lists,
+                        prev_fields: HashMap::new(),
+                        prev_lists: HashMap::new(),
                         used_lists: HashMap::new(),
                     };
-                    let (lj, r) = build.materialize_list(node_id, &mut slot);
-                    (lj, r, build.prev_fields, build.prev_lists)
+                    let (list_json, rows) = build.materialize_list(node_id, &mut slot, &mut old);
+                    let nested = build.used_lists;
+                    forget_rows(&mut inner.reg, old);
+                    inner.reg.lists.extend(nested);
+                    if let Some(meta) = inner.root.as_mut().and_then(|n| list_meta(n, node_id)) {
+                        meta.list_rows = rows;
+                    }
+                    if let Some(win) = &window {
+                        win.post(
+                            &json!({"op":"listPatch","tree":tree_id,"id":node_id,"ls":list_json}),
+                        );
+                    }
+                }
+                let limit = (total - viewport_h).max(0.0);
+                let scrolled = Scrolled {
+                    nears_start: slot.scroll_top <= viewport_h * AHEAD,
+                    nears_end: limit - slot.scroll_top <= viewport_h * AHEAD,
+                    at_end: limit - slot.scroll_top <= NEAR && (!slot.list.follow || slot.follows),
                 };
-                // Put back untouched fields & lists.
-                for (k, v) in restored_fields {
-                    inner.reg.fields.entry(k).or_insert(v);
-                }
-                for (k, v) in restored_lists {
-                    inner.reg.lists.entry(k).or_insert(v);
-                }
+                let notify_scrolled = if slot.told.replace(scrolled) != Some(scrolled) {
+                    slot.list.scrolled.clone()
+                } else {
+                    None
+                };
+                let notify_moves = if moved { slot.list.moves.clone() } else { None };
                 inner.reg.lists.insert(node_id, slot);
-                if let Some(win) = &window {
-                    win.post(&json!({
-                        "op": "listPatch",
-                        "tree": tree_id,
-                        "id": node_id,
-                        "ls": list_json,
-                    }));
-                }
                 (notify_scrolled, notify_moves, scrolled)
             };
             if let Some(cb) = scrolled_cb {
@@ -1879,6 +1979,9 @@ fn look_json(look: &Look) -> Option<Value> {
     }
     if (look.opacity - 1.0).abs() > 0.001 {
         m.insert("op".into(), json!(look.opacity));
+    }
+    if look.fade_in {
+        m.insert("fade".into(), json!(true));
     }
     if look.shadow {
         m.insert("sh".into(), json!(true));

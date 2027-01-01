@@ -13,6 +13,7 @@ pub(super) mod journal;
 pub(in crate::desk) mod models;
 pub(super) mod overview;
 pub(super) mod page;
+pub(super) mod pictures;
 pub(super) mod quotes;
 pub(super) mod rail;
 pub(super) mod reply;
@@ -136,6 +137,8 @@ pub struct Chat {
     pause_reason: Option<String>,
     /// Approvals and questions nobody has answered.
     waiting: Vec<String>,
+    /// Which request the user chose when more than one is actionable.
+    selected_ask: Option<String>,
     queue: Vec<Queued>,
     commands: Vec<Value>,
     context: Value,
@@ -252,6 +255,7 @@ impl Chat {
             paused: false,
             pause_reason: None,
             waiting: Vec::new(),
+            selected_ask: None,
             queue: Vec::new(),
             commands: Vec::new(),
             context: Value::Null,
@@ -420,16 +424,29 @@ impl Desk {
             .collect()
     }
 
-    /// Follows the chats that came into sight, and lets go of what the others hold.
+    /// A pending question belongs to the island as well as the chat. Keep one
+    /// subscription for both, without starting a background agent just to read it.
     pub(super) fn follow_chats(&mut self) {
-        let shown = self.chats_in_sight();
+        let mut shown = self.chats_in_sight();
+        let foreground = shown.len();
+        if !self.stage.island_hidden {
+            for (pane, agent) in &self.agents {
+                if agent.work == agents::Work::Waiting
+                    && *pane == chat_pane(&agent.handle)
+                    && !shown.iter().any(|(id, _)| id == &agent.handle)
+                {
+                    shown.push((agent.handle.clone(), agent.kind.clone()));
+                }
+            }
+        }
         for chat in self.chats.values_mut() {
             chat.holds = chat.holds.saturating_sub(1);
         }
         for reader in self.readers.values_mut() {
             reader.holds = reader.holds.saturating_sub(1);
         }
-        for (id, agent) in &shown {
+        for (index, (id, agent)) in shown.iter().enumerate() {
+            let visible = index < foreground;
             let draft = self.drafts.get(id);
             let chat = self.chats.entry(id.clone()).or_insert_with(|| {
                 let mut chat = Chat::new(id, agent);
@@ -442,10 +459,18 @@ impl Desk {
                 }
                 chat
             });
-            if chat.creating || chat.stream.is_some() {
+            if chat.creating {
                 continue;
             }
-            chat.writing.focused = true;
+            if chat.stream.is_some() {
+                if visible && !chat.options.is_object() && !chat.writing.focused {
+                    chat.writing.focused = true;
+                    self.load_chat_options(id);
+                    self.load_chat_outline(id);
+                }
+                continue;
+            }
+            chat.writing.focused = visible;
             let own = id.clone();
             let cursor = chat.book.borrow().journal.cursor.clone();
             chat.at_end |= !chat.known;
@@ -459,6 +484,9 @@ impl Desk {
                 if !chat.known {
                     self.later(SOON, |_| {});
                 }
+            }
+            if !visible {
+                continue;
             }
             // The agent gets ready while the user reads.
             let hold = json!({ "sessionId": id, "envelope": { "sessionId": id } });
@@ -489,6 +517,7 @@ impl Desk {
         }
         let works = shown
             .iter()
+            .take(foreground)
             .any(|it| self.chats.get(&it.0).is_some_and(Chat::counts_time));
         if works && !std::mem::replace(&mut self.ticking, true) {
             // How long it works is counted in seconds.
@@ -513,13 +542,8 @@ impl Desk {
         let reads = chat.turn_being_read(&piece["batch"]);
         let missed = {
             let mut book = chat.book.borrow_mut();
-            let missed = if whole {
-                book.journal.open(page);
-                chat.known = true;
-                false
-            } else {
-                !book.journal.take(&piece["batch"])
-            };
+            let missed = !book.receive(if whole { page } else { &piece["batch"] }, whole);
+            chat.known |= whole;
             // What somebody reads is not folded away under their eyes when the agent is done.
             if let Some(turn) = reads.filter(|it| !book.journal.is_running(it)) {
                 book.open.insert(turn);
@@ -541,6 +565,14 @@ impl Desk {
         if let Some(waiting) = source["actionablePromptIds"].as_array() {
             let ids = waiting.iter().filter_map(Value::as_str);
             chat.waiting = ids.map(Into::into).collect();
+            if let Some(ask) = &chat.selected_ask {
+                if let Some(at) = chat.waiting.iter().position(|id| id == ask) {
+                    chat.waiting.rotate_left(at);
+                } else {
+                    chat.selected_ask = None;
+                }
+            }
+            chat.replies.retain(|key, _| chat.waiting.contains(key));
         }
         let sent = if whole {
             &page["submissions"]
@@ -622,9 +654,20 @@ impl Desk {
                 self.client.tell("runtime:unsubscribe", request);
             }
         }
+        let items = piece["batch"]["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let turn_changed = whole || items.iter().any(|i| i["body"]["kind"] == "turn");
+        let posted = items.iter().any(|i| i["body"]["role"] == "user");
+        let wrote = items.iter().any(|i| i["body"]["role"] == "assistant");
         if let Some(chat) = self.chats.get_mut(id) {
             let book = chat.book.borrow();
-            chat.rail.sync_from_items(&book.journal.items);
+            if turn_changed || posted {
+                chat.rail.sync_from_items(&book.journal.items);
+            } else if wrote {
+                chat.rail.refresh_latest(&book.journal.items);
+            }
         }
         if let Some((txt, pics)) = displaced_edit {
             self.insert_in_chat(id, &txt);
@@ -637,9 +680,22 @@ impl Desk {
                 .to_owned();
             self.tell(msg, None);
         }
-        self.ensure_chat_diagrams(id);
-        self.record_chat_changelog(id);
-        self.look_again(id);
+        if whole
+            || (wrote
+                && items.iter().any(|i| {
+                    i["body"]["blocks"][0]["text"].as_str().is_some_and(|text| {
+                        text.contains("$$") || text.contains("```") || text.contains("~~~")
+                    })
+                }))
+        {
+            self.ensure_chat_diagrams(id);
+        }
+        if turn_changed {
+            self.record_chat_changelog(id);
+        }
+        if whole || !items.is_empty() {
+            self.look_again(id);
+        }
     }
 
     /// Lets go of a chat whose tab was closed. What was not sent yet waits for it to be reopened.
@@ -801,9 +857,17 @@ impl Desk {
         let Some(chat) = self.chats.get_mut(id) else {
             return;
         };
+        let change = chat.at_end != to.at_end;
         (chat.at_end, chat.nears_start) = (to.at_end, to.nears_start);
         if to.nears_start {
             self.reach_back(id, PAGE);
+        }
+        // The list has already moved. Rebuilding the whole window in its bounds
+        // notification stalls the first wheel event. Only the return-to-end
+        // button needs a refresh, after the current event is delivered.
+        self.unchanged = true;
+        if change {
+            self.later(Duration::from_millis(16), |_| {});
         }
     }
 
@@ -2182,42 +2246,60 @@ impl Desk {
         self.chat_home(chat).map(|it| it.folder).unwrap_or_default()
     }
 
-    /// Collects all local image files shown in a chat (user attachments + local markdown images).
+    /// The lightbox walks the same loaded pictures as the conversation, in reading order.
     fn chat_pictures(&self, chat: &str) -> Vec<String> {
-        let book = if let Some(key) = chat.strip_prefix(READER) {
-            self.readers.get(key).map(|it| Rc::clone(&it.book))
+        let (book, host) = if let Some(key) = chat.strip_prefix(READER) {
+            (
+                self.readers.get(key).map(|it| Rc::clone(&it.book)),
+                self.here().and_then(|h| h.host),
+            )
         } else {
-            self.chats.get(chat).map(|it| Rc::clone(&it.book))
+            (
+                self.chats.get(chat).map(|it| Rc::clone(&it.book)),
+                self.chat_home(chat).and_then(|h| h.host),
+            )
         };
         let Some(book) = book else {
             return Vec::new();
         };
         let root = self.chat_folder(chat);
         let mut all = Vec::new();
-        let mut push = |p: String| {
-            if !p.is_empty() && !all.contains(&p) {
-                all.push(p);
+        let mut seen = HashSet::new();
+        let mut push = |raw: &str, attachment: bool| {
+            let host = host.clone().filter(|_| !attachment);
+            if let Some(file) = pictures::address(&root, raw, host.is_some())
+                .and_then(|file| self.chat_images.local(file, host))
+            {
+                if seen.insert(pictures::identity(&file)) {
+                    all.push(file);
+                }
             }
         };
-        let book = book.borrow();
-        for item in &book.journal.items {
-            if let journal::Body::Said { text, images, .. } = &item.body {
-                for path in images {
-                    push(path.clone());
-                }
-                for block in gugugaga_kit::prose::pieces(gugugaga_kit::markdown::parse(text)) {
-                    if let gugugaga_kit::markdown::Block::Picture { address, .. } = block {
-                        if !address.contains("://") || address.starts_with("file://") {
-                            let p = linked(&address);
-                            let full = if p.starts_with('/') {
-                                p
-                            } else {
-                                format!("{root}/{p}")
-                            };
-                            push(full);
+        let mut book = book.borrow_mut();
+        let counts = book.parts();
+        let rows = rows::rows(&book.journal.items, &book.open, true, |at| counts[at]);
+        for row in rows {
+            match row {
+                rows::Row::User(at) => {
+                    if let journal::Body::Said { images, .. } = &book.journal.items[at].body {
+                        for path in images {
+                            push(path, true);
                         }
                     }
                 }
+                rows::Row::Answer { item, part, .. } => {
+                    if let Some(block) = book.blocks(item).get(part) {
+                        pictures::each_address(block, &mut |address| push(address, false));
+                    }
+                }
+                rows::Row::Pictures {
+                    viewed, delivered, ..
+                } => {
+                    for path in viewed.iter().chain(&delivered) {
+                        push(path, false);
+                    }
+                }
+                _ => {}
             }
         }
         all
@@ -2227,7 +2309,12 @@ impl Desk {
         let all = self.chat_pictures(chat);
         let live =
             (!chat.starts_with(READER) && self.chats.contains_key(chat)).then(|| chat.to_owned());
-        self.view_picture(path, all, live);
+        let key = pictures::identity(path);
+        let original = all
+            .iter()
+            .find(|file| pictures::identity(file) == key)
+            .cloned();
+        self.view_picture(original.as_deref().unwrap_or(path), all, live);
     }
 
     /// Goes where a link in an answer leads: to a page, a terminal, or to a file of the workspace.
@@ -2253,17 +2340,13 @@ impl Desk {
             let path = linked(link);
             if !path.is_empty() {
                 let root = self.chat_folder(chat);
-                let full = if path.starts_with('/') {
-                    path
-                } else {
-                    format!("{root}/{path}")
-                };
-                if crate::desk::viewer::is_picture(&full)
-                    && gesture == super::links::LinkGesture::Plain
-                {
-                    return self.view_chat_picture(chat, &full);
-                }
                 let host = self.chat_home(chat).and_then(|h| h.host);
+                let full = pictures::address(&root, link, host.is_some()).unwrap_or(path);
+                if pictures::is_image(&full) && gesture == super::links::LinkGesture::Plain {
+                    if let Some(local) = self.chat_images.local(full.clone(), host.clone()) {
+                        return self.view_chat_picture(chat, &local);
+                    }
+                }
                 let resolved = self.resolve_file_link(full, linked_spot(link), host);
                 self.click_resolved_link(resolved, gesture, super::links::LinkSource::Chat, None);
                 return;
@@ -2501,8 +2584,18 @@ impl Desk {
     pub(super) fn chat_surface(&self, chat: &Chat, (across, high): (f64, f64)) -> Element {
         let theme = &self.theme;
         let look = page::ChatLook::from_settings(&self.settings, theme);
-        let max_w = look.max_width.min((across - 40.0).max(200.0));
-        let width = max_w.max(200.0);
+        let width = look.column_width(across);
+        let fresh = chat.known && chat.missing.is_none() && chat.is_empty() && !chat.working;
+        let centered = fresh
+            && high >= 360.0
+            && !chat.code_block.open
+            && !chat.schedule.open
+            && chat.composer_height.is_none()
+            && chat.writing.pictures.is_empty()
+            && chat.writing.pasted_texts.is_empty()
+            && chat.writing.text.lines().count() < 5
+            && chat.queue.is_empty()
+            && chat.waiting.is_empty();
         let helpers = self.helpers_of(chat);
         let content = match &chat.missing {
             Some(reason) => self.chat_message(
@@ -2518,21 +2611,13 @@ impl Desk {
                     .align(Align::Center)
                     .justify(Align::Center)
             }
-            None if chat.is_empty() && !chat.working => {
-                if self.is_global_chat(&chat.id) {
-                    self.global_chat_beginning(chat)
-                } else {
-                    self.chat_beginning(chat)
-                }
-            }
+            None if fresh => self.chat_beginning(chat, width, high, centered),
             None => self.transcript(chat, &helpers, width),
         };
         let own = chat.id.clone();
-        let content = content
-            .grow()
-            .on_drop(hears(move |desk: &mut Self, files: Vec<String>| {
-                desk.attach(&own, &files)
-            }));
+        let content = content.on_drop(hears(move |desk: &mut Self, files: Vec<String>| {
+            desk.attach(&own, &files)
+        }));
         let mut dock = Vec::new();
         dock.extend(self.tasks_card(chat));
         dock.extend(self.helpers_line(chat, &helpers));
@@ -2543,22 +2628,49 @@ impl Desk {
         }
         {
             let book = chat.book.borrow();
-            let asks = chat.waiting.iter().filter_map(|it| book.journal.get(it));
-            dock.extend(asks.map(|it| self.ask_card(chat, it)));
+            if let Some(item) = chat.waiting.iter().find_map(|it| book.journal.get(it)) {
+                dock.push(self.ask_card(chat, item, high));
+            }
         }
         dock.extend(self.holdup(chat));
         dock.extend(self.goal_card(chat));
         dock.extend(self.worktree_making_card(chat));
         if chat.missing.is_none() {
-            dock.push(self.composer(chat));
+            dock.push(self.composer(chat, width, high));
         }
-        let dock = column(dock).gap(8.0);
-        let dock = row_of(dock, width + 16.0).pad(4.0, 0.0, 16.0, 0.0);
-        // Whoever has the pointer on the text field wants to read further up as well.
-        let mut layers = column([content, dock]).shares_wheel();
-        if !self.is_global_chat(&chat.id) {
-            layers = layers.with(self.chat_corner_controls(chat));
+        let dock = column(dock).gap(if high < 500.0 { 4.0 } else { 8.0 });
+        let dock = row_of(dock, width + if across < 460.0 { 8.0 } else { 16.0 }).pad(
+            4.0,
+            0.0,
+            if high < 480.0 { 6.0 } else { 14.0 },
+            0.0,
+        );
+        // In a fresh chat the starting points and the field form one group. Once
+        // messages arrive the field stays pinned below the scrollable conversation.
+        let top = (!self.is_global_chat(&chat.id)).then(|| self.chat_corner_controls(chat));
+        let mut layers = if centered {
+            column(top.into_iter().chain([
+                space().share(0.85),
+                content,
+                dock,
+                row([self.chat_starters(chat, width)]).justify(Align::Center),
+                space().share(1.15),
+            ]))
+        } else {
+            let max_dock = (high - if top.is_some() { 42.0 } else { 10.0 }).max(70.0);
+            let dock = if high < 410.0
+                || !chat.waiting.is_empty()
+                || chat.code_block.open
+                || chat.schedule.open
+                || chat.writing.pictures.len() > 3
+            {
+                scroll([dock]).up_to(max_dock)
+            } else {
+                dock
+            };
+            column(top.into_iter().chain([content.grow(), dock]))
         }
+        .shares_wheel();
         if let Some(rail) = self.message_rail(chat, (across, high)) {
             layers = layers.with(rail);
         }
@@ -2568,7 +2680,7 @@ impl Desk {
         if let Some(sheet) = self.helper_sheet(chat, &helpers, (across, high)) {
             layers = layers.with(sheet);
         }
-        if let Some(ov) = self.chat_overview_popover(chat) {
+        if let Some(ov) = self.chat_overview_popover(chat, across, high) {
             layers = layers.with(ov);
         }
         layers
@@ -2621,7 +2733,11 @@ impl Desk {
                     items
                 })),
         );
-        row(btns).gap(4.0).place(Some(8.0), Some(10.0), None, None)
+        row(btns)
+            .gap(4.0)
+            .justify(Align::End)
+            .pad_x(10.0)
+            .height(32.0)
     }
 
     pub(super) fn chat_settings_menu(&self) -> Vec<gugugaga_kit::menu::Item> {
@@ -2747,12 +2863,11 @@ impl Desk {
         &self,
         chat: &Chat,
         helpers: &Rc<Vec<Helper>>,
-        rows: Vec<rows::Row>,
+        rows: Rc<Vec<rows::Row>>,
         width: f64,
-    ) -> (Vec<String>, Page) {
-        let (keys, latest_plan, latest_turn_id) = {
+    ) -> Page {
+        let (latest_plan, latest_turn_id) = {
             let book = chat.book.borrow();
-            let keys = rows.iter().map(|it| it.key(&book.journal.items)).collect();
             let latest_plan = book
                 .journal
                 .items
@@ -2767,7 +2882,7 @@ impl Desk {
                 .rev()
                 .find(|it| matches!(it.body, journal::Body::Turn(ref t) if !t.running))
                 .map(|it| it.id.clone());
-            (keys, latest_plan, latest_turn_id)
+            (latest_plan, latest_turn_id)
         };
         let needle = self
             .find
@@ -2781,7 +2896,7 @@ impl Desk {
                 .or_insert_with(|| g.display_title(self.chinese));
         }
         let diagrams = Rc::new(self.chat_diagram_entries(chat));
-        let page = Page {
+        Page {
             icons: Rc::clone(&self.icons),
             theme: self.theme.clone(),
             chinese: self.chinese,
@@ -2789,6 +2904,8 @@ impl Desk {
             agent: chat.agent.clone(),
             root: self.chat_folder(&chat.id),
             remote: self.chat_home(&chat.id).is_some_and(|h| h.host.is_some()),
+            pictures: self.chat_images.clone(),
+            picture_host: self.chat_home(&chat.id).and_then(|h| h.host),
             gh_source: self.current_gh_source(),
             is_live: true,
             is_global: self.is_global_chat(&chat.id),
@@ -2818,21 +2935,15 @@ impl Desk {
             needle,
             active_occ: chat.active_occ,
             offer: self.quoting(quotes::plainly),
-        };
-        (keys, page)
+        }
     }
 
     fn transcript(&self, chat: &Chat, helpers: &Rc<Vec<Helper>>, width: f64) -> Element {
-        let rows = {
-            let mut book = chat.book.borrow_mut();
-            let counts = book.parts();
-            let mut rows = rows::rows(&book.journal.items, &book.open, true, |at| counts[at]);
-            if !chat.waiting.is_empty() {
-                // It waits for the user, and does nothing meanwhile.
-                rows.retain(|it| *it != rows::Row::Busy);
-            }
-            rows
-        };
+        let blocking = chat.waiting.iter().any(|id| {
+            let book=chat.book.borrow();
+            matches!(book.journal.get(id).map(|it|&it.body),Some(journal::Body::Ask(body)) if body["delivery"]!="async")
+        });
+        let (rows, keys) = chat.book.borrow_mut().prepared(true, blocking);
         let count = rows.len();
         let found = chat.at.and_then(|at| chat.found.get(at));
         let marked = found.and_then(|(id, part, _)| {
@@ -2849,11 +2960,13 @@ impl Desk {
         });
         let doing = chat.activity["text"].as_str().map(str::trim);
         let doing = doing.filter(|it| !it.is_empty() && self.holdup(chat).is_none());
-        let (keys, mut page) = self.page_of(chat, helpers, rows, width);
+        let mut page = self.page_of(chat, helpers, rows, width);
         (page.doing, page.marked) = (doing.map(ToOwned::to_owned), marked);
         let own = chat.id.clone();
+        let reuse = Rc::clone(&page.rows);
         let list = list(List {
             margin: 18.0,
+            reuse: Some(Rc::new(move |at| reuse.get(at)?.reuse())),
             follow: chat.holds == 0,
             place: Some(Rc::clone(&chat.place)),
             reveal: Some((chat.steps, marked.unwrap_or(END))),
@@ -2861,12 +2974,7 @@ impl Desk {
             scrolled: Some(hears(move |desk: &mut Self, to| {
                 desk.chat_scrolled(&own, to);
             })),
-            ..List::new(
-                count,
-                RowHeight::About(46.0),
-                move |at| keys[at].clone(),
-                move |at| page.row(at),
-            )
+            ..List::with_keys(count, RowHeight::About(46.0), keys, move |at| page.row(at))
         })
         .name("conversation");
         let mut layers = column([list]);
@@ -2913,67 +3021,60 @@ impl Desk {
         .justify(Align::Center)
     }
 
-    fn chat_beginning(&self, chat: &Chat) -> Element {
+    fn chat_beginning(&self, chat: &Chat, width: f64, high: f64, centered: bool) -> Element {
         let theme = &self.theme;
-        let name = agents::name(&chat.agent);
-        let title = if self.chinese {
-            format!("和 {name} 聊聊")
+        let small = high < 480.0 || width < 460.0;
+        let greeting = super::stage::time_greeting(now(), self.chinese);
+        let title = if self.is_global_chat(&chat.id) {
+            greeting.to_owned()
         } else {
-            format!("Chat with {name}")
+            let name = agents::name(&chat.agent);
+            if self.chinese {
+                format!("和 {name} 聊聊")
+            } else {
+                format!("Chat with {name}")
+            }
         };
-        let model_name = {
-            let cur = chat.options["current"]["model"]
-                .as_str()
-                .unwrap_or_default();
-            let models = chat.options["models"]
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .map(Vec::as_slice)
-                .unwrap_or_else(|| self.known_models(&chat.agent));
-            let known = models
-                .iter()
-                .find(|m| m["id"] == cur || m["resolvedModel"] == cur || m["alias"] == cur)
-                .or_else(|| models.iter().find(|m| m["isDefault"] == true));
-            known
-                .and_then(|m| m["label"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    if cur.is_empty() {
-                        name.clone()
-                    } else {
-                        cur.to_owned()
-                    }
-                })
-        };
-        let place = self
-            .current_space()
-            .map(|it| it.name.clone())
-            .unwrap_or_default();
-        let mut sub_parts: Vec<String> = Vec::new();
-        if !model_name.is_empty() && model_name != name {
-            sub_parts.push(model_name);
-        }
-        if !place.is_empty() {
-            sub_parts.push(place);
-        }
+        let size = if small { 17.0 } else { 21.0 };
+        let heading = row([
+            agents::sign(theme, &chat.agent, if small { 22.0 } else { 28.0 }),
+            words(title, size, theme.foreground)
+                .semibold()
+                .lines(2)
+                .shrink(),
+        ])
+        .gap(10.0)
+        .justify(Align::Center)
+        .max_width(width);
+        let mut parts = vec![heading];
         if chat.draft_worktree {
-            sub_parts.push(
-                self.say(
-                    "首条消息将在新 Worktree 中隔离执行",
-                    "First message runs in an isolated Worktree",
+            parts.push(
+                words(
+                    self.say(
+                        "首条消息会在新的 Worktree 中执行",
+                        "Your first message will run in a new worktree",
+                    ),
+                    12.5,
+                    theme.muted_foreground,
                 )
-                .to_owned(),
+                .lines(2)
+                .max_width(width),
             );
         }
-        column([
-            agents::sign(theme, &chat.agent, 30.0),
-            words(title, 17.0, theme.foreground).semibold(),
-            words(sub_parts.join("  ·  "), 12.5, theme.muted_foreground),
-        ])
-        .gap(8.0)
-        .align(Align::Center)
-        .justify(Align::Center)
+        if !centered {
+            parts.push(self.chat_starters(chat, width));
+        }
+        let welcome = column(parts)
+            .fade_in()
+            .gap(14.0)
+            .align(Align::Center)
+            .justify(Align::Center)
+            .pad_y(if small { 10.0 } else { 18.0 });
+        if centered {
+            welcome
+        } else {
+            scroll([welcome]).shares_wheel()
+        }
     }
 
     /// Why nothing seems to happen, right above where one writes.

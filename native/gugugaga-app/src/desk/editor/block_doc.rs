@@ -656,7 +656,7 @@ impl Desk {
             .width(width)
             .pad(16.0, 0.0, 32.0, 0.0)])
         .justify(Align::Center)])
-        .name("block rich document")
+        .name("reading")
     }
 
     fn slash_insert_bar(&self, path: &str, after: Option<usize>) -> Element {

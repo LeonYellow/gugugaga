@@ -64,6 +64,14 @@ impl Thumb {
 
     /// Reads a picture so that neither side is longer than `longest` points on a sharp screen.
     pub fn open(path: &str, longest: f64) -> Option<Rc<Self>> {
+        // ImageIO can open raster files directly. Vector drawings need the same
+        // rasterization as their inline preview before the viewer can show them.
+        if path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("svg"))
+        {
+            return Self::read_svg(&std::fs::read(path).ok()?, longest);
+        }
         let url = NSURL::fileURLWithPath(&NSString::from_str(path));
         let url: &CFURL = url.as_ref();
         // SAFETY: the address is a file's, and no options are given.
@@ -264,5 +272,11 @@ mod tests {
         let thumb = Thumb::read_svg(svg, 120.0).expect("svg thumb");
         assert!(thumb.width > 0.0 && thumb.height > 0.0);
         assert!((thumb.width / thumb.height - 2.0).abs() < 0.05);
+        let path = std::env::temp_dir().join(format!("gugugaga-view-{}.SVG", std::process::id()));
+        std::fs::write(&path, svg).unwrap();
+        let opened = Thumb::open(path.to_str().unwrap(), 120.0);
+        std::fs::remove_file(path).unwrap();
+        let image = opened.expect("the same file also opens in the viewer");
+        assert_eq!((image.width, image.height), (thumb.width, thumb.height));
     }
 }

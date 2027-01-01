@@ -169,11 +169,7 @@ impl Desk {
             .split
             .clone()
             .unwrap_or_else(|| Split::One(room.groups[0].0.clone()));
-        let sidebar = if self.sidebar_hidden {
-            0.0
-        } else {
-            self.sidebar_width + 1.0
-        };
+        let sidebar = self.sidebar_span();
         let width = self.size.width - sidebar - self.side_width();
         let area = (
             width,
@@ -347,7 +343,13 @@ impl Desk {
         let ratio = moving
             .map_or(ratio, |it| it.ratio)
             .clamp(LEAST, 1.0 - LEAST);
-        let room = if across { width } else { height } - SEAM;
+        let room = ((if across { width } else { height }) - SEAM).max(1.0);
+        let minimum = if key != "groups" {
+            LEAST
+        } else {
+            ((if across { 344.0 } else { 270.0 }) / room).clamp(LEAST, 0.5)
+        };
+        let ratio = ratio.clamp(minimum, 1.0 - minimum);
         let (near, far) = (room * ratio, room * (1.0 - ratio));
         let sizes = if across {
             ((near, height), (far, height))
@@ -377,7 +379,7 @@ impl Desk {
         let drag = hears(move |desk: &mut Self, drag: Drag| {
             let by = if across { drag.x } else { drag.y };
             let began = desk.moving_from.get_or_insert(ratio);
-            let ratio = (*began + by / room).clamp(LEAST, 1.0 - LEAST);
+            let ratio = (*began + by / room).clamp(minimum, 1.0 - minimum);
             desk.moving = Some(Moving {
                 key: dragged.clone(),
                 ratio,

@@ -15,7 +15,7 @@ use super::journal::{message, Journal};
 use crate::host::lock;
 
 /// Text that streams in is shown at most this often.
-const BEAT: Duration = Duration::from_millis(50);
+const BEAT: Duration = Duration::from_millis(32);
 /// An agent started ahead of a message that never came is ended after this.
 const UNUSED: Duration = Duration::from_secs(10 * 60);
 /// A journal nobody looked into for so long is put away.
@@ -210,6 +210,46 @@ fn pending() -> Value {
     json!({ "state": "pending", "selectedOptionId": null, "resolvedBy": null, "resolvedAt": null })
 }
 
+/// Malformed submissions must leave the prompt available. Only an empty list
+/// explicitly skips the set of questions.
+fn valid_reply(questions: &[Value], answers: &[Value]) -> bool {
+    let mut seen = HashSet::new();
+    answers.iter().all(|answer| {
+        let Some(id) = answer["questionId"].as_str() else {
+            return false;
+        };
+        let Some(q) = questions.iter().find(|q| q["id"] == id) else {
+            return false;
+        };
+        if !seen.insert(id) {
+            return false;
+        }
+        let options = answer["optionIds"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let other = answer["other"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+        if options.is_empty() && !other {
+            return false;
+        }
+        if q["multiSelect"] != true && options.len() + usize::from(other) > 1 {
+            return false;
+        }
+        let mut chosen = HashSet::new();
+        options.iter().all(|option| {
+            option.as_str().is_some_and(|id| {
+                !id.trim().is_empty()
+                    && chosen.insert(id)
+                    && q["options"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|o| o["id"] == id))
+            })
+        })
+    })
+}
+
 impl Inner {
     fn working(&self) -> bool {
         self.turn.is_some() || !self.outbox.is_empty()
@@ -223,7 +263,12 @@ impl Inner {
     /// The agent, when it had nothing to do for so long that it can go. `limit` is for one that was
     /// given something.
     fn idle(&self, limit: Option<Duration>) -> Option<Arc<dyn Driver>> {
-        let driver = self.driver.as_ref().filter(|_| self.quiet())?;
+        let driver = self.driver.as_ref().filter(|_| {
+            !self.starting
+                && !self.working()
+                && self.queue.is_empty()
+                && self.asks.iter().all(|(id, _)| self.is_async(id))
+        })?;
         let limit = if self.used {
             limit.filter(|_| driver.resumes())?
         } else {
@@ -285,7 +330,7 @@ impl Inner {
     }
 
     /// Ends what still looks as if it went on. What a helper does goes on after the turn it began in.
-    fn settle(&mut self, ending: &str) {
+    fn settle(&mut self, ending: &str, keep_async: bool) {
         let at_work = self.helpers_at_work();
         let open: Vec<(String, Value)> = self
             .journal
@@ -293,7 +338,9 @@ impl Inner {
             .iter()
             .filter(|item| {
                 let body = &item.body;
-                body["state"] == "running" || body["resolution"]["state"] == "pending"
+                body["state"] == "running"
+                    || (body["resolution"]["state"] == "pending"
+                        && !(keep_async && body["delivery"] == "async"))
             })
             .filter(|item| !item.helper().is_some_and(|it| at_work.contains(it)))
             .map(|item| (item.id.clone(), item.body.clone()))
@@ -323,8 +370,46 @@ impl Inner {
             }
             self.journal.put(&id, body, None, None);
         }
-        if !self.asks.is_empty() {
-            self.asks.clear();
+        // Async questions belong to the conversation. They survive a successful turn and
+        // reopening the journal even though there is no longer an RPC waiting for an answer.
+        let pending = if keep_async {
+            self.journal
+                .items()
+                .iter()
+                .filter(|it| {
+                    it.body["delivery"] == "async" && it.body["resolution"]["state"] == "pending"
+                })
+                .map(|it| (it.id.clone(), it.id.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if pending != self.asks {
+            self.asks = pending;
+            self.touch_marker();
+        }
+    }
+
+    fn is_async(&self, id: &str) -> bool {
+        self.journal
+            .get(id)
+            .is_some_and(|it| it.body["delivery"] == "async")
+    }
+
+    fn dismiss_async(&mut self) {
+        let pending = self
+            .asks
+            .iter()
+            .filter(|(id, _)| self.is_async(id))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            self.asks.retain(|(id, _)| !pending.contains(id));
+            for id in pending {
+                self.journal.change(&id, |body| {
+                    body["resolution"] = json!({"state":"cancelled", "resolvedAt": now(), "cancelCause":"superseded"});
+                });
+            }
             self.touch_marker();
         }
     }
@@ -524,7 +609,7 @@ impl Chat {
         };
         // The app ended in the middle of something.
         inner.end_helpers();
-        inner.settle("unverifiable");
+        inner.settle("unverifiable", true);
         inner.journal.take_news();
         let last = inner.latest_turn();
         inner.outcome = match last["turn"]["outcome"].as_str() {
@@ -782,6 +867,16 @@ impl Chat {
         limit: Option<u64>,
     ) -> Value {
         let mut page = inner.journal.page(direction, cursor, limit);
+        if direction == "tail" && page["hasOlder"] == true && !inner.asks.is_empty() {
+            let oldest = page["window"]["oldest"]["sequence"].as_u64().unwrap_or(0);
+            page["olderPrompts"] = inner
+                .asks
+                .iter()
+                .filter_map(|(id, _)| inner.journal.get(id))
+                .filter(|item| item.sequence() < oldest)
+                .map(super::journal::Item::publish)
+                .collect();
+        }
         page["sessionId"] = json!(self.id);
         page["fence"] = json!(inner.fence);
         page["submissions"] = json!(inner.submissions);
@@ -1027,6 +1122,9 @@ impl Chat {
                 return Ok(json!({ "clientMessageId": id, "queued": queued }));
             }
         }
+        // An explicit message also works as a free-form reply. Do not invalidate cards
+        // for a queued message or when submitting another question through its own card.
+        inner.dismiss_async();
         let submission = self.hand_over(&mut inner, &id, body, params);
         Ok(json!({ "clientMessageId": id, "submission": submission }))
     }
@@ -1652,16 +1750,15 @@ impl Chat {
     /// Settles an approval or a question once. Returns what the driver calls it.
     fn resolve(
         &self,
+        inner: &mut Inner,
         item: &str,
         change: impl FnOnce(&mut Value),
-    ) -> Result<(String, Value, Arc<dyn Driver>), String> {
-        let mut inner = self.acting();
+    ) -> Result<(String, Value), String> {
         let at = inner
             .asks
             .iter()
             .position(|it| it.0 == item)
             .ok_or("prompt_already_resolved")?;
-        let driver = inner.driver.clone().ok_or("The agent has ended")?;
         let (_, key) = inner.asks.remove(at);
         inner.journal.change(item, |body| {
             let resolution = &mut body["resolution"];
@@ -1672,17 +1769,17 @@ impl Chat {
             change(resolution);
         });
         inner.touch_marker();
-        let marker = self.marker(&inner);
+        let marker = self.marker(inner);
         let settled = inner
             .journal
             .get(item)
             .map(super::journal::Item::publish)
             .unwrap_or_default();
-        self.publish(&mut inner, &[("currentRequests", marker)]);
+        self.publish(inner, &[("currentRequests", marker)]);
         let value = json!({
             "itemId": item, "revision": settled["revision"], "resolution": settled["body"]["resolution"],
         });
-        Ok((key, value, driver))
+        Ok((key, value))
     }
 
     pub fn decide(&self, item: &str, option: &str, words: Option<&str>) -> Answer {
@@ -1697,18 +1794,51 @@ impl Chat {
         if exits_plan {
             self.set_option("interactionMode", "default");
         }
-        let (key, value, driver) = self.resolve(item, |resolution| {
+        let mut inner = self.acting();
+        if !inner
+            .journal
+            .get(item)
+            .is_some_and(|it| it.body["kind"] == "approval")
+        {
+            return Err("prompt_already_resolved".into());
+        }
+        let driver = inner.driver.clone().ok_or("The agent has ended")?;
+        let (key, value) = self.resolve(&mut inner, item, |resolution| {
             resolution["selectedOptionId"] = json!(option);
             if let Some(words) = words {
                 resolution["feedback"] = json!(words);
             }
         })?;
+        drop(inner);
         driver.decide(&key, option, words);
         Ok(value)
     }
 
     pub fn reply(&self, item: &str, answers: &[Value]) -> Answer {
-        let (key, value, driver) = self.resolve(item, |resolution| {
+        let mut inner = self.acting();
+        let prompt = inner
+            .journal
+            .get(item)
+            .filter(|it| {
+                it.body["kind"] == "question" && it.body["resolution"]["state"] == "pending"
+            })
+            .ok_or("prompt_already_resolved")?;
+        let follow_up = if prompt.body["delivery"] == "async" {
+            let questions = prompt.body["questions"]
+                .as_array()
+                .ok_or("invalid_params")?;
+            if !valid_reply(questions, answers) {
+                return Err("invalid_params".into());
+            }
+            Some(driver::format_question_reply(questions, answers))
+        } else {
+            None
+        };
+        let driver = inner.driver.clone();
+        if follow_up.is_none() && driver.is_none() {
+            return Err("The agent has ended".into());
+        }
+        let (key, value) = self.resolve(&mut inner, item, |resolution| {
             resolution["selectedOptionId"] = answers
                 .first()
                 .map(|it| it["optionIds"][0].clone())
@@ -1716,7 +1846,16 @@ impl Chat {
             resolution["answers"] = json!(answers);
             resolution["delivered"] = json!(true);
         })?;
-        driver.reply(&key, answers);
+        if let Some(text) = follow_up {
+            // Normal handover steers an active turn or resumes the thread after completion.
+            // A skipped non-blocking prompt needs no message and must not start a new turn.
+            if !answers.is_empty() {
+                self.hand_over(&mut inner, &new_id(), &message("user", &text), &Value::Null);
+            }
+        } else if let Some(driver) = driver {
+            drop(inner);
+            driver.reply(&key, answers);
+        }
         Ok(value)
     }
 
@@ -1878,6 +2017,7 @@ impl Chat {
                 inner.last_synced.insert(old_agent, head);
             }
             self.stop_locked(&mut inner);
+            inner.dismiss_async();
 
             inner.agent = agent.to_owned();
             inner.session = inner.sessions.get(agent).cloned();
@@ -2233,7 +2373,7 @@ impl Chat {
         if inner.turn.is_some() {
             self.end_turn(inner, "cancellation", None, None);
         } else {
-            inner.settle("interrupted");
+            inner.settle("interrupted", true);
         }
     }
 
@@ -2427,6 +2567,25 @@ impl Chat {
                     return self.publish(&mut inner, &[("activity", Value::Null)]);
                 }
             }
+            Said::Pictures { id, paths, helper } => {
+                let mut blocks = Vec::new();
+                for path in paths {
+                    let path = if path.starts_with("data:image/") {
+                        match super::driver::store_picture(&self.backend.data, &path) {
+                            Some(file) => file,
+                            None => continue,
+                        }
+                    } else {
+                        path
+                    };
+                    blocks.push(json!({"type":"image-ref","path":path}));
+                }
+                if blocks.is_empty() {
+                    return;
+                }
+                let body = json!({"kind":"message","role":"assistant","blocks":blocks});
+                inner.journal.put(&id, body, turn, helper.as_deref());
+            }
             Said::ThoughtEnded(id) => {
                 let cleared = inner.clear_ephemeral_activity();
                 inner.journal.change(&id, |body| {
@@ -2502,14 +2661,32 @@ impl Chat {
                 });
             }
             Said::Asks { id, item: mut body } => {
-                let item = format!("ask:{fence}:{id}");
+                let asynchronous = body["delivery"] == "async";
+                // Reuse the message ID so streamed fallback text turns into one card.
+                let item = if asynchronous {
+                    id.clone()
+                } else {
+                    format!("ask:{fence}:{id}")
+                };
+                if inner.is_async(&item) || inner.asks.iter().any(|(key, _)| key == &item) {
+                    return;
+                }
                 body["resolution"] = pending();
-                if inner.turn.is_none() {
+                if inner.turn.is_none() && !asynchronous {
                     inner.begin_turn(None);
                 }
                 let turn = inner.turn.as_ref().map(|it| it.item.clone());
                 inner.journal.put(&item, body, turn.as_deref(), None);
-                inner.asks.push((item, id));
+                let at = if asynchronous {
+                    inner.asks.len()
+                } else {
+                    inner
+                        .asks
+                        .iter()
+                        .position(|(other, _)| inner.is_async(other))
+                        .unwrap_or(inner.asks.len())
+                };
+                inner.asks.insert(at, (item, id));
                 inner.touch_marker();
                 let marker = self.marker(&inner);
                 self.publish(&mut inner, &[("currentRequests", marker)]);
@@ -2713,7 +2890,7 @@ impl Chat {
             inner.last_synced.insert(inner.agent.clone(), head);
         }
         let asked = inner.asks.len();
-        inner.settle("interrupted");
+        inner.settle("interrupted", outcome == "success");
         inner.outcome = Some(outcome);
         inner.updated = ended;
         let open: Vec<String> = inner
@@ -3437,6 +3614,7 @@ impl Chat {
             return Err("turn_active".into());
         }
         self.stop_locked(&mut inner);
+        inner.dismiss_async();
         inner.journal.cut(&cut_from);
         inner.session = None;
         inner.sessions.clear();
@@ -3779,6 +3957,25 @@ fn main_input(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_answers_require_question_ids_and_respect_selection_mode() {
+        let mut qs = vec![json!({"id":"q0","options":[{"id":"A"},{"id":"B"}]})];
+        let both = [json!({"questionId":"q0","optionIds":["A","B"]})];
+        assert!(valid_reply(&qs, &[]));
+        assert!(!valid_reply(&qs, &[json!({"answer":"B"})]));
+        assert!(!valid_reply(
+            &qs,
+            &[json!({"questionId":"q0","optionIds":["X"]})]
+        ));
+        assert!(valid_reply(
+            &qs,
+            &[json!({"questionId":"q0","other":"custom reply"})]
+        ));
+        assert!(!valid_reply(&qs, &both));
+        qs[0]["multiSelect"] = json!(true);
+        assert!(valid_reply(&qs, &both));
+    }
 
     #[test]
     fn reads_what_a_message_holds() {

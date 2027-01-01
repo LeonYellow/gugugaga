@@ -139,6 +139,8 @@ pub struct List {
     pub place: Option<Rc<RefCell<Option<Place>>>>,
     /// Room before the first and after the last row.
     pub margin: f64,
+    /// Rows with the same layout can share a recycled holder once off screen.
+    pub reuse: Option<Rc<dyn Fn(usize) -> Option<&'static str>>>,
 }
 
 impl List {
@@ -148,9 +150,20 @@ impl List {
         key: impl Fn(usize) -> String + 'static,
         row: impl Fn(usize) -> Element + 'static,
     ) -> Self {
+        Self::with_keys(count, height, Rc::new(key), row)
+    }
+
+    /// Keep the key function alive while the same rows are shown. Sharing its
+    /// identity allows both hosts to reuse measured offsets across redraws.
+    pub fn with_keys(
+        count: usize,
+        height: RowHeight,
+        key: Rc<dyn Fn(usize) -> String>,
+        row: impl Fn(usize) -> Element + 'static,
+    ) -> Self {
         Self {
             count,
-            key: Rc::new(key),
+            key,
             row: Rc::new(row),
             height,
             follow: false,
@@ -161,7 +174,16 @@ impl List {
             moves: None,
             place: None,
             margin: 0.0,
+            reuse: None,
         }
+    }
+
+    pub(crate) fn same_geometry(&self, other: &Self) -> bool {
+        self.count == other.count
+            && self.margin == other.margin
+            && Rc::ptr_eq(&self.key, &other.key)
+            && matches!((&self.height,&other.height),
+            (RowHeight::Exactly(a),RowHeight::Exactly(b)) | (RowHeight::About(a),RowHeight::About(b)) if a==b)
     }
 }
 
@@ -185,6 +207,37 @@ impl Offsets {
         self.tops.last().copied().unwrap_or(0.0)
     }
 
+    /// Apply newly measured row heights in order, shifting each affected boundary
+    /// at most once. Scrolling a long list must never ask every row for its key.
+    pub(crate) fn measure(&mut self, measurements: &[(usize, f64)]) -> bool {
+        let mut shift = 0.0;
+        let mut start = 0;
+        let mut changed = false;
+        for &(at, height) in measurements {
+            if !height.is_finite() || height < 0.0 || at < start || at + 1 >= self.tops.len() {
+                continue;
+            }
+            let diff = height - (self.tops[at + 1] - self.tops[at]);
+            if diff.abs() <= 0.01 {
+                continue;
+            }
+            if shift != 0.0 {
+                for y in &mut self.tops[start..=at] {
+                    *y += shift;
+                }
+            }
+            start = at + 1;
+            shift += diff;
+            changed = true;
+        }
+        if shift != 0.0 {
+            for y in &mut self.tops[start..] {
+                *y += shift;
+            }
+        }
+        changed
+    }
+
     /// The row at a height: the last one that starts at or above it.
     pub(crate) fn at(&self, y: f64) -> usize {
         let rows = self.tops.len().saturating_sub(1);
@@ -193,6 +246,27 @@ impl Offsets {
             .saturating_sub(1)
             .min(rows.saturating_sub(1))
     }
+}
+
+/// Keep the current views until the viewport approaches an edge of the prepared band.
+pub(crate) fn buffered(top: f64, height: f64, from: f64, to: f64, total: f64) -> bool {
+    // Don't accumulate a full batch of native views during a fast swipe.
+    let spare = READY - 28.0;
+    (from <= 0.0 || top - from >= spare) && (to >= total || to - top - height >= spare)
+}
+
+/// A deliberate upward gesture always detaches, even inside the near-end tolerance.
+/// Measurements by themselves never reattach a reader.
+pub(crate) fn follows_after_move(following: bool, previous: f64, top: f64, limit: f64) -> bool {
+    if limit <= 0.0 {
+        return true;
+    }
+    let previous = previous.clamp(0.0, limit);
+    let top = top.clamp(0.0, limit);
+    if top < previous - 0.1 {
+        return false;
+    }
+    (following || top > previous + 0.1) && limit - top <= NEAR
 }
 
 #[cfg(target_os = "macos")]
@@ -211,6 +285,7 @@ struct Row {
     /// The filling it was last described in, and the pass of it that last wanted it.
     described: u64,
     wanted: u64,
+    reuse: Option<&'static str>,
 }
 
 #[cfg(target_os = "macos")]
@@ -220,6 +295,7 @@ pub struct ListState {
     inside: Retained<Pane>,
     list: RefCell<List>,
     rows: RefCell<HashMap<String, Row>>,
+    spare: RefCell<Vec<Row>>,
     heights: RefCell<HashMap<String, f64>>,
     offsets: RefCell<Offsets>,
     size: Cell<NSSize>,
@@ -235,6 +311,7 @@ pub struct ListState {
     revealed: Cell<Option<u64>>,
     filling: Cell<u64>,
     pass: Cell<u64>,
+    band: Cell<Option<(f64, f64)>>,
     busy: Cell<bool>,
     observer: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
 }
@@ -258,6 +335,7 @@ impl ListState {
             inside,
             list: RefCell::new(list),
             rows: RefCell::default(),
+            spare: RefCell::default(),
             heights: RefCell::default(),
             offsets: RefCell::default(),
             size: Cell::new(NSSize::new(0.0, 0.0)),
@@ -270,6 +348,7 @@ impl ListState {
             revealed: Cell::new(left.revealed),
             filling: Cell::new(0),
             pass: Cell::new(0),
+            band: Cell::new(None),
             busy: Cell::new(false),
             observer: RefCell::default(),
         });
@@ -295,8 +374,14 @@ impl ListState {
     }
 
     pub fn update(&self, list: List) {
-        let count = list.count;
-        if self.list.replace(list).count != count {
+        let old = self.list.replace(list);
+        if !old.same_geometry(&self.list.borrow()) {
+            self.offsets.borrow_mut().tops.clear();
+            // Discard holders on a new row map, not on the first keystroke
+            // after scrolling. Each reuse still installs a fresh row tree.
+            self.spare.borrow_mut().clear();
+        }
+        if old.count != self.list.borrow().count {
             // Where it is means something else now, even if it did not move.
             self.told.set(None);
         }
@@ -322,14 +407,20 @@ impl ListState {
 
     fn moved(&self) {
         if !self.busy.get() {
+            // The clip view also posts this notification while its frame is being
+            // resized. The subsequent arrange pass owns that change of viewport.
+            let visible = self.view.frame().size;
+            if (visible.height - self.size.get().height).abs() > 0.5
+                || (visible.width - self.size.get().width).abs() > 0.5
+            {
+                return;
+            }
             self.revealed.set(self.list.borrow().reveal.map(|it| it.0));
             let (top, room) = (self.top(), self.room());
             let (before, now) = (self.left.get().min(room), top.clamp(0.0, room));
             self.pulled.set(top - now);
-            // Whoever goes up wants to stay there, however little it is.
-            if now < before - 0.1 {
-                self.follows.set(false);
-            }
+            self.follows
+                .set(follows_after_move(self.follows.get(), before, now, room));
             let down = now > before + 0.1;
             self.fill(Why::Moved { down });
             let moves = self.list.borrow().moves.clone();
@@ -367,15 +458,25 @@ impl ListState {
             return;
         }
         let list = self.list.borrow().clone();
-        self.count_offsets();
+        if self.offsets.borrow().tops.len() != list.count + 1 {
+            self.count_offsets();
+        }
+        if anew {
+            self.band.set(None);
+        }
         // While the user moves it, it goes nowhere by itself.
         let mut stay = anew && list.follow && self.follows.get();
         let reveal = list.reveal.filter(|it| self.revealed.get() != Some(it.0));
         // The row at the top of what is in sight stays where it is, whatever others turn out to be.
         let mut top = self.top() - self.pulled.get();
-        let marks = self.marks.take();
-        let mut marks = marks.iter().filter(|_| anew);
-        let known = marks.find_map(|(key, at, within)| Some((place(&list, key, *at)?, *within)));
+        let known = if anew {
+            self.marks
+                .borrow()
+                .iter()
+                .find_map(|(key, at, within)| Some((place(&list, key, *at)?, *within)))
+        } else {
+            None
+        };
         let (mut anchor, mut within) = known.unwrap_or_else(|| {
             let offsets = self.offsets.borrow();
             let at = offsets.at(top);
@@ -417,70 +518,90 @@ impl ListState {
         if !list.loads {
             self.revealed.set(list.reveal.map(|it| it.0));
         }
-        self.filling.set(self.filling.get() + 1);
-        // Rows turn out higher or lower than thought, which can bring others into sight.
-        for _ in 0..6 {
-            self.pass.set(self.pass.get() + 1);
-            let end = self.offsets.borrow().end() + list.margin;
-            let height = end.max(size.height);
-            self.inside.setFrameSize(NSSize::new(size.width, height));
-            top = if stay {
-                height - size.height
-            } else {
-                let start = self
-                    .offsets
-                    .borrow()
-                    .tops
-                    .get(anchor)
-                    .copied()
-                    .unwrap_or(0.0);
-                (start + within).clamp(0.0, height - size.height)
-            };
-            let changed = self.make(
-                &list,
-                top - READY,
-                top + size.height + READY,
-                size.width,
-                anew,
-            );
-            if !changed {
-                break;
+        let prepared = !anew
+            && reveal.is_none()
+            && self.band.get().is_some_and(|(from, to)| {
+                buffered(
+                    top,
+                    size.height,
+                    from,
+                    to,
+                    self.offsets.borrow().end() + list.margin,
+                )
+            });
+        if !prepared {
+            self.filling.set(self.filling.get() + 1);
+            // Rows turn out higher or lower than thought, which can bring others into sight.
+            for _ in 0..6 {
+                self.pass.set(self.pass.get() + 1);
+                let end = self.offsets.borrow().end() + list.margin;
+                let height = end.max(size.height);
+                let frame_size = NSSize::new(size.width, height);
+                if self.inside.frame().size != frame_size {
+                    self.inside.setFrameSize(frame_size);
+                }
+                top = if stay {
+                    height - size.height
+                } else {
+                    let start = self
+                        .offsets
+                        .borrow()
+                        .tops
+                        .get(anchor)
+                        .copied()
+                        .unwrap_or(0.0);
+                    (start + within).clamp(0.0, height - size.height)
+                };
+                let changed = self.make(
+                    &list,
+                    top - READY,
+                    top + size.height + READY,
+                    size.width,
+                    anew,
+                );
+                if !changed {
+                    self.band
+                        .set(Some((top - READY, top + size.height + READY)));
+                    break;
+                }
+                self.band.set(None);
             }
-            self.count_offsets();
-        }
-        let clip = self.view.contentView();
-        let goes_to = top + self.pulled.get();
-        if (clip.bounds().origin.y - goes_to).abs() > 0.5 {
-            clip.scrollToPoint(NSPoint::new(0.0, goes_to));
-            self.view.reflectScrolledClipView(&clip);
-        }
-        let pass = self.pass.get();
-        self.rows.borrow_mut().retain(|_, row| {
-            let wanted = row.wanted == pass;
-            if !wanted {
+            let clip = self.view.contentView();
+            let goes_to = top + self.pulled.get();
+            if (clip.bounds().origin.y - goes_to).abs() > 0.5 {
+                clip.scrollToPoint(NSPoint::new(0.0, goes_to));
+                self.view.reflectScrolledClipView(&clip);
+            }
+            let pass = self.pass.get();
+            let mut rows = self.rows.borrow_mut();
+            let mut spare = self.spare.borrow_mut();
+            for (_, row) in rows.extract_if(|_, row| row.wanted != pass) {
                 row.holder.removeFromSuperview();
+                if !anew && row.reuse.is_some() && spare.len() < 16 && row.tree.reusable() {
+                    spare.push(row);
+                }
             }
-            wanted
-        });
+        }
         {
             let offsets = self.offsets.borrow();
             let shown = (offsets.at(top)..list.count)
                 .take_while(|at| offsets.tops[*at] < top + size.height)
                 .map(|at| ((list.key)(at), at, top - offsets.tops[at]));
-            self.marks.replace(shown.collect());
+            let mut marks = self.marks.borrow_mut();
+            marks.clear();
+            marks.extend(shown);
         }
         let end = self.offsets.borrow().end() + list.margin;
         let past = end - top - size.height;
+        self.left.set(top);
+        let comes = why == Why::Moved { down: true } || reveal.is_some() || end <= size.height;
+        let follows = self.follows.get() || comes;
+        self.follows.set(stay || follows && past <= NEAR);
         let now = Scrolled {
             nears_start: top <= AHEAD * size.height,
             nears_end: past <= AHEAD * size.height,
-            at_end: past <= NEAR,
+            at_end: past <= 0.5 || past <= NEAR && (!list.follow || self.follows.get()),
         };
-        self.left.set(top);
-        // Somebody who comes back to the end wants to see what is added there.
-        let comes = why == Why::Moved { down: true } || reveal.is_some() || end <= size.height;
-        let follows = self.follows.get() || comes;
-        self.follows.set(stay || follows && now.at_end);
         if let Some(place) = &list.place {
             place.replace(Some(Place {
                 rows: self.marks.borrow().clone(),
@@ -503,7 +624,7 @@ impl ListState {
             let offsets = self.offsets.borrow();
             (offsets.at(from.max(0.0)), offsets.at(to.max(0.0)))
         };
-        let mut changed = false;
+        let mut measured = Vec::new();
         for at in first..=last {
             if at >= list.count {
                 break;
@@ -512,7 +633,16 @@ impl ListState {
             let filling = self.filling.get();
             let mut rows = self.rows.borrow_mut();
             let known = rows.contains_key(&key);
+            let reuse = list.reuse.as_ref().and_then(|kind| kind(at));
             let row = rows.entry(key.clone()).or_insert_with(|| {
+                if reuse.is_some() {
+                    let mut spare = self.spare.borrow_mut();
+                    if let Some(slot) = spare.iter().rposition(|r| r.reuse == reuse) {
+                        let reused = spare.swap_remove(slot);
+                        self.inside.addSubview(&reused.holder);
+                        return reused;
+                    }
+                }
                 let holder = Pane::new(self.main);
                 let inner = Retained::into_super(holder.clone());
                 self.inside.addSubview(&holder);
@@ -524,8 +654,10 @@ impl ListState {
                     holder,
                     described: 0,
                     wanted: 0,
+                    reuse,
                 }
             });
+            row.reuse = reuse;
             if !known || (anew && row.described != filling) {
                 row.tree.show((list.row)(at));
                 row.described = filling;
@@ -537,11 +669,12 @@ impl ListState {
                     let height = height(at);
                     row.tree.arrange(width, Some(height)).max(height)
                 }
-                guess @ (RowHeight::About(_) | RowHeight::Near(_)) => {
+                RowHeight::About(_) | RowHeight::Near(_) => {
                     let height = row.tree.arrange(width, None);
                     let before = self.heights.borrow_mut().insert(key, height);
-                    let before = before.unwrap_or_else(|| guess.guess(at));
-                    changed |= (before - height).abs() > 0.5;
+                    if before != Some(height) {
+                        measured.push((at, height));
+                    }
                     height
                 }
             };
@@ -552,7 +685,7 @@ impl ListState {
                 row.holder.setFrame(frame);
             }
         }
-        changed
+        self.offsets.borrow_mut().measure(&measured)
     }
 
     pub fn about(&self) -> String {
@@ -609,6 +742,54 @@ impl Drop for ListState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_bounds_can_only_be_reused_with_the_same_immutable_keys() {
+        let keys: Rc<dyn Fn(usize) -> String> = Rc::new(|i| format!("a{i}"));
+        let mut left = List::with_keys(3, RowHeight::About(36.0), keys.clone(), |_| {
+            crate::element::space()
+        });
+        let right = List::with_keys(3, RowHeight::About(36.0), keys, |_| crate::element::space());
+        assert!(left.same_geometry(&right));
+        left.margin = 4.0;
+        assert!(!left.same_geometry(&right));
+        left.margin = 0.0;
+        left.key = Rc::new(|i| format!("b{i}"));
+        assert!(!left.same_geometry(&right));
+    }
+
+    #[test]
+    fn measuring_a_band_matches_a_full_recount_without_revisiting_keys() {
+        let mut offsets = Offsets::new(13.0, std::iter::repeat_n(46.0, 10000));
+        let mut heights = vec![46.0; 10000];
+        let updates = [
+            (0, 32.0),
+            (1, 60.0),
+            (3, 46.0),
+            (181, 19.5),
+            (304, 0.0),
+            (9999, 24.0),
+        ];
+        for &(i, h) in &updates {
+            heights[i] = h;
+        }
+        assert!(offsets.measure(&updates));
+        assert_eq!(offsets.tops, Offsets::new(13.0, heights.into_iter()).tops);
+        assert!(!offsets.measure(&updates));
+        assert!(!offsets.measure(&[(20000, 11.0), (20, f64::NAN)]));
+        assert!(buffered(20.0, 460.0, -80.0, 700.0, 1000.0));
+        assert!(!buffered(190.0, 460.0, -80.0, 700.0, 1000.0));
+    }
+
+    #[test]
+    fn reading_near_the_end_detaches_until_scrolling_down_again() {
+        assert!(!follows_after_move(true, 100.0, 99.0, 100.0));
+        assert!(!follows_after_move(false, 99.0, 99.0, 100.0));
+        assert!(!follows_after_move(false, 99.0, 120.0, 200.0));
+        assert!(follows_after_move(false, 120.0, 199.0, 200.0));
+        assert!(follows_after_move(true, 100.0, 110.0, 100.0));
+        assert!(follows_after_move(false, 0.0, 0.0, 0.0));
+    }
 
     #[test]
     fn finds_rows_by_height() {

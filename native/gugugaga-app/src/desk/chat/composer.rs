@@ -1954,7 +1954,7 @@ impl Desk {
 
     // ---- what it looks like ----
 
-    pub(super) fn composer(&self, chat: &Chat) -> Element {
+    pub(super) fn composer(&self, chat: &Chat, width: f64, high: f64) -> Element {
         let theme = &self.theme;
         let writing = &chat.writing;
         let look = ChatLook::from_settings(&self.settings, theme);
@@ -2044,11 +2044,42 @@ impl Desk {
         text.key = Some(Rc::new(move |key| chat_key(&own, key, state)));
 
         let mut parts: Vec<Element> = Vec::new();
+        if self.compact_question(chat, high) {
+            text.placeholder = self.say("另发一条消息…", "Send a separate message…").into();
+            let cid = id();
+            let open = symbol(
+                theme,
+                "chevron.up",
+                self.say("展开输入框并收起提问", "Expand composer and fold question"),
+                on(move |desk| desk.expand_while_answering(&cid)),
+            )
+            .size(24.0, 24.0)
+            .place(Some(5.0), Some(7.0), None, None);
+            let own = id();
+            let field = field(text)
+                .name("composer")
+                .key("composer")
+                .min_height(22.0)
+                .max_height(28.0);
+            return column([column([field, open])
+                .key(format!("composer box {}", chat.id))
+                .pad(6.0, 37.0, 6.0, 12.0)
+                .radius(11.0)
+                .border(theme.border)
+                .background(theme.card)
+                .on_drop(hears(move |desk: &mut Self, files: Vec<String>| {
+                    desk.attach(&own, &files)
+                }))]);
+        }
         // Top-edge draggable resize handle (double-click resets to auto height).
         let cid_drag = id();
         let cid_reset = id();
-        let cur_h = chat.composer_height.unwrap_or(56.0);
-        let resize_handle = row([row([]).size(32.0, 3.0).radius(2.0).background(theme.border)])
+        let compact = high < 510.0 || width < 460.0;
+        let min_height = if compact { 30.0 } else { 44.0 };
+        let max_height =
+            (high * if chat.waiting.is_empty() { 0.43 } else { 0.22 }).clamp(44.0, 420.0);
+        let cur_h = chat.composer_height.unwrap_or(min_height).min(max_height);
+        let resize_handle = row([row([]).size(28.0, 2.0).radius(1.0).background(theme.border)])
             .name("composer resize handle")
             .hint(self.say(
                 "上下拖动调整输入框高度（双击恢复自动高度）",
@@ -2282,9 +2313,10 @@ impl Desk {
         }
         let text = field(text).name("composer").key("composer");
         let text_el = if let Some(h) = chat.composer_height {
-            text.height(h)
+            text.height(h.min(max_height))
         } else {
-            text.min_height(40.0).max_height(220.0)
+            text.min_height(min_height)
+                .max_height(220.0_f64.min(max_height))
         };
         parts.push(text_el);
 
@@ -2324,6 +2356,7 @@ impl Desk {
                     }))
                 })
                 .collect();
+            let languages = row(std::mem::take(&mut lang_chips)).gap(4.0).wrap();
             let line_count = chat.code_block.code.lines().count().max(1);
             let lines_lbl = if self.chinese {
                 format!("{line_count} 行")
@@ -2383,13 +2416,17 @@ impl Desk {
             }));
             parts.push(
                 column([
-                    row(lang_chips).gap(4.0).wrap(),
+                    if width < 520.0 {
+                        column([languages, row(lang_chips).gap(4.0)]).gap(4.0)
+                    } else {
+                        row([languages, row(lang_chips).gap(4.0).grow()]).gap(4.0)
+                    },
                     boxed(
                         theme,
                         field(code_f)
                             .name("code block drawer")
                             .min_height(64.0)
-                            .max_height(180.0),
+                            .max_height((high * 0.25).clamp(68.0, 180.0)),
                     ),
                 ])
                 .name("code block composer")
@@ -2475,13 +2512,17 @@ impl Desk {
             );
         }
 
-        parts.push(self.composer_foot(chat));
+        parts.push(self.composer_foot(chat, width));
         let own = id();
         let box_el = column(parts)
-            .key("composer box")
-            .pad(12.0, 10.0, 9.0, 15.0)
-            .radius(18.0)
-            .border(theme.border)
+            .key(format!("composer box {}", chat.id))
+            .pad(5.0, 10.0, 9.0, if compact { 10.0 } else { 14.0 })
+            .radius(16.0)
+            .border(if writing.focused {
+                theme.muted_foreground.alpha(0.43)
+            } else {
+                theme.border
+            })
             .background(theme.card)
             .on_drop(hears(move |desk: &mut Self, files: Vec<String>| {
                 desk.attach(&own, &files);
@@ -3254,7 +3295,7 @@ impl Desk {
         ]
     }
 
-    fn composer_foot(&self, chat: &Chat) -> Element {
+    fn composer_foot(&self, chat: &Chat, width: f64) -> Element {
         let theme = &self.theme;
         let id = || chat.id.clone();
         let own = id();
@@ -3271,7 +3312,12 @@ impl Desk {
             .radius(6.0)
             .hover(theme.accent)
             .opens(menu(move |desk| desk.composer_plus_menu(&own)));
-        let mut parts = vec![attach, self.permission_chooser(chat)];
+        let compact = width < 600.0;
+        let split = width < 388.0 || (chat.working && width < 548.0);
+        let mut parts = vec![
+            attach,
+            self.permission_chooser(chat, compact && !split || width < 290.0),
+        ];
         // Always-accessible Plan Mode toggle chip beside the permission chooser (also Shift+Tab / /plan).
         let in_plan = chat.options["current"]["interactionMode"] == "plan";
         let own_plan = id();
@@ -3334,10 +3380,16 @@ impl Desk {
                 desk.toggle_code_block_composer(&cid_code_btn)
             })),
         );
-        parts.push(space());
+        let left = split.then(|| row(std::mem::take(&mut parts)).gap(4.0).wrap());
+        if !split {
+            parts.push(space());
+        }
         parts.push(self.model_pill(chat));
         parts.extend(self.effort_pill(chat));
         parts.extend(self.context_ring(chat));
+        if split {
+            parts.push(space());
+        }
         let empty = chat.writing.is_empty() && chat.code_block.code.trim().is_empty();
         let round = |sign: &str, hint: &str, back, front, act| {
             row([icon(sign, 14.0, front).semibold()])
@@ -3521,7 +3573,16 @@ impl Desk {
             );
             parts.push(sent.opacity(if empty { 0.4 } else { 1.0 }));
         }
-        row(parts).gap(6.0).pad(6.0, 0.0, 0.0, 0.0)
+        let mut controls = row(parts).gap(if compact { 3.0 } else { 6.0 });
+        if width < 300.0 {
+            controls = controls.wrap();
+        }
+        let foot = if let Some(left) = left {
+            column([left, controls]).gap(3.0)
+        } else {
+            controls
+        };
+        foot.pad(6.0, 0.0, 0.0, 0.0)
     }
 
     fn small_chooser(
@@ -3601,7 +3662,7 @@ impl Desk {
     }
 
     /// Always shows the real permission mode; Plan mode is shown separately as its own chip.
-    fn permission_chooser(&self, chat: &Chat) -> Element {
+    fn permission_chooser(&self, chat: &Chat, compact: bool) -> Element {
         let theme = &self.theme;
         let current = &chat.options["current"];
         let plans = current["interactionMode"] == "plan";
@@ -3630,7 +3691,18 @@ impl Desk {
                 })
                 .collect()
         });
-        let el = self.small_chooser("permissions", shown, items);
+        let el = if compact {
+            row([icon(known.1, 13.0, theme.muted_foreground)])
+                .name("permissions")
+                .hint(self.say(known.2 .0, known.2 .1))
+                .size(28.0, 28.0)
+                .justify(Align::Center)
+                .radius(7.0)
+                .hover(theme.accent)
+                .opens(items)
+        } else {
+            self.small_chooser("permissions", shown, items)
+        };
         if plans {
             let mode_name = self.say(known.2 .0, known.2 .1);
             let tip = if self.chinese {
@@ -3667,7 +3739,7 @@ impl Desk {
             });
         let mut shown = vec![
             agents::sign(theme, &chat.agent, 14.0),
-            words(title, 12.5, theme.foreground).shrink(),
+            words(&title, 12.5, theme.foreground).shrink(),
         ];
         let effort = current["effort"].as_str().unwrap_or_default();
         let efforts_count = known
@@ -3694,6 +3766,7 @@ impl Desk {
         let cid = chat.id.clone();
         row(shown)
             .name("model")
+            .hint(title)
             .gap(6.0)
             .height(28.0)
             .max_width(290.0)
@@ -3826,7 +3899,7 @@ impl Desk {
         let theme = &self.theme;
         let chat = self.chats.get(&self.current_chat()?)?;
         let (asked, offered) = self.offered(chat)?;
-        let (x, y, width, _) = self.tree.frame("composer box")?;
+        let (x, y, width, box_height) = self.tree.frame(&format!("composer box {}", chat.id))?;
         let is_remote = self.chat_home(&chat.id).is_some_and(|h| h.host.is_some());
         let at = if offered.is_empty() {
             0
@@ -3904,6 +3977,7 @@ impl Desk {
             }
             column(col)
                 .name(format!("{name} {}", offer.title))
+                .key(format!("offer {idx}"))
                 .gap(2.0)
                 .pad(5.0, 10.0, 5.0, 10.0)
                 .radius(7.0)
@@ -4067,16 +4141,28 @@ impl Desk {
         if content.is_empty() {
             return None;
         }
-        let panel = column([scroll(content).up_to(OFFER_MAX_H)])
-            .name("offers")
-            .key("offers card")
-            .width(width)
-            .padding(6.0)
-            .radius(12.0)
-            .border(theme.border)
-            .background(theme.popover)
-            .shadow()
-            .place(None, None, Some(self.size.height - y + 4.0), Some(x));
+        let below = self.size.height - y - box_height - self.status_bar_height() - 14.0;
+        let above = y - 14.0;
+        let under = below > above && above < OFFER_MAX_H + 12.0;
+        let available = if under { below } else { above };
+        let panel = column([scroll(content)
+            .reveals((!offered.is_empty()).then(|| format!("offer {at}")))
+            .up_to((available - 12.0).clamp(48.0, OFFER_MAX_H))])
+        .name("offers")
+        .key("offers card")
+        .fade_in()
+        .width(width)
+        .padding(6.0)
+        .radius(12.0)
+        .border(theme.border)
+        .background(theme.popover)
+        .shadow()
+        .place(
+            under.then_some(y + box_height + 4.0),
+            None,
+            (!under).then_some(self.size.height - y + 4.0),
+            Some(x),
+        );
         Some(row([panel]).key("offers").lets_through())
     }
 }

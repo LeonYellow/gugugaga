@@ -177,11 +177,26 @@
           transform: rotate(360deg);
         }
       }
+      @keyframes ts-enter {
+        from {
+          opacity: 0.28;
+        }
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        .ts-enter {
+          animation: ts-enter 140ms ease-out;
+        }
+        .ts-hoverable {
+          transition: background-color 90ms ease-out;
+        }
+      }
       .ts-scroll {
         overflow-y: auto;
         overflow-x: hidden;
       }
       .ts-list {
+        /* Row anchoring belongs to the native virtual list. */
+        overflow-anchor: none;
         position: relative;
         overflow-y: auto;
         overflow-x: hidden;

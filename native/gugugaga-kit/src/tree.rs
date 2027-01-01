@@ -160,6 +160,20 @@ impl Tree {
         self.holders.clear();
     }
 
+    /// Reuse only passive views. Keep all editing, scrolling and selection state
+    /// tied to the original row, never a subsequent one at the same position.
+    pub(crate) fn reusable(&self) -> bool {
+        fn passive(node: &Node) -> bool {
+            match &node.mounted {
+                Mounted::Pane(view) => view.at_rest() && node.children.iter().all(passive),
+                Mounted::Icon { .. } | Mounted::Label { .. } => true,
+                Mounted::Rich(view) => view.wraps() && NSText::selectedRange(view).length == 0,
+                _ => false,
+            }
+        }
+        self.focus.is_none() && self.root.as_ref().is_some_and(passive)
+    }
+
     /// Changes the views to what `element` describes. They move at the next [`Self::arrange`].
     pub fn show(&mut self, element: Element) {
         let element = wrapped(element);

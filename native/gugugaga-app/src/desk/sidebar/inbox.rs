@@ -160,6 +160,7 @@ impl Desk {
         self.picks.clear();
         self.leave_peek();
         if open {
+            self.side.prefer_panel = false;
             self.sidebar_hidden = false;
         }
         self.search.clear();

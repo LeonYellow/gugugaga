@@ -283,6 +283,15 @@ impl Claude {
                     .flatten()
                 {
                     if part["type"] == "tool_result" {
+                        if part["is_error"] != true {
+                            let id = tool(part["tool_use_id"].as_str().unwrap_or_default());
+                            super::driver::output_images(
+                                hear,
+                                &id,
+                                &part["content"],
+                                helper.clone(),
+                            );
+                        }
                         hear(Said::ToolEnded {
                             id: tool(part["tool_use_id"].as_str().unwrap_or_default()),
                             output: Some(output(&part["content"])),
@@ -564,6 +573,15 @@ impl Claude {
             };
             match part["type"].as_str().unwrap_or_default() {
                 "text" => (self.hear)(whole("assistant", &part["text"])),
+                "image" => {
+                    if let Some(path) = super::driver::image_ref(part) {
+                        (self.hear)(Said::Pictures {
+                            id: self.block(&id, index),
+                            paths: vec![path],
+                            helper: helper.clone(),
+                        });
+                    }
+                }
                 "thinking" => (self.hear)(whole("reasoning", &part["thinking"])),
                 "tool_use" | "server_tool_use" => {
                     let name = part["name"].as_str().unwrap_or_default();

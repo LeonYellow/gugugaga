@@ -5,7 +5,6 @@ use gugugaga_kit::markdown::{self, Bit, Block, Line};
 use gugugaga_kit::menu::Item as MenuItem;
 use gugugaga_kit::prose::{highlight_spans, pieces, Prose, ProseStyle, WrapToggle};
 use gugugaga_kit::theme::{Rgba, Theme};
-use gugugaga_kit::thumb::Thumb;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -13,10 +12,11 @@ use std::rc::Rc;
 
 use super::extras::{
     diagnose_error, extract_reply_choices, extract_turn_deliverables, extract_turn_sources,
-    extract_viewed_images, format_tokens, is_compaction_note, TurnComment,
+    format_tokens, is_compaction_note, TurnComment,
 };
 use super::helpers::{Helper, Way};
 use super::journal::{Body, Cause, Item, Journal, Role, State, Tool, Turn};
+use super::pictures::{self, Size as ImageSize};
 use super::reply::{self, ReplyTarget};
 use super::rows::Row;
 use super::tools::{self, Change};
@@ -25,7 +25,6 @@ use crate::backend::local_time;
 use crate::desk::agents::Start;
 use crate::desk::brought::FileIcons;
 use crate::desk::editor::DiagramEntry;
-use crate::desk::files::linked;
 use crate::desk::link_scan::{scan_chat_prose, scan_inline_code_path, LinkKind};
 use crate::desk::parts::*;
 
@@ -55,6 +54,20 @@ impl Default for ChatLook {
 }
 
 impl ChatLook {
+    /// The reading column responds to the pane, including while dragging a split.
+    /// Comfortable and Wide keep their ordering even on an ultra-wide display.
+    pub fn column_width(&self, across: f64) -> f64 {
+        let available = (across - if across < 460.0 { 28.0 } else { 48.0 }).max(80.0);
+        let cap = if self.max_width <= 736.0 {
+            (across * 0.84 - 48.0).clamp(self.max_width, 1272.0)
+        } else if self.max_width <= 960.0 {
+            (across * 0.94 - 48.0).clamp(self.max_width, 1584.0)
+        } else {
+            available
+        };
+        cap.min(available).floor()
+    }
+
     pub fn from_settings(settings: &Value, theme: &Theme) -> Self {
         let app = &settings["nativeChatAppearance"];
         let match_term = app["matchTerminalInterface"] == true;
@@ -214,24 +227,22 @@ fn is_safe_block_start(line: &str) -> bool {
 }
 
 fn join_prose_blocks(mut prefix_blocks: Vec<Block>, tail_blocks: Vec<Block>) -> Vec<Block> {
-    let mut tail_iter = tail_blocks.into_iter();
-    if let (Some(Block::Text(mut head_lines)), Some(first_tail)) =
-        (prefix_blocks.pop(), tail_iter.next())
+    // Inspect before removing either boundary. Popping a code block, diagram or
+    // picture in a failed pattern match used to discard both it and the tail's first block.
+    if matches!(prefix_blocks.last(), Some(Block::Text(_)))
+        && matches!(tail_blocks.first(), Some(Block::Text(_)))
     {
-        match first_tail {
-            Block::Text(tail_lines) => {
-                head_lines.extend(tail_lines);
-                prefix_blocks.extend(pieces(vec![Block::Text(head_lines)]));
-            }
-            other => {
-                prefix_blocks.push(Block::Text(head_lines));
-                prefix_blocks.push(other);
-            }
+        let mut tail = tail_blocks.into_iter();
+        if let (Some(Block::Text(mut head)), Some(Block::Text(next))) =
+            (prefix_blocks.pop(), tail.next())
+        {
+            head.extend(next);
+            prefix_blocks.extend(pieces(vec![Block::Text(head)]));
         }
-    } else if let Some(first_tail) = tail_iter.next() {
-        prefix_blocks.push(first_tail);
+        prefix_blocks.extend(tail);
+    } else {
+        prefix_blocks.extend(tail_blocks);
     }
-    prefix_blocks.extend(tail_iter);
     prefix_blocks
 }
 
@@ -244,7 +255,7 @@ fn parse_markdown_incremental(cached: Option<CachedProse>, text: &str) -> Cached
     if !allow_incremental {
         return CachedProse {
             full_len: text.len(),
-            full: Rc::new(pieces(markdown::parse(text))),
+            full: Rc::new(pieces(markdown::parse_chat(text))),
             prefix: String::new(),
             prefix_blocks: Vec::new(),
         };
@@ -257,12 +268,12 @@ fn parse_markdown_incremental(cached: Option<CachedProse>, text: &str) -> Cached
                 if let Some(rel) = find_safe_markdown_split(tail) {
                     let abs = prev.prefix.len() + rel;
                     let more_prefix = &tail[..rel];
-                    let more_blocks = pieces(markdown::parse(more_prefix));
+                    let more_blocks = pieces(markdown::parse_chat(more_prefix));
                     prev.prefix_blocks = join_prose_blocks(prev.prefix_blocks, more_blocks);
                     prev.prefix = text[..abs].to_owned();
                 }
             }
-            let rest_blocks = pieces(markdown::parse(&text[prev.prefix.len()..]));
+            let rest_blocks = pieces(markdown::parse_chat(&text[prev.prefix.len()..]));
             let merged = join_prose_blocks(prev.prefix_blocks.clone(), rest_blocks);
             prev.full_len = text.len();
             prev.full = Rc::new(merged);
@@ -272,8 +283,8 @@ fn parse_markdown_incremental(cached: Option<CachedProse>, text: &str) -> Cached
 
     if let Some(split) = find_safe_markdown_split(text) {
         let prefix = text[..split].to_owned();
-        let prefix_blocks = pieces(markdown::parse(&prefix));
-        let tail_blocks = pieces(markdown::parse(&text[split..]));
+        let prefix_blocks = pieces(markdown::parse_chat(&prefix));
+        let tail_blocks = pieces(markdown::parse_chat(&text[split..]));
         let merged = join_prose_blocks(prefix_blocks.clone(), tail_blocks);
         return CachedProse {
             full_len: text.len(),
@@ -285,10 +296,22 @@ fn parse_markdown_incremental(cached: Option<CachedProse>, text: &str) -> Cached
 
     CachedProse {
         full_len: text.len(),
-        full: Rc::new(pieces(markdown::parse(text))),
+        full: Rc::new(pieces(markdown::parse_chat(text))),
         prefix: String::new(),
         prefix_blocks: Vec::new(),
     }
+}
+
+type Prepared = (Rc<Vec<Row>>, Rc<dyn Fn(usize) -> String>);
+
+/// The virtual rows change with the journal, folding or prompts, not on every
+/// blink of the cursor, resize, menu hover or composer keystroke.
+struct Layout {
+    count: usize,
+    helpers: bool,
+    waiting: bool,
+    open: HashSet<String>,
+    prepared: Prepared,
 }
 
 /// What is kept of a chat to draw it.
@@ -302,7 +325,8 @@ pub struct Book {
     pub wrapped: HashSet<String>,
     /// Answers taken apart, with incremental prefix cache for streaming updates.
     prose: HashMap<String, CachedProse>,
-    thumbs: HashMap<String, Option<Rc<Thumb>>>,
+    layout: Option<Layout>,
+    pub(super) overview: std::cell::OnceCell<super::overview::SessionStats>,
     /// Cached local path existence checks for auto-linking (`path -> exists`).
     exists_cache: HashMap<String, bool>,
     /// Messages that did not reach the agent, and why.
@@ -312,7 +336,7 @@ pub struct Book {
 impl Book {
     pub fn blocks(&mut self, at: usize) -> Rc<Vec<Block>> {
         let item = &self.journal.items[at];
-        let Body::Said { text, .. } = &item.body else {
+        let Body::Said { text, images, .. } = &item.body else {
             return Rc::default();
         };
         if let Some(known) = self.prose.get(&item.id) {
@@ -321,10 +345,128 @@ impl Book {
             }
         }
         let prev = self.prose.remove(&item.id);
-        let entry = parse_markdown_incremental(prev, text);
+        let mut entry = parse_markdown_incremental(prev, text);
+        for path in images {
+            if !entry
+                .full
+                .iter()
+                .any(|b| matches!(b, Block::Picture {address,..} if address==path))
+            {
+                Rc::make_mut(&mut entry.full).push(Block::Picture {
+                    address: path.clone(),
+                    about: String::new(),
+                });
+            }
+        }
         let full = Rc::clone(&entry.full);
         self.prose.insert(item.id.clone(), entry);
         full
+    }
+
+    /// A growing answer rarely changes how many virtual rows are needed. Reparse
+    /// just the tail and keep the row map if the visible structure did not change.
+    pub(super) fn receive(&mut self, batch: &Value, snapshot: bool) -> bool {
+        let changes = batch["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if snapshot || changes.iter().any(|item| item["body"]["kind"] != "message") {
+            self.overview.take();
+        }
+        let single_delta = changes.first().filter(|entry| {
+            let body = &entry["body"];
+            !snapshot
+                && changes.len() == 1
+                && self.layout.is_some()
+                && body["role"] == "assistant"
+                && body["kind"] == "message"
+                && body["blocks"]
+                    .as_array()
+                    .is_some_and(|b| b.len() == 1 && b[0]["type"] == "text")
+        });
+        let tail = single_delta.and_then(|entry| {
+            let it = self.journal.items.last()?;
+            if entry["itemId"] != it.id
+                || it.helper.is_some()
+                || !self.journal.is_running(it.turn.as_deref()?)
+            {
+                return None;
+            }
+            match &it.body {
+                Body::Said {
+                    role: Role::Agent,
+                    images,
+                    ..
+                } if images.is_empty() => self.prose.get(&it.id).map(|parsed| parsed.full.len()),
+                _ => None,
+            }
+        });
+        for item in changes {
+            let Some(id) = item["itemId"].as_str() else {
+                continue;
+            };
+            if let Some(parsed) = self.prose.get(id) {
+                let length = item["body"]["blocks"][0]["text"]
+                    .as_str()
+                    .map_or(0, str::len);
+                if length <= parsed.full_len {
+                    self.prose.remove(id);
+                }
+            }
+        }
+        let complete = if snapshot {
+            self.journal.open(batch);
+            true
+        } else {
+            self.journal.take(batch)
+        };
+        if !complete
+            || snapshot
+            || (!changes.is_empty()
+                && !tail.is_some_and(|n| self.blocks(self.journal.items.len() - 1).len() == n))
+        {
+            self.layout = None;
+        }
+        complete
+    }
+
+    pub(in crate::desk) fn prepared(&mut self, helpers: bool, waiting: bool) -> Prepared {
+        let count = self.journal.items.len();
+        if let Some(it) = &self.layout {
+            if it.count == count
+                && it.helpers == helpers
+                && it.waiting == waiting
+                && it.open == self.open
+            {
+                return it.prepared.clone();
+            }
+        }
+        let counts = self.parts();
+        let mut rows = super::rows::rows(&self.journal.items, &self.open, helpers, |at| counts[at]);
+        if waiting {
+            rows.retain(|r| *r != Row::Busy);
+        }
+        let keys: Vec<_> = rows.iter().map(|it| it.key(&self.journal.items)).collect();
+        let prepared: Prepared = (Rc::new(rows), Rc::new(move |at| keys[at].clone()));
+        self.layout = Some(Layout {
+            count,
+            helpers,
+            waiting,
+            open: self.open.clone(),
+            prepared: prepared.clone(),
+        });
+        prepared
+    }
+
+    pub(in crate::desk) fn replace_history(&mut self, journal: Journal) {
+        self.overview.take();
+        self.layout = None;
+        self.prose
+            .retain(|id, _| match (self.journal.get(id), journal.get(id)) {
+                (Some(old), Some(new)) => old.body == new.body,
+                _ => false,
+            });
+        self.journal = journal;
     }
 
     /// Of how many parts each answer is, and 0 for everything else.
@@ -336,11 +478,6 @@ impl Book {
             }
         }
         counts
-    }
-
-    pub fn thumb(&mut self, path: &str) -> Option<Rc<Thumb>> {
-        let known = self.thumbs.entry(path.to_owned());
-        known.or_insert_with(|| Thumb::open(path, 220.0)).clone()
     }
 
     pub fn path_exists(&mut self, root: &str, raw: &str, remote: bool) -> bool {
@@ -365,8 +502,9 @@ impl Book {
         if !keeps {
             self.journal = Journal::default();
         }
+        self.layout = None;
+        self.overview.take();
         self.prose.clear();
-        self.thumbs.clear();
         self.exists_cache.clear();
     }
 }
@@ -559,6 +697,8 @@ pub struct Page {
     pub root: String,
     /// True when the workspace is on an SSH host (disables local `std::path::exists` checks).
     pub remote: bool,
+    pub(in crate::desk) pictures: pictures::Pictures,
+    pub(in crate::desk) picture_host: Option<String>,
     /// Default GitHub issue source `(host, owner, repo)` for `#123` links.
     pub gh_source: Option<(String, String, String)>,
     /// True for a live structured chat (enables Reply, Hand-off, Continue in terminal, etc.).
@@ -596,7 +736,7 @@ pub struct Page {
     pub width: f64,
     pub now: u64,
     pub book: Rc<RefCell<Book>>,
-    pub rows: Vec<Row>,
+    pub rows: Rc<Vec<Row>>,
     /// The helpers that can be looked at.
     pub helpers: Rc<Vec<Helper>>,
     /// What the agent thinks about right now, if it tells.
@@ -781,7 +921,7 @@ fn beginning(text: &str, lines: usize) -> (String, Option<usize>) {
 }
 
 impl Page {
-    fn say(&self, chinese: &'static str, english: &'static str) -> &'static str {
+    pub(super) fn say(&self, chinese: &'static str, english: &'static str) -> &'static str {
         if self.chinese {
             chinese
         } else {
@@ -797,7 +937,7 @@ impl Page {
         ProseStyle {
             line_height: self.look.line_height,
             code_size: self.look.code_size,
-            max_width: 0.0,
+            max_width: self.width,
             foreground: Some(self.look.foreground),
             needle: self.needle.clone(),
             active_hit: if self.marked == Some(row_idx) {
@@ -810,14 +950,18 @@ impl Page {
 
     fn message_menu(
         &self,
-        message_text: Option<String>,
-        reply_target: Option<ReplyTarget>,
-        code_text: Option<String>,
+        message_id: String,
+        user_reply: Option<ReplyTarget>,
+        code_part: Option<usize>,
     ) -> Rc<dyn Fn(Pointed) -> Vec<MenuItem>> {
         let chat = self.chat.clone();
         let is_live = self.is_live;
         let is_global = self.is_global;
         let chinese = self.chinese;
+        let journal = Rc::downgrade(&self.book);
+        let agent = self.agent.clone();
+        // Only fetch the full message and code on right-click. A long streamed
+        // answer can have dozens of visible blocks sharing the very same text.
         Rc::new(move |pointed: Pointed| {
             let say = |zh: &'static str, en: &'static str| if chinese { zh } else { en };
             let mut items: Vec<MenuItem> = Vec::new();
@@ -878,29 +1022,50 @@ impl Page {
                     .into(),
                 );
             }
-            if let Some(code) = &code_text {
-                let c = code.clone();
-                items.push(
-                    item(say("复制代码", "Copy code"), move |desk| {
-                        gugugaga_kit::clipboard::write(&c);
-                        let msg = desk.say("已复制", "Copied").to_owned();
-                        desk.tell(msg, None);
-                    })
-                    .symbol("chevron.left.forwardslash.chevron.right")
-                    .into(),
-                );
-            }
-            if let Some(msg_txt) = &message_text {
-                let m = msg_txt.clone();
-                items.push(
-                    item(say("复制消息", "Copy message"), move |desk| {
-                        gugugaga_kit::clipboard::write(&m);
-                        let msg = desk.say("已复制", "Copied").to_owned();
-                        desk.tell(msg, None);
-                    })
-                    .symbol("doc.on.doc")
-                    .into(),
-                );
+            let mut reply_target = user_reply.clone();
+            if let Some(book) = journal.upgrade() {
+                let mut book = book.borrow_mut();
+                if let Some((at, part)) = code_part.and_then(|part| {
+                    let at = book
+                        .journal
+                        .items
+                        .iter()
+                        .position(|it| it.id == message_id)?;
+                    Some((at, part))
+                }) {
+                    if let Some(Block::Code { text, .. }) = book.blocks(at).get(part) {
+                        let code = text.trim_end_matches('\n').to_owned();
+                        items.push(
+                            item(say("复制代码", "Copy code"), move |desk| {
+                                gugugaga_kit::clipboard::write(&code);
+                                desk.tell(desk.say("已复制", "Copied").to_owned(), None);
+                            })
+                            .symbol("chevron.left.forwardslash.chevron.right")
+                            .into(),
+                        );
+                    }
+                }
+                if let Some(Body::Said { role, text, .. }) =
+                    book.journal.get(&message_id).map(|it| &it.body)
+                {
+                    if *role == Role::Agent && !text.trim().is_empty() {
+                        reply_target = Some(ReplyTarget {
+                            item_id: message_id.clone(),
+                            author: crate::desk::agents::name(&agent),
+                            is_user: false,
+                            excerpt: reply::excerpt_of(text),
+                        });
+                    }
+                    let m = text.clone();
+                    items.push(
+                        item(say("复制消息", "Copy message"), move |desk| {
+                            gugugaga_kit::clipboard::write(&m);
+                            desk.tell(desk.say("已复制", "Copied").to_owned(), None);
+                        })
+                        .symbol("doc.on.doc")
+                        .into(),
+                    );
+                }
             }
             if is_live {
                 if let Some(target) = &reply_target {
@@ -1070,16 +1235,9 @@ impl Page {
             more: &|count| self.all_lines(count),
             diagram: Some(&diagram_fn),
             toggle_task: None,
-            picture: &|address| {
-                // Only what is on this computer, so that nobody hears that it was looked at.
-                let path = linked(address);
-                let is_file = !address.contains("://") || address.starts_with("file://");
-                let path = if path.starts_with('/') {
-                    path
-                } else {
-                    format!("{}/{path}", self.root)
-                };
-                is_file.then(|| Thumb::shown(&path, 640.0))?
+            picture: &|raw| {
+                let path = pictures::address(&self.root, raw, self.remote)?;
+                self.pictures.thumbnail(path, self.picture_host.clone())
             },
         })
     }
@@ -1189,10 +1347,6 @@ impl Page {
             Row::Answer { item, part, last } if there(item) => {
                 let blocks = book.blocks(*item);
                 let item_id = book.journal.items[*item].id.clone();
-                let full_text = match &book.journal.items[*item].body {
-                    Body::Said { text, .. } => text.clone(),
-                    _ => String::new(),
-                };
                 let id = format!("{part} {item_id}");
                 let whole = book.whole.contains(&id);
                 let Some(raw_block) = blocks.get(*part) else {
@@ -1205,10 +1359,6 @@ impl Page {
                     self.remote,
                     self.gh_source.as_ref(),
                 );
-                let code_text = match &block {
-                    Block::Code { text, .. } => Some(text.trim_end_matches('\n').to_owned()),
-                    _ => None,
-                };
                 let is_wrapped = book.wrapped.contains(&id);
                 let wrap_toggle = matches!(block, Block::Code { .. }).then(|| {
                     let (c_id, b_id) = (self.chat.clone(), id.clone());
@@ -1222,18 +1372,48 @@ impl Page {
                         toggle: on(move |desk| desk.toggle_code_wrap(&c_id, &b_id)),
                     }
                 });
-                let reply_target = (!full_text.trim().is_empty()).then(|| ReplyTarget {
-                    item_id: item_id.clone(),
-                    author: crate::desk::agents::name(&self.agent),
-                    is_user: false,
-                    excerpt: reply::excerpt_of(&full_text),
-                });
-                let menu = self.message_menu(Some(full_text), reply_target, code_text);
+                let menu = self.message_menu(
+                    item_id.clone(),
+                    None,
+                    matches!(block, Block::Code { .. }).then_some(*part),
+                );
                 let expand = self.shows_whole(id);
                 let style = self.prose_style(at);
-                let shown = self.prose_with_menu(Some(menu), |it| {
-                    it.block_with(&block, whole, Some(expand), &style, wrap_toggle)
-                });
+                let shown = if let Block::Picture { address, about } = &block {
+                    self.chat_picture(address, about, ImageSize::Illustration)
+                } else {
+                    let text = self.prose_with_menu(Some(menu), |it| {
+                        it.block_with(&block, whole, Some(expand), &style, wrap_toggle)
+                    });
+                    let mut pictures = Vec::new();
+                    if let Block::Text(lines) = &block {
+                        for link in lines
+                            .iter()
+                            .flat_map(|line| &line.bits)
+                            .filter_map(|b| b.link.as_deref())
+                        {
+                            if pictures::is_image(link) && !pictures.contains(&link) {
+                                pictures.push(link);
+                            }
+                        }
+                    }
+                    if pictures.is_empty() {
+                        text
+                    } else {
+                        let mut parts = vec![text];
+                        let size = if pictures.len() == 1 {
+                            ImageSize::Illustration
+                        } else {
+                            ImageSize::Delivery
+                        };
+                        parts.push(
+                            row(pictures.iter().map(|p| self.chat_picture(p, "", size)))
+                                .wrap()
+                                .gap(6.0),
+                        );
+                        column(parts).gap(8.0)
+                    }
+                };
                 (shown, if *last { 12.0 } else { 10.0 })
             }
             Row::Run { items, open, live } if items.iter().all(there) => {
@@ -1264,7 +1444,92 @@ impl Page {
             }
             Row::TurnChanged(_) => return space(),
             Row::Ending { answers, turn } if there(turn) && answers.iter().all(there) => {
-                (self.ending(&book.journal, answers, *turn), 28.0)
+                (self.ending(&book.journal, answers, *turn), 22.0)
+            }
+            Row::Pictures {
+                viewed,
+                delivered,
+                turn,
+            } => {
+                let mut seen = HashSet::new();
+                // Relative and absolute references can identify the same image.
+                let key = |path: &str| {
+                    pictures::address(&self.root, path, self.remote)
+                        .map(|path| pictures::identity(&path))
+                        .unwrap_or_else(|| path.to_owned())
+                };
+                let indexes: Vec<_> = self
+                    .rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        Row::Answer { item, part, .. }
+                            if book.journal.items.get(*item).is_some_and(|i| {
+                                book.journal
+                                    .items
+                                    .get(*turn)
+                                    .is_some_and(|t| i.turn.as_ref() == Some(&t.id))
+                            }) =>
+                        {
+                            Some((*item, *part))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for (item, part) in indexes {
+                    if let Some(block) = book.blocks(item).get(part) {
+                        pictures::each_address(block, &mut |path| {
+                            seen.insert(key(path));
+                        });
+                    }
+                }
+                let delivered: Vec<_> = delivered
+                    .iter()
+                    .filter(|path| seen.insert(key(path)))
+                    .collect();
+                let viewed: Vec<_> = viewed
+                    .iter()
+                    .filter(|path| seen.insert(key(path)))
+                    .collect();
+                if delivered.is_empty() && viewed.is_empty() {
+                    return space();
+                }
+                let mut strips = Vec::new();
+                if !viewed.is_empty() {
+                    strips.push(self.quiet(self.say("查看过的图片", "Viewed images")));
+                    strips.push(
+                        row(viewed
+                            .iter()
+                            .map(|path| self.chat_picture(path, "", ImageSize::Viewed)))
+                        .name("viewed images strip")
+                        .hint(self.say("查看过的图片", "Viewed images"))
+                        .gap(6.0)
+                        .wrap(),
+                    );
+                }
+                if !delivered.is_empty() {
+                    if book
+                        .journal
+                        .items
+                        .get(*turn)
+                        .is_some_and(|t| matches!(t.body, Body::Turn(_)))
+                    {
+                        strips.push(self.quiet(self.say("本轮交付", "Turn deliverables")));
+                    }
+                    let size = if delivered.len() == 1 {
+                        ImageSize::Illustration
+                    } else {
+                        ImageSize::Delivery
+                    };
+                    strips.push(
+                        row(delivered
+                            .iter()
+                            .map(|path| self.chat_picture(path, "", size)))
+                        .name("delivered images strip")
+                        .gap(8.0)
+                        .wrap(),
+                    );
+                }
+                (column(strips).gap(8.0), 12.0)
             }
             Row::Busy => {
                 let line = row([spinner(13.0), self.quiet(self.at_work())]).gap(8.0);
@@ -1313,13 +1578,11 @@ impl Page {
             beginning(&display_text, MOST_WRITTEN)
         };
         let mut parts: Vec<Element> = item.cause.iter().map(|it| self.cause(it)).collect();
-        let thumbs: Vec<Element> = images
+        let thumbs: Vec<_> = images
             .iter()
-            .filter_map(|path| {
-                let picture = thumb(book.thumb(path)?, 180.0, 140.0).radius(8.0).clip();
-                let (path, chat) = (path.clone(), self.chat.clone());
-                let open = on(move |desk| desk.view_chat_picture(&chat, &path));
-                Some(picture.name("picture").on_click(open))
+            .map(|path| {
+                self.chat_picture(path, "", ImageSize::Attachment)
+                    .name("picture")
             })
             .collect();
         if !thumbs.is_empty() {
@@ -1397,7 +1660,7 @@ impl Page {
                     is_user: true,
                     excerpt: reply::excerpt_of(&text),
                 });
-            let menu = self.message_menu(Some(text.clone()), reply_target.clone(), None);
+            let menu = self.message_menu(id.clone(), reply_target.clone(), None);
             if !shown.is_empty() {
                 inside.push(self.plain_with(
                     &shown,
@@ -2363,6 +2626,9 @@ impl Page {
             });
         let first = &book.journal.items[items[0]].id;
         let all = tools::all_changes(edits);
+        if all.is_empty() {
+            return space();
+        }
         self.changed_list(book, first, &all)
     }
 
@@ -2548,52 +2814,6 @@ impl Page {
             stack_parts.push(si);
         }
 
-        // Viewed images strip (images inspected by tools during this turn).
-        let viewed_imgs = extract_viewed_images(journal, turn);
-        if !viewed_imgs.is_empty() {
-            let mut chips = Vec::new();
-            let all_imgs = viewed_imgs.clone();
-            for path in &viewed_imgs {
-                let fname = std::path::Path::new(path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(path)
-                    .to_owned();
-                let (p_open, all_open, cid) = (path.clone(), all_imgs.clone(), self.chat.clone());
-                chips.push(
-                    row([
-                        icon("photo", 11.5, theme.primary),
-                        words(fname, 11.5, theme.foreground).shrink(),
-                    ])
-                    .name("viewed image chip")
-                    .hint(path.clone())
-                    .gap(5.0)
-                    .height(24.0)
-                    .pad_x(8.0)
-                    .radius(6.0)
-                    .border(theme.border)
-                    .background(theme.card)
-                    .hover(theme.accent)
-                    .on_click(on(move |desk| {
-                        desk.view_picture(&p_open, all_open.clone(), Some(cid.clone()));
-                    })),
-                );
-            }
-            stack_parts.push(
-                column([
-                    words(
-                        self.say("查看过的图片", "Viewed images"),
-                        11.0,
-                        theme.muted_foreground,
-                    )
-                    .medium(),
-                    row(chips).gap(6.0).wrap(),
-                ])
-                .name("viewed images strip")
-                .gap(4.0),
-            );
-        }
-
         // Turn deliverables strip (`本轮交付`: skip files already shown in TurnChanged/Changed right above).
         let mut shown_changed_paths: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -2606,18 +2826,13 @@ impl Page {
                         }
                     } else {
                         let tid = turn_item.id.as_str();
-                        let edit_tools = journal.items.iter().filter_map(|it| {
-                            if it.turn.as_deref() != Some(tid) {
-                                return None;
+                        let edit_tools = journal.in_turn(tid).filter_map(|it| match &it.body {
+                            Body::Tool(tl)
+                                if super::rows::edits(&tl.name) && tl.state == State::Done =>
+                            {
+                                Some(tl)
                             }
-                            match &it.body {
-                                Body::Tool(tl)
-                                    if super::rows::edits(&tl.name) && tl.state == State::Done =>
-                                {
-                                    Some(tl)
-                                }
-                                _ => None,
-                            }
+                            _ => None,
                         });
                         for ch in tools::all_changes(edit_tools) {
                             shown_changed_paths.insert(ch.path);
@@ -2629,11 +2844,12 @@ impl Page {
         let deliverables: Vec<_> = extract_turn_deliverables(journal, turn)
             .into_iter()
             .filter(|del| {
-                !shown_changed_paths.iter().any(|p| {
-                    p == &del.path
-                        || p.ends_with(&format!("/{}", del.path))
-                        || del.path.ends_with(&format!("/{p}"))
-                })
+                !pictures::is_image(&del.path)
+                    && !shown_changed_paths.iter().any(|p| {
+                        p == &del.path
+                            || p.ends_with(&format!("/{}", del.path))
+                            || del.path.ends_with(&format!("/{p}"))
+                    })
             })
             .collect();
         if !deliverables.is_empty() {
@@ -2758,7 +2974,11 @@ impl Page {
                 desk.tell(msg, None);
             }),
         );
-        let mut bar = vec![copy_btn];
+        let mut bar = if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![copy_btn]
+        };
         if self.is_live && !text.trim().is_empty() {
             if let Some(first_id) = first_answer_id.clone() {
                 let target = ReplyTarget {
@@ -2785,216 +3005,210 @@ impl Page {
                 on(move |desk| desk.rerun_turn(&c_rr, &t_rr, None, Vec::new())),
             ));
             let rating = self.turn_ratings.get(&turn_item_id).copied().unwrap_or(0);
-            let (c_up, t_up) = (self.chat.clone(), turn_item_id.clone());
-            bar.push(
-                row([icon(
-                    if rating == 1 {
-                        "hand.thumbsup.fill"
-                    } else {
-                        "hand.thumbsup"
-                    },
-                    11.5,
-                    if rating == 1 {
-                        theme.success
-                    } else {
-                        theme.muted_foreground
-                    },
-                )])
-                .name("rate up")
-                .hint(self.say("有帮助", "Helpful"))
-                .justify(Align::Center)
-                .size(22.0, 22.0)
-                .radius(5.0)
-                .hover(theme.accent.alpha(0.5))
-                .on_click(on(move |desk| desk.rate_turn(&c_up, &t_up, 1))),
-            );
-            let (c_dn, t_dn) = (self.chat.clone(), turn_item_id.clone());
-            bar.push(
-                row([icon(
-                    if rating == -1 {
-                        "hand.thumbsdown.fill"
-                    } else {
-                        "hand.thumbsdown"
-                    },
-                    11.5,
-                    if rating == -1 {
-                        theme.destructive
-                    } else {
-                        theme.muted_foreground
-                    },
-                )])
-                .name("rate down")
-                .hint(self.say("有待改进", "Needs improvement"))
-                .justify(Align::Center)
-                .size(22.0, 22.0)
-                .radius(5.0)
-                .hover(theme.accent.alpha(0.5))
-                .on_click(on(move |desk| desk.rate_turn(&c_dn, &t_dn, -1))),
-            );
-            let comment_count = self.turn_comments.get(&turn_item_id).map_or(0, Vec::len);
-            let (c_cm, t_cm) = (self.chat.clone(), turn_item_id.clone());
-            let mut cm_items = vec![icon(
-                if comment_count > 0 {
-                    "text.bubble.fill"
+            let comments = self.turn_comments.get(&turn_item_id).map_or(0, Vec::len);
+            let open = self.open_comment_turn.as_ref() == Some(&turn_item_id);
+            if rating != 0 {
+                let (chat, turn) = (self.chat.clone(), turn_item_id.clone());
+                let sign = if rating > 0 {
+                    "hand.thumbsup.fill"
                 } else {
-                    "text.bubble"
-                },
-                11.5,
-                if comment_count > 0 {
-                    theme.primary
-                } else {
-                    theme.muted_foreground
-                },
-            )];
-            if comment_count > 0 {
-                cm_items.push(words(comment_count.to_string(), 10.5, theme.primary).medium());
-            }
-            bar.push(
-                row(cm_items)
-                    .name("turn comments toggle")
-                    .hint(self.say("添加或查看审阅评论", "Add or view review comments"))
-                    .gap(3.0)
-                    .justify(Align::Center)
-                    .height(22.0)
-                    .pad_x(if comment_count > 0 { 6.0 } else { 4.0 })
-                    .radius(5.0)
-                    .hover(theme.accent.alpha(0.5))
-                    .on_click(on(move |desk| desk.toggle_turn_comments(&c_cm, &t_cm))),
-            );
-            if !text.trim().is_empty() {
-                let (c_td, txt_td) = (self.chat.clone(), text.clone());
+                    "hand.thumbsdown.fill"
+                };
                 bar.push(symbol(
                     theme,
-                    "checklist.checked",
-                    self.say("转为待办", "Create Todo"),
-                    on(move |desk| desk.add_todo_from_turn(&c_td, &txt_td)),
-                ));
-                let (c_ex, t_ex) = (self.chat.clone(), turn_item_id.clone());
-                bar.push(symbol(
-                    theme,
-                    "square.and.arrow.up",
-                    self.say("导出此轮对话…", "Export this turn…"),
-                    on(move |desk| desk.open_export_modal(&c_ex, Some(&t_ex))),
-                ));
-                let txt_dist = text.clone();
-                let dist_title = self
-                    .chat_names
-                    .get(&self.chat)
-                    .cloned()
-                    .unwrap_or_else(|| self.say("内容分发", "Content Distribute").to_owned());
-                bar.push(symbol(
-                    theme,
-                    "paperplane",
-                    self.say("多平台分发 (小红书/公众号/知乎/X)…", "Distribute…"),
-                    on(move |desk| desk.open_distribute_modal(&dist_title, &txt_dist)),
+                    sign,
+                    self.say("撤销评价", "Remove rating"),
+                    on(move |desk| desk.rate_turn(&chat, &turn, rating)),
                 ));
             }
-
+            if comments > 0 || open {
+                let (chat, turn) = (self.chat.clone(), turn_item_id.clone());
+                let title = self.say("查看评论", "View comments");
+                let mut badge = vec![icon("text.bubble", 12.0, theme.primary)];
+                if comments > 0 {
+                    badge.push(words(comments.to_string(), 11.0, theme.primary).medium());
+                }
+                bar.push(
+                    row(badge)
+                        .name("turn comments toggle")
+                        .hint(title)
+                        .gap(4.0)
+                        .height(24.0)
+                        .pad_x(6.0)
+                        .radius(6.0)
+                        .background_if(open, theme.accent)
+                        .hover(theme.accent)
+                        .on_click(on(move |desk| desk.toggle_turn_comments(&chat, &turn))),
+                );
+            }
             let (has_trees, has_files) = match turn_body {
                 Body::Turn(t) => t.checkpoint.as_ref().map_or((false, false), |cp| {
                     (cp.has_git_trees, !cp.files.is_empty())
                 }),
                 _ => (false, false),
             };
-            let c_id = self.chat.clone();
-            let t_rewind = turn_item_id.clone();
-            let rewind_hint = self.say("回退或撤销此轮…", "Rewind or undo turn…");
+            let (chat, turn) = (self.chat.clone(), turn_item_id.clone());
+            let title = self
+                .chat_names
+                .get(&chat)
+                .cloned()
+                .unwrap_or_else(|| self.say("内容分发", "Content Distribution").to_owned());
+            let answer = Rc::new(text);
+            let more = menu(move |desk| {
+                let mut actions = Vec::new();
+                if comments == 0 && !open {
+                    let (c, t) = (chat.clone(), turn.clone());
+                    actions.push(
+                        item(desk.say("添加评论…", "Add Comment…"), move |desk| {
+                            desk.toggle_turn_comments(&c, &t)
+                        })
+                        .symbol("text.bubble")
+                        .into(),
+                    );
+                }
+                if !answer.trim().is_empty() {
+                    let (c, txt) = (chat.clone(), Rc::clone(&answer));
+                    actions.push(
+                        item(desk.say("转为待办", "Create Todo"), move |desk| {
+                            desk.add_todo_from_turn(&c, &txt)
+                        })
+                        .symbol("checklist.checked")
+                        .into(),
+                    );
+                }
+                let (c, t) = (chat.clone(), turn.clone());
+                actions.push(
+                    item(
+                        desk.say("导出此轮对话…", "Export This Turn…"),
+                        move |desk| desk.open_export_modal(&c, Some(&t)),
+                    )
+                    .symbol("square.and.arrow.up")
+                    .into(),
+                );
+                if !answer.trim().is_empty() {
+                    let (title, txt) = (title.clone(), Rc::clone(&answer));
+                    actions.push(
+                        item(
+                            desk.say("多平台分发…", "Distribute…"),
+                            move |desk| desk.open_distribute_modal(&title, &txt),
+                        )
+                        .symbol("paperplane")
+                        .into(),
+                    );
+                }
+                if let Some(id) = first_answer_id.clone() {
+                    let c = chat.clone();
+                    actions.push(
+                        item(
+                            desk.say("将此消息滚动到顶部", "Scroll to Top of Message"),
+                            move |desk| desk.scroll_message_to_top(&c, &id),
+                        )
+                        .symbol("arrow.up.to.line")
+                        .into(),
+                    );
+                }
+                actions.push(MenuItem::Line);
+                for (value, label, sym) in [
+                    (1, desk.say("有帮助", "Helpful"), "hand.thumbsup"),
+                    (
+                        -1,
+                        desk.say("有待改进", "Needs Improvement"),
+                        "hand.thumbsdown",
+                    ),
+                ] {
+                    let (c, t) = (chat.clone(), turn.clone());
+                    actions.push(
+                        item(label, move |desk| desk.rate_turn(&c, &t, value))
+                            .checked(rating == value)
+                            .symbol(sym)
+                            .into(),
+                    );
+                }
+                actions.push(MenuItem::Line);
+                let can_wt = desk.can_fork_chat_to_worktree(&chat);
+                let (c1, t1, c2, t2, c3, t3) = (
+                    chat.clone(),
+                    turn.clone(),
+                    chat.clone(),
+                    turn.clone(),
+                    chat.clone(),
+                    turn.clone(),
+                );
+                actions.push(MenuItem::Group {
+                    title: desk.say("从此轮分叉会话", "Fork Session").into(),
+                    items: vec![
+                        item(
+                            desk.say("带新首句分叉会话…", "Fork with New Prompt…"),
+                            move |desk| desk.open_fork_prompt_modal(&c1, &t1),
+                        )
+                        .symbol("text.badge.plus")
+                        .into(),
+                        item(
+                            desk.say("在当前目录分叉会话", "Fork in Current Directory"),
+                            move |desk| desk.fork_chat_session(&c2, Some(&t2), false),
+                        )
+                        .symbol("doc.on.doc")
+                        .into(),
+                        item(
+                            desk.say(
+                                "在新 Worktree 中分叉（带入未提交改动）",
+                                "Fork in New Worktree with Changes",
+                            ),
+                            move |desk| desk.fork_chat_session(&c3, Some(&t3), true),
+                        )
+                        .symbol("arrow.triangle.branch")
+                        .enabled(can_wt)
+                        .into(),
+                    ],
+                });
+                let (c1, t1, c2, t2, c3, t3) = (
+                    chat.clone(),
+                    turn.clone(),
+                    chat.clone(),
+                    turn.clone(),
+                    chat.clone(),
+                    turn.clone(),
+                );
+                actions.push(MenuItem::Group {
+                    title: desk.say("回退或撤销此轮", "Rewind or Undo Turn").into(),
+                    items: vec![
+                        item(
+                            desk.say("回退对话与代码到此轮之前…", "Rewind Chat and Files…"),
+                            move |desk| desk.open_rewind_preview(&c1, &t1, "both"),
+                        )
+                        .symbol("arrow.uturn.backward")
+                        .enabled(has_trees)
+                        .into(),
+                        item(
+                            desk.say("仅撤销此轮文件改动…", "Undo File Changes Only…"),
+                            move |desk| desk.open_rewind_preview(&c2, &t2, "files-only"),
+                        )
+                        .symbol("doc.badge.ellipsis")
+                        .enabled(has_files)
+                        .into(),
+                        item(
+                            desk.say("仅回退对话到此轮之前", "Rewind Chat Only"),
+                            move |desk| desk.rewind_chat_turn(&c3, &t3, "conversation"),
+                        )
+                        .symbol("bubble.left")
+                        .into(),
+                    ],
+                });
+                actions
+            });
             bar.push(
-                row([icon("arrow.uturn.backward", 12.0, theme.muted_foreground)])
-                    .name("rewind turn")
-                    .hint(rewind_hint)
+                row([icon("ellipsis", 13.0, theme.muted_foreground)])
+                    .name("turn actions")
+                    .hint(self.say("更多回复操作", "More reply actions"))
+                    .size(26.0, 26.0)
+                    .radius(6.0)
                     .justify(Align::Center)
-                    .size(22.0, 22.0)
-                    .radius(5.0)
-                    .hover(theme.accent.alpha(0.5))
-                    .opens(menu(move |desk| {
-                        let (c1, t1) = (c_id.clone(), t_rewind.clone());
-                        let (c2, t2) = (c_id.clone(), t_rewind.clone());
-                        let (c3, t3) = (c_id.clone(), t_rewind.clone());
-                        vec![
-                            item(
-                                desk.say(
-                                    "回退对话与代码到此轮之前…",
-                                    "Rewind Chat & Files to Before Turn…",
-                                ),
-                                move |desk| desk.open_rewind_preview(&c1, &t1, "both"),
-                            )
-                            .symbol("arrow.uturn.backward")
-                            .enabled(has_trees)
-                            .into(),
-                            item(
-                                desk.say(
-                                    "仅撤销此轮文件改动…",
-                                    "Undo This Turn's File Changes Only…",
-                                ),
-                                move |desk| desk.open_rewind_preview(&c2, &t2, "files-only"),
-                            )
-                            .symbol("doc.badge.ellipsis")
-                            .enabled(has_files)
-                            .into(),
-                            item(
-                                desk.say("仅回退对话到此轮之前", "Rewind Chat Only (Keep Files)"),
-                                move |desk| desk.rewind_chat_turn(&c3, &t3, "conversation"),
-                            )
-                            .symbol("bubble.left")
-                            .into(),
-                        ]
-                    })),
-            );
-            let c_fork = self.chat.clone();
-            let t_fork = turn_item_id.clone();
-            let fork_hint = self.say("从此轮分叉会话…", "Fork session from this turn…");
-            bar.push(
-                row([icon("arrow.triangle.branch", 12.0, theme.muted_foreground)])
-                    .name("fork turn")
-                    .hint(fork_hint)
-                    .justify(Align::Center)
-                    .size(22.0, 22.0)
-                    .radius(5.0)
-                    .hover(theme.accent.alpha(0.5))
-                    .opens(menu(move |desk| {
-                        let can_wt = desk.can_fork_chat_to_worktree(&c_fork);
-                        let (c1, t1) = (c_fork.clone(), t_fork.clone());
-                        let (c2, t2) = (c_fork.clone(), t_fork.clone());
-                        let (c3, t3) = (c_fork.clone(), t_fork.clone());
-                        vec![
-                            item(
-                                desk.say("带新首句分叉会话…", "Fork with New Prompt…"),
-                                move |desk| desk.open_fork_prompt_modal(&c3, &t3),
-                            )
-                            .symbol("text.badge.plus")
-                            .into(),
-                            item(
-                                desk.say("在当前目录分叉会话", "Fork Session in Current Directory"),
-                                move |desk| desk.fork_chat_session(&c1, Some(&t1), false),
-                            )
-                            .symbol("doc.on.doc")
-                            .into(),
-                            item(
-                                desk.say(
-                                    "在新 Worktree 中分叉（带入未提交改动）",
-                                    "Fork in New Worktree (Carry Uncommitted Changes)",
-                                ),
-                                move |desk| desk.fork_chat_session(&c2, Some(&t2), true),
-                            )
-                            .symbol("arrow.triangle.branch")
-                            .enabled(can_wt)
-                            .into(),
-                        ]
-                    })),
+                    .hover(theme.accent)
+                    .pressed(theme.muted)
+                    .opens(more),
             );
         }
-        if self.is_live {
-            if let Some(first_id) = first_answer_id {
-                let c_id = self.chat.clone();
-                bar.push(symbol(
-                    theme,
-                    "arrow.up.to.line",
-                    self.say("将此消息滚动到顶部", "Scroll this message to top"),
-                    on(move |desk| desk.scroll_message_to_top(&c_id, &first_id)),
-                ));
-            }
-        }
+        bar.push(space());
         let sources = extract_turn_sources(journal, answers);
         if !sources.is_empty() {
             let src_label = if self.chinese {
@@ -3070,7 +3284,11 @@ impl Page {
             self.quiet(moment(self.chinese, at, self.now))
                 .hint(moment_full(at)),
         );
-        stack_parts.push(row(bar).gap(4.0).wrap());
+        let mut footer = row(bar).gap(4.0);
+        if self.width < 480.0 {
+            footer = footer.wrap();
+        }
+        stack_parts.push(footer);
 
         // Inline collapsible Turn Comments Drawer.
         if self.is_live && self.open_comment_turn.as_deref() == Some(turn_item_id.as_str()) {
@@ -3333,6 +3551,75 @@ pub(super) fn extract_pasted_file_tokens(raw: &str) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_reuses_rows_but_refreshes_corrected_text_and_new_blocks() {
+        use serde_json::json;
+        let mut book = Book::default();
+        let msg = |txt: &str| {
+            json!({"itemId":"a", "sequence":2,
+            "turnScope":{"kind":"turn","turnItemId":"t"},"body":{"role":"assistant","kind":"message","blocks":[{"type":"text","text":txt}]}})
+        };
+        let turn = json!({"itemId":"t","sequence":1,"body":{"kind":"turn","state":"running"}});
+        book.receive(&json!({"items":[turn,msg("a")]}), true);
+        let (old, _) = book.prepared(true, false);
+        assert!(book.receive(&json!({"items":[msg("alpha")]}), false));
+        assert!(Rc::ptr_eq(&old, &book.prepared(true, false).0));
+        assert_eq!(book.blocks(1)[0].plain(), "alpha");
+        book.receive(&json!({"items":[msg("bravo")]}), false);
+        assert_eq!(book.blocks(1)[0].plain(), "bravo");
+        book.receive(
+            &json!({"items":[msg("bravo\n\n![图](preview.png)")]}),
+            false,
+        );
+        let (after, _) = book.prepared(true, false);
+        assert_eq!(after.len(), old.len() + 1);
+        assert!(!Rc::ptr_eq(&old, &after));
+    }
+
+    #[test]
+    fn joining_streamed_prose_keeps_code_and_images_at_split_points() {
+        let picture = Block::Picture {
+            address: "a.png".into(),
+            about: "a".into(),
+        };
+        let code = Block::Code {
+            language: "rs".into(),
+            text: "fn main() {}".into(),
+        };
+        let tail = Block::Text(vec![Line::default()]);
+        for (left, right) in [
+            (picture.clone(), code.clone()),
+            (code, tail.clone()),
+            (tail, picture),
+        ] {
+            let joined = join_prose_blocks(vec![left.clone()], vec![right.clone()]);
+            assert_eq!(joined, vec![left, right]);
+        }
+        assert_eq!(
+            join_prose_blocks(vec![Block::Rule], Vec::new()),
+            [Block::Rule]
+        );
+    }
+
+    #[test]
+    fn reading_width_is_monotonic_and_bounded_by_the_pane() {
+        let normal = ChatLook::default();
+        let wide = ChatLook {
+            max_width: 960.0,
+            ..ChatLook::default()
+        };
+        let full = ChatLook {
+            max_width: 4000.0,
+            ..ChatLook::default()
+        };
+        for w in [220.0, 410.0, 720.0, 900.0, 1232.0, 1920.0, 3200.0] {
+            assert!(normal.column_width(w) <= wide.column_width(w));
+            assert!(wide.column_width(w) <= full.column_width(w));
+            assert!(full.column_width(w) < w);
+        }
+        assert!(normal.column_width(1232.0) > normal.column_width(880.0));
+    }
 
     #[test]
     fn tells_how_long_it_took() {
