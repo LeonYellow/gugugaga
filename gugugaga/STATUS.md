@@ -2,7 +2,7 @@
 
 Read this page before making changes. Keep it concise and under 80 lines.
 
-## Current State (`v0.1.6`)
+## Current State (`v0.1.7`)
 
 - **Standalone Open-Source Slim-Core Edition**: **咕咕嘎嘎 / GuguGaga** (pure Rust, macOS native AppKit + Windows x64 WebView2 surface & ConPTY, zero Electron, MIT License). Packed app bundles: `dist/咕咕嘎嘎.app` (macOS) and `dist/GuguGaga-win64.zip` (Windows portable).
 - Unified Cargo workspace (`native/Cargo.toml`) with shared `.git/gugugaga-target` cache, minimal `objc2-*` features, `--quick` dev profile, atomic `.app` staging, Windows `build.rs` icon/manifest embedding, and `.woff2`-only KaTeX fonts.
