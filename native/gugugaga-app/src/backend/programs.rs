@@ -1095,7 +1095,7 @@ fn probe_powershell_path(home: &Path, env: &HashMap<String, String>) -> Option<S
     })
     .ok()?;
     ended.status.filter(|s| s.success())?;
-    let text = strip_ansi_codes(&String::from_utf8_lossy(&ended.stdout));
+    let text = gugugaga_core::util::strip_ansi(&String::from_utf8_lossy(&ended.stdout));
     let start = text.find("__GUGUGAGA_PS_START__")? + "__GUGUGAGA_PS_START__".len();
     let after = &text[start..];
     let end = after.find("__GUGUGAGA_PS_END__")?;
