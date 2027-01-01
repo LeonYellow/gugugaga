@@ -828,8 +828,10 @@ mod tests {
     fn knows_its_own_shortcuts() {
         let map = Keymap::new(&Value::Null);
         for command in COMMANDS {
-            for keys in command.keys {
-                let chord = Chord::read(keys).unwrap_or_else(|| panic!("{keys}"));
+            for keys in default_keys(command) {
+                let chord = Chord::read(keys)
+                    .unwrap_or_else(|| panic!("{keys}"))
+                    .normalize_for_platform(cfg!(windows));
                 assert!(map.commands[&chord].iter().any(|it| it.id == command.id));
             }
         }
